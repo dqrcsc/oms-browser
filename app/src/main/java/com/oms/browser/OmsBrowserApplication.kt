@@ -1,0 +1,652 @@
+package com.oms.browser
+
+import android.app.Application
+import android.content.Context
+import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
+import android.webkit.WebView
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.webkit.ProxyConfig
+import androidx.webkit.ProxyController
+import androidx.webkit.WebViewFeature
+import com.oms.browser.ai.AiEndpointConfig
+import com.oms.browser.ai.AiProviderKind
+import com.oms.browser.ai.AiSearchRouter
+import com.oms.browser.ai.BrowserAiClient
+import com.oms.browser.ai.ResolvedSearchPlan
+import com.oms.browser.ai.SearchEngineTarget
+import com.oms.browser.ai.VoiceCaptureController
+import com.oms.browser.ota.BrowserOtaManager
+import com.oms.browser.page.AdAndSchemeGuard
+import com.oms.browser.page.LReadSnapshot
+import com.oms.browser.protocol.BrowserAgentEngine
+import com.oms.browser.protocol.BrowserPersistentDiskState
+import com.oms.browser.protocol.FaultInjectionController
+import com.oms.browser.protocol.QingJianPersistentDiskState
+import com.oms.browser.protocol.QingJianTaskCoordinator
+import com.oms.browser.proxy.BrowserStrictProxyGateway
+import com.oms.browser.proxy.RouteAction
+import com.oms.browser.proxy.StrictHostRuleEngine
+import com.oms.browser.system.DefaultBrowserHelper
+import com.oms.browser.tabs.BrowserTabItem
+import com.oms.browser.tabs.BrowserTabPool
+import com.oms.browser.tabs.TabPlane
+import com.oms.core.proxy.SmartRegionRouter
+import com.oms.core.proxy.SubscriptionParser
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.net.Proxy
+import java.util.concurrent.TimeUnit
+
+data class BookmarkEntry(
+    val url: String,
+    val title: String,
+    val addedAtMs: Long = System.currentTimeMillis()
+)
+
+data class HistoryEntry(
+    val url: String,
+    val title: String,
+    val visitedAtMs: Long = System.currentTimeMillis()
+)
+
+data class VaultCuratedNote(
+    val id: String,
+    val title: String,
+    val url: String,
+    val summaryMarkdown: String,
+    val savedAtMs: Long = System.currentTimeMillis()
+)
+
+class OmsBrowserApplication : Application() {
+    lateinit var runtime: BrowserRuntimeHub
+        private set
+
+    override fun onCreate() {
+        super.onCreate()
+        instance = this
+        runtime = BrowserRuntimeHub(this)
+        runtime.initializeAsync()
+    }
+
+    companion object {
+        @Volatile
+        var instance: OmsBrowserApplication? = null
+            private set
+    }
+}
+
+class BrowserRuntimeHub(private val appContext: Context) {
+    val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val prefs = appContext.getSharedPreferences("oms_browser_prefs", Context.MODE_PRIVATE)
+    private val stateDir: File = File(appContext.filesDir, "state").apply { mkdirs() }
+
+    val ruleEngine = StrictHostRuleEngine()
+    val router = SmartRegionRouter(initialNodes = emptyList())
+    val proxyGateway = BrowserStrictProxyGateway(router = router, ruleEngine = ruleEngine)
+    val adAndSchemeGuard = AdAndSchemeGuard()
+    val aiClient = BrowserAiClient(appContext, proxyGateway)
+    val otaManager = BrowserOtaManager(appContext, scope, proxyGateway)
+    val voiceController = VoiceCaptureController(appContext, scope)
+
+    var isDefaultBrowser by mutableStateOf(false)
+        private set
+    var defaultBrowserPromptDismissed by mutableStateOf(false)
+        private set
+
+    val faultController = FaultInjectionController()
+    val browserDisk = BrowserPersistentDiskState()
+    val localCoordinatorDisk = QingJianPersistentDiskState()
+    val agentEngine = BrowserAgentEngine(
+        disk = browserDisk,
+        faultController = faultController,
+        persistenceFile = File(stateDir, "browser_agent_state.json")
+    )
+    val localCoordinator = QingJianTaskCoordinator(
+        disk = localCoordinatorDisk,
+        browserEngine = agentEngine,
+        faultController = faultController,
+        persistenceFile = File(stateDir, "coordinator_state.json")
+    )
+
+    val tabPool = BrowserTabPool(appContext, this)
+    val snapshotsDir: File = File(appContext.filesDir, "snapshots").apply { mkdirs() }
+    val downloadsDir: File = File(appContext.filesDir, "downloads").apply { mkdirs() }
+
+    private val proxyGateDeferred = CompletableDeferred<Boolean>()
+
+    var proxyOverrideSupported by mutableStateOf(false)
+        private set
+    var proxyReadyStatus by mutableStateOf("正在初始化按站代理门禁…")
+        private set
+    var webViewProviderSummary by mutableStateOf("检测中…")
+        private set
+    var proxyStateVersion by mutableStateOf(0)
+        private set
+
+    val proxyNodeCount: Int
+        get() = router.allNodesSnapshot().size
+
+    fun notifyProxyStateChanged() {
+        proxyStateVersion++
+    }
+
+    fun selectProxyRouting(pinnedKey: String?) {
+        if (pinnedKey.isNullOrBlank()) {
+            router.setRoutingPolicy("rule", null)
+            prefs.edit().remove("pinned_node_key").apply()
+        } else {
+            router.setRoutingPolicy("manual", pinnedKey)
+            prefs.edit().putString("pinned_node_key", pinnedKey).apply()
+        }
+        proxyGateway.evictAllConnections()
+        proxyStateVersion++
+    }
+
+    suspend fun probeAllProxyNodes() {
+        withContext(Dispatchers.IO) {
+            runCatching { router.healthCheckAll(concurrency = 8, timeoutMs = 4000) }
+        }
+        proxyStateVersion++
+    }
+
+    val bookmarks = mutableStateListOf<BookmarkEntry>()
+    val history = mutableStateListOf<HistoryEntry>()
+    val curatedVaultNotes = mutableStateListOf<VaultCuratedNote>()
+
+    private val directSubscriptionClient = OkHttpClient.Builder()
+        .proxy(Proxy.NO_PROXY)
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .build()
+
+    fun initializeAsync() {
+        loadPersistedState()
+        refreshDefaultBrowserState()
+        detectWebViewPackage()
+        registerNetworkSwitchCallback()
+
+        val supported = WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)
+        proxyOverrideSupported = supported
+        if (!supported) {
+            if (ruleEngine.hasAnyStrictProxyRules()) {
+                proxyReadyStatus = "系统 WebView 不支持 PROXY_OVERRIDE，受保护浏览已暂停"
+                proxyGateDeferred.complete(false)
+            } else {
+                proxyReadyStatus = "系统 WebView 不支持按站代理覆盖（当前仅无强制规则直连）"
+                proxyGateDeferred.complete(true)
+            }
+            restoreTabsState()
+            return
+        }
+
+        val port = proxyGateway.start(0)
+        val proxyConfig = ProxyConfig.Builder()
+            .removeImplicitRules()
+            .addProxyRule("http://127.0.0.1:$port")
+            .build()
+
+        runCatching {
+            ProxyController.getInstance().setProxyOverride(
+                proxyConfig,
+                { r -> r.run() },
+                {
+                    proxyReadyStatus = "按站代理门禁已就绪 (127.0.0.1:$port · 407 鉴权隔离)"
+                    if (!proxyGateDeferred.isCompleted) {
+                        proxyGateDeferred.complete(true)
+                    }
+                    restoreTabsState()
+                    scope.launch {
+                        delay(2200L)
+                        otaManager.checkForUpdates(manual = false)
+                    }
+                }
+            )
+        }.onFailure { err ->
+            proxyReadyStatus = "代理门禁挂载失败：${err.message}"
+            if (!proxyGateDeferred.isCompleted) {
+                proxyGateDeferred.complete(!ruleEngine.hasAnyStrictProxyRules())
+            }
+            restoreTabsState()
+        }
+    }
+
+    suspend fun awaitProxyGateReady(): Boolean = proxyGateDeferred.await()
+
+    fun refreshDefaultBrowserState() {
+        isDefaultBrowser = DefaultBrowserHelper.isDefaultBrowser(appContext)
+        defaultBrowserPromptDismissed = DefaultBrowserHelper.isHomePromptDismissed(appContext)
+    }
+
+    fun dismissDefaultBrowserPrompt() {
+        DefaultBrowserHelper.setHomePromptDismissed(appContext, true)
+        defaultBrowserPromptDismissed = true
+    }
+
+    suspend fun executeSmartSearch(
+        rawInput: String,
+        preferredEngine: SearchEngineTarget = SearchEngineTarget.AUTO_AI,
+        targetTab: BrowserTabItem? = null
+    ): ResolvedSearchPlan {
+        val plan = withContext(Dispatchers.IO) {
+            AiSearchRouter.resolveSmartTextBlocking(
+                rawInput = rawInput,
+                preferredEngine = preferredEngine,
+                hasProxyNodes = proxyNodeCount > 0,
+                aiClient = aiClient
+            )
+        }
+        if (plan.targetUrl.isNotBlank()) {
+            tabPool.openOrNavigateSearchPlan(plan, targetTab)
+        }
+        return plan
+    }
+
+    suspend fun executeVoiceWavSearch(
+        wavBytes: ByteArray,
+        preferredEngine: SearchEngineTarget = SearchEngineTarget.AUTO_AI,
+        targetTab: BrowserTabItem? = null
+    ): ResolvedSearchPlan {
+        val plan = withContext(Dispatchers.IO) {
+            AiSearchRouter.resolveVoiceWavBlocking(
+                wavBytes = wavBytes,
+                preferredEngine = preferredEngine,
+                hasProxyNodes = proxyNodeCount > 0,
+                aiClient = aiClient
+            )
+        }
+        if (plan.targetUrl.isNotBlank()) {
+            tabPool.openOrNavigateSearchPlan(plan, targetTab)
+        }
+        return plan
+    }
+
+    private fun detectWebViewPackage() {
+        runCatching {
+            val pkg = WebView.getCurrentWebViewPackage()
+            webViewProviderSummary = if (pkg != null) {
+                "${pkg.packageName} (${pkg.versionName})"
+            } else {
+                "未知 WebView 提供方"
+            }
+        }.onFailure {
+            webViewProviderSummary = "读取 WebView 版本失败"
+        }
+    }
+
+    private fun registerNetworkSwitchCallback() {
+        runCatching {
+            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    proxyGateway.evictAllConnections()
+                }
+
+                override fun onLost(network: Network) {
+                    proxyGateway.evictAllConnections()
+                }
+            })
+        }
+    }
+
+    fun importSubscriptionTextOrNodes(rawText: String, enableSubRules: Boolean = false): Int {
+        val bundle = SubscriptionParser.parseSubscriptionText(rawText, source = "MANUAL")
+        if (bundle.nodes.isNotEmpty()) {
+            val cleanNodes = bundle.nodes.map { BrowserStrictProxyGateway.sanitizeNodeForBrowser(it) }
+            router.updateNodes(cleanNodes, bundle.rules, bundle.clockOffsetSec)
+            ruleEngine.updateSubscriptionRules(bundle.rules)
+            ruleEngine.subscriptionRulesEnabled = enableSubRules
+            prefs.edit()
+                .putString("cached_sub_raw", rawText)
+                .putBoolean("sub_rules_enabled", enableSubRules)
+                .apply()
+            proxyStateVersion++
+            scope.launch {
+                probeAllProxyNodes()
+            }
+        }
+        return bundle.nodes.size
+    }
+
+    suspend fun importSubscriptionFromUrl(subUrl: String, enableSubRules: Boolean = false): Int {
+        return withContext(Dispatchers.IO) {
+            val req = Request.Builder()
+                .url(subUrl.trim())
+                .header("User-Agent", "clash.meta/1.18.0")
+                .build()
+            directSubscriptionClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code}")
+                val body = resp.body?.string().orEmpty()
+                importSubscriptionTextOrNodes(body, enableSubRules)
+            }
+        }
+    }
+
+    /**
+     * One-tap smart clipboard config importer: recognizes JSON config bundles, subscription URLs,
+     * `ss://` / `trojan://` node lists, or bare Gemini (`AIza...`) / OpenAI (`sk-...`) API keys!
+     */
+    suspend fun importSmartConfigPayload(rawClipboardText: String): String {
+        val text = rawClipboardText.trim()
+        if (text.isEmpty()) return "剪贴板为空"
+
+        // 1. JSON bundle: {"subscriptionUrl": "...", "nodes": "...", "provider": "gemini|openai", "apiKey": "...", "baseUrl": "...", "model": "..."}
+        if (text.startsWith("{") && text.endsWith("}")) {
+            val obj = JSONObject(text)
+            val messages = ArrayList<String>()
+            val subUrl = obj.optString("subscriptionUrl").trim()
+            val rawNodes = obj.optString("nodes").trim()
+            if (subUrl.startsWith("http")) {
+                val n = importSubscriptionFromUrl(subUrl, obj.optBoolean("enableSubRules", false))
+                messages.add("订阅导入 $n 个节点")
+            } else if (rawNodes.isNotEmpty()) {
+                val n = importSubscriptionTextOrNodes(rawNodes, obj.optBoolean("enableSubRules", false))
+                messages.add("导入 $n 个节点")
+            }
+            val key = obj.optString("apiKey").trim()
+            if (key.isNotEmpty()) {
+                val provStr = obj.optString("provider", if (key.startsWith("AIza")) "GEMINI" else "OPENAI_COMPAT").uppercase()
+                val prov = if (provStr.contains("GEMINI")) AiProviderKind.GEMINI else AiProviderKind.OPENAI_COMPAT
+                aiClient.saveConfig(
+                    AiEndpointConfig(
+                        provider = prov,
+                        apiKey = key,
+                        baseUrl = obj.optString("baseUrl"),
+                        modelName = obj.optString("model")
+                    )
+                )
+                messages.add("已配置 ${prov.name} 模型密钥")
+            }
+            val otaLan = obj.optString("otaLanUrl").trim()
+            if (otaLan.isNotEmpty()) {
+                otaManager.macLanManifestUrl = otaLan
+                messages.add("已配置局域网更新源")
+            }
+            val otaRepo = obj.optString("otaGithubRepo").trim()
+            if (otaRepo.isNotEmpty()) {
+                otaManager.githubRepo = otaRepo
+                messages.add("已绑定更新仓库 $otaRepo")
+            }
+            return messages.joinToString("；").ifEmpty { "未在 JSON 中识别到有效字段" }
+        }
+
+        // 1b. Direct Mac LAN OTA manifest URL
+        if ((text.startsWith("http://") || text.startsWith("https://")) && text.endsWith("ota-manifest.json", ignoreCase = true)) {
+            otaManager.macLanManifestUrl = text
+            otaManager.checkForUpdates(manual = true)
+            return "已绑定局域网自动更新源并立即检查更新"
+        }
+
+        // 2. Bare Gemini API Key
+        if (text.startsWith("AIza") && !text.contains(" ") && text.length in 30..60) {
+            aiClient.saveConfig(AiEndpointConfig(provider = AiProviderKind.GEMINI, apiKey = text))
+            return "已自动识别并加密保存 Gemini API Key (gemini-2.5-flash)"
+        }
+
+        // 3. Bare OpenAI / DeepSeek API Key
+        if (text.startsWith("sk-") && !text.contains(" ") && text.length >= 20) {
+            val isDeepSeek = text.length < 42
+            aiClient.saveConfig(
+                AiEndpointConfig(
+                    provider = AiProviderKind.OPENAI_COMPAT,
+                    apiKey = text,
+                    baseUrl = if (isDeepSeek) "https://api.deepseek.com/v1" else "https://api.openai.com/v1",
+                    modelName = if (isDeepSeek) "deepseek-chat" else "gpt-4o-mini"
+                )
+            )
+            return "已自动识别并加密保存 API Key"
+        }
+
+        // 4. Subscription URL or node URI list
+        return if (text.startsWith("http://") || text.startsWith("https://")) {
+            val cnt = importSubscriptionFromUrl(text, enableSubRules = false)
+            "已从订阅链接导入 $cnt 个节点"
+        } else {
+            val cnt = importSubscriptionTextOrNodes(text, enableSubRules = false)
+            if (cnt > 0) "已从文本导入 $cnt 个节点" else "未能识别剪贴板配置格式"
+        }
+    }
+
+    fun addStrictProxyRuleAndEvict(hostOrDomain: String, includeSubdomains: Boolean = true) {
+        proxyGateway.tightenHostToStrictProxy(hostOrDomain, includeSubdomains)
+        persistRules()
+    }
+
+    fun removeProxyRule(hostOrDomain: String) {
+        ruleEngine.removeUserRule(hostOrDomain)
+        proxyGateway.evictConnectionsForHost(hostOrDomain, includeSubdomains = true)
+        persistRules()
+    }
+
+    fun persistRules() {
+        prefs.edit().putString("host_rules_v2", ruleEngine.serializeRules()).apply()
+    }
+
+    fun persistSnapshotFile(snapshot: LReadSnapshot): File {
+        val safeName = snapshot.snapshotId.replace(Regex("""[^a-zA-Z0-9._-]"""), "_") + ".md"
+        val outFile = File(snapshotsDir, safeName)
+        outFile.writeText(snapshot.toAnchoredMarkdown(), Charsets.UTF_8)
+        return outFile
+    }
+
+    fun addBookmark(url: String, title: String) {
+        val clean = url.trim()
+        if (clean.isEmpty()) return
+        bookmarks.removeAll { it.url == clean }
+        bookmarks.add(0, BookmarkEntry(clean, title.ifBlank { clean }))
+        saveBookmarks()
+    }
+
+    fun recordHistory(url: String, title: String) {
+        val clean = url.trim()
+        if (!clean.startsWith("http")) return
+        history.removeAll { it.url == clean }
+        history.add(0, HistoryEntry(clean, title.ifBlank { clean }))
+        while (history.size > 120) history.removeLast()
+        saveHistory()
+    }
+
+    fun saveNoteToVault(title: String, url: String, markdown: String, handoffToQingJianApp: Boolean = false): VaultCuratedNote {
+        val item = VaultCuratedNote(
+            id = "vault_${System.currentTimeMillis()}",
+            title = title,
+            url = url,
+            summaryMarkdown = markdown
+        )
+        curatedVaultNotes.add(0, item)
+        saveVaultNotes()
+        if (handoffToQingJianApp) {
+            runCatching {
+                val intent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    setPackage("com.oms.client")
+                    putExtra(Intent.EXTRA_SUBJECT, title)
+                    putExtra(Intent.EXTRA_TEXT, "# $title\n来源：$url\n\n$markdown")
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                appContext.startActivity(intent)
+            }
+        }
+        return item
+    }
+
+    fun persistTabsState() {
+        val arr = JSONArray()
+        tabPool.tabs.take(24).forEach { t ->
+            if (t.url.isBlank() && t.plane == TabPlane.HUMAN) return@forEach
+            arr.put(
+                JSONObject()
+                    .put("tabId", t.tabId)
+                    .put("plane", t.plane.name)
+                    .put("url", t.url)
+                    .put("title", t.title)
+                    .put("scrollY", t.lastScrollY)
+                    .put("desktopMode", t.desktopMode)
+                    .put("boundTaskId", t.boundTaskId ?: "")
+                    .put("boundPageId", t.boundPageId ?: "")
+                    .put("awaitingLogin", t.awaitingHumanLogin)
+            )
+        }
+        val root = JSONObject()
+            .put("activeTabId", tabPool.activeTabId ?: "")
+            .put("tabs", arr)
+        val target = File(stateDir, "tabs_state.json")
+        val tmp = File(stateDir, "tabs_state.json.tmp")
+        runCatching {
+            tmp.writeText(root.toString(), Charsets.UTF_8)
+            if (!tmp.renameTo(target)) {
+                target.writeText(root.toString(), Charsets.UTF_8)
+                tmp.delete()
+            }
+        }
+    }
+
+    private fun restoreTabsState() {
+        if (tabPool.tabs.isNotEmpty()) return
+        val file = File(stateDir, "tabs_state.json")
+        if (!file.exists()) return
+        runCatching {
+            val root = JSONObject(file.readText(Charsets.UTF_8))
+            val arr = root.optJSONArray("tabs") ?: return
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                val url = o.optString("url")
+                if (url.isBlank()) continue
+                val plane = runCatching { TabPlane.valueOf(o.optString("plane", "HUMAN")) }.getOrDefault(TabPlane.HUMAN)
+                val item = BrowserTabItem(
+                    tabId = o.optString("tabId", "restored_$i"),
+                    plane = plane,
+                    initialUrl = url,
+                    boundTaskId = o.optString("boundTaskId").takeIf { it.isNotEmpty() },
+                    boundPageId = o.optString("boundPageId").takeIf { it.isNotEmpty() }
+                ).apply {
+                    title = o.optString("title", url)
+                    lastScrollY = o.optInt("scrollY", 0)
+                    pendingRestoreScrollY = lastScrollY
+                    desktopMode = o.optBoolean("desktopMode", false)
+                    awaitingHumanLogin = o.optBoolean("awaitingLogin", false)
+                }
+                tabPool.tabs.add(item)
+            }
+            val savedActive = root.optString("activeTabId")
+            val active = tabPool.tabs.firstOrNull { it.tabId == savedActive }
+                ?: tabPool.humanTabs.lastOrNull()
+                ?: tabPool.tabs.lastOrNull()
+            if (active != null) {
+                tabPool.activeTabId = active.tabId
+                tabPool.navigateTab(active, active.url, preserveRestoreScroll = true)
+            }
+            // Reconcile any unfinished tasks in localCoordinator after cold restart!
+            localCoordinator.allTasksSnapshot().forEach { task ->
+                localCoordinator.recoverTaskAfterRestart(task.taskId)
+            }
+        }
+    }
+
+    private fun loadPersistedState() {
+        prefs.getString("host_rules_v2", null)?.let { ruleEngine.loadSerializedRules(it) }
+        if (ruleEngine.listUserRules().isEmpty()) {
+            listOf(
+                "google.com",
+                "googleapis.com",
+                "openai.com",
+                "github.com",
+                "githubusercontent.com",
+                "youtube.com",
+                "x.com",
+                "reddit.com",
+                "arxiv.org"
+            ).forEach {
+                ruleEngine.upsertUserRule(it, includeSubdomains = true, action = RouteAction.STRICT_PROXY, note = "预设技术与模型站点")
+            }
+            persistRules()
+        } else if (!prefs.getBoolean("migrated_v040_github_assets", false)) {
+            ruleEngine.upsertUserRule("githubusercontent.com", includeSubdomains = true, action = RouteAction.STRICT_PROXY, note = "GitHub Releases 资产下载加速")
+            prefs.edit().putBoolean("migrated_v040_github_assets", true).apply()
+            persistRules()
+        }
+        prefs.getString("site_ad_exceptions", null)?.split(',')?.filter { it.isNotBlank() }?.forEach {
+            adAndSchemeGuard.addSiteException(it)
+        }
+        val subRulesEnabled = prefs.getBoolean("sub_rules_enabled", false)
+        prefs.getString("cached_sub_raw", null)?.takeIf { it.isNotBlank() }?.let { raw ->
+            val bundle = SubscriptionParser.parseSubscriptionText(raw, source = "CACHED")
+            val cleanNodes = bundle.nodes.map { BrowserStrictProxyGateway.sanitizeNodeForBrowser(it) }
+            router.updateNodes(cleanNodes, bundle.rules, bundle.clockOffsetSec)
+            ruleEngine.updateSubscriptionRules(bundle.rules)
+            ruleEngine.subscriptionRulesEnabled = subRulesEnabled
+            prefs.getString("pinned_node_key", null)?.takeIf { it.isNotBlank() }?.let { pin ->
+                router.setRoutingPolicy("manual", pin)
+            }
+            proxyStateVersion++
+            if (cleanNodes.isNotEmpty()) {
+                scope.launch { probeAllProxyNodes() }
+            }
+        }
+        runCatching {
+            val arr = JSONArray(prefs.getString("bookmarks_json", "[]") ?: "[]")
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                bookmarks.add(BookmarkEntry(o.optString("url"), o.optString("title"), o.optLong("ts")))
+            }
+        }
+        runCatching {
+            val arr = JSONArray(prefs.getString("history_json", "[]") ?: "[]")
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                history.add(HistoryEntry(o.optString("url"), o.optString("title"), o.optLong("ts")))
+            }
+        }
+        runCatching {
+            val arr = JSONArray(prefs.getString("vault_notes_json", "[]") ?: "[]")
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                curatedVaultNotes.add(
+                    VaultCuratedNote(o.optString("id"), o.optString("title"), o.optString("url"), o.optString("md"), o.optLong("ts"))
+                )
+            }
+        }
+    }
+
+    fun persistSiteAdExceptions() {
+        prefs.edit().putString("site_ad_exceptions", adAndSchemeGuard.listSiteExceptions().joinToString(",")).apply()
+    }
+
+    private fun saveBookmarks() {
+        val arr = JSONArray()
+        bookmarks.take(80).forEach { b ->
+            arr.put(JSONObject().put("url", b.url).put("title", b.title).put("ts", b.addedAtMs))
+        }
+        prefs.edit().putString("bookmarks_json", arr.toString()).apply()
+    }
+
+    private fun saveHistory() {
+        val arr = JSONArray()
+        history.take(120).forEach { h ->
+            arr.put(JSONObject().put("url", h.url).put("title", h.title).put("ts", h.visitedAtMs))
+        }
+        prefs.edit().putString("history_json", arr.toString()).apply()
+    }
+
+    private fun saveVaultNotes() {
+        val arr = JSONArray()
+        curatedVaultNotes.take(60).forEach { v ->
+            arr.put(JSONObject().put("id", v.id).put("title", v.title).put("url", v.url).put("md", v.summaryMarkdown).put("ts", v.savedAtMs))
+        }
+        prefs.edit().putString("vault_notes_json", arr.toString()).apply()
+    }
+}

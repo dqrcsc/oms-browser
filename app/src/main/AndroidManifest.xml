@@ -1,0 +1,110 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Same-signature permission shared exclusively between com.oms.browser and com.oms.client -->
+    <permission
+        android:name="com.oms.permission.BROWSER_AGENT_IPC"
+        android:protectionLevel="signature" />
+
+    <uses-permission android:name="com.oms.permission.BROWSER_AGENT_IPC" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+
+    <!-- Android 11+ package visibility for QingJian (com.oms.client) and external intent resolution -->
+    <queries>
+        <package android:name="com.oms.client" />
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="*" />
+        </intent>
+    </queries>
+
+    <application
+        android:name=".OmsBrowserApplication"
+        android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:usesCleartextTraffic="true"
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+
+        <!-- 1. Main Human & Handoff Browser Activity (Default Browser Candidate + Share Target) -->
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden"
+            android:windowSoftInputMode="adjustResize">
+
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+
+            <!-- Default Browser Candidate (`http` & `https`) -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="http" />
+                <data android:scheme="https" />
+            </intent-filter>
+
+            <!-- System Share Sheet ("分享给青简浏览器") -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+
+            <!-- System Global Web Search ("网页搜索") -->
+            <intent-filter>
+                <action android:name="android.intent.action.WEB_SEARCH" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+
+            <!-- QingJian DeepLink Handoff (Login handoff & showSource jump) -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data
+                    android:scheme="oms-browser"
+                    android:host="handoff" />
+            </intent-filter>
+        </activity>
+
+        <!-- 2. Same-Signature Protected Control-Plane Service (supports BIND_IMPORTANT priority boost) -->
+        <service
+            android:name=".ipc.BrowserAgentService"
+            android:exported="true"
+            android:permission="com.oms.permission.BROWSER_AGENT_IPC">
+            <intent-filter>
+                <action android:name="com.oms.browser.action.BIND_AGENT_SERVICE" />
+            </intent-filter>
+        </service>
+
+        <!-- 3. Same-Signature Protected Zero-Copy Snapshot Stream Provider (ParcelFileDescriptor) -->
+        <provider
+            android:name=".ipc.BrowserSnapshotProvider"
+            android:authorities="${applicationId}.snapshots"
+            android:exported="true"
+            android:grantUriPermissions="true"
+            android:readPermission="com.oms.permission.BROWSER_AGENT_IPC"
+            android:writePermission="com.oms.permission.BROWSER_AGENT_IPC" />
+
+        <!-- 4. Private FileProvider for sharing redacted P1-P4 verification reports & downloads to QingJian / WeChat -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/browser_file_paths" />
+        </provider>
+
+    </application>
+</manifest>

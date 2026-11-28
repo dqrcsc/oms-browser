@@ -1,0 +1,119 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Safe-zone centered emblem (66dp inside 108dp) -->
+    <group
+        android:pivotX="54"
+        android:pivotY="54"
+        android:scaleX="0.84"
+        android:scaleY="0.84">
+
+        <!-- Soft Drop Shadow beneath Globe -->
+        <path
+            android:pathData="M54,28.5 A27.5,27.5 0 1,1 53.9,28.5 Z"
+            android:fillColor="#66020617" />
+
+        <!-- Inner Translucent Glass Sphere Fill -->
+        <path android:pathData="M54,26 A27.5,27.5 0 1,1 53.9,26 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:startX="30"
+                    android:startY="28"
+                    android:endX="78"
+                    android:endY="80"
+                    android:type="linear">
+                    <item android:offset="0.0" android:color="#3838BDF8" />
+                    <item android:offset="0.5" android:color="#2214B8A6" />
+                    <item android:offset="1.0" android:color="#400F766E" />
+                </gradient>
+            </aapt:attr>
+        </path>
+
+        <!-- Globe Outer Rim (Jade-to-Sky Luminous Ring) -->
+        <path
+            android:pathData="M54,26 A27.5,27.5 0 1,1 53.9,26 Z"
+            android:strokeWidth="2.5"
+            android:fillColor="#00000000">
+            <aapt:attr name="android:strokeColor">
+                <gradient
+                    android:startX="28"
+                    android:startY="28"
+                    android:endX="80"
+                    android:endY="80"
+                    android:type="linear">
+                    <item android:offset="0.0" android:color="#FFBAE6FD" />
+                    <item android:offset="0.45" android:color="#FF38BDF8" />
+                    <item android:offset="1.0" android:color="#FF2DD4BF" />
+                </gradient>
+            </aapt:attr>
+        </path>
+
+        <!-- Globe Meridians & Equator (经纬纵横) -->
+        <path
+            android:pathData="M27,53.5 C36,48.5 72,48.5 81,53.5 M31,41 C41,44.5 67,44.5 77,41 M31,66 C41,62.5 67,62.5 77,66"
+            android:strokeWidth="1.45"
+            android:strokeLineCap="round"
+            android:strokeColor="#997DD3FC"
+            android:fillColor="#00000000" />
+        <path
+            android:pathData="M54,26 C65.5,34 65.5,73 54,81 M54,26 C42.5,34 42.5,73 54,81"
+            android:strokeWidth="1.55"
+            android:strokeLineCap="round"
+            android:strokeColor="#B367E8F9"
+            android:fillColor="#00000000" />
+
+        <!-- Diagonal Jade-Bamboo Compass Needle (青简指针 · 破浪直达) -->
+        <path
+            android:pathData="M35,72.5 L49.5,49.5 L73,34.5 L58.5,57.5 Z"
+            android:fillColor="#55020617" />
+        <!-- North-East Luminous Jade-Gold Blade -->
+        <path android:pathData="M54,53.5 L48.8,48.3 L73.5,33.5 L59.2,58.7 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:startX="50"
+                    android:startY="56"
+                    android:endX="73.5"
+                    android:endY="33.5"
+                    android:type="linear">
+                        <item android:offset="0.0" android:color="#FF2DD4BF" />
+                        <item android:offset="0.58" android:color="#FFA7F3D0" />
+                        <item android:offset="1.0" android:color="#FFFEF08A" />
+                </gradient>
+            </aapt:attr>
+        </path>
+        <!-- South-West Sky-Cyan Tail Blade -->
+        <path android:pathData="M54,53.5 L59.2,58.7 L34.5,73.5 L48.8,48.3 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:startX="54"
+                    android:startY="53.5"
+                    android:endX="34.5"
+                    android:endY="73.5"
+                    android:type="linear">
+                        <item android:offset="0.0" android:color="#FF38BDF8" />
+                        <item android:offset="1.0" android:color="#FF0284C7" />
+                </gradient>
+            </aapt:attr>
+        </path>
+
+        <!-- Center Pivot Jewel -->
+        <path
+            android:pathData="M54,50.3 A3.2,3.2 0 1,1 53.99,50.3 Z"
+            android:fillColor="#FF081D2E"
+            android:strokeWidth="1.5"
+            android:strokeColor="#FFFDE68A" />
+
+        <!-- Upper-Right "青简灵光" 4-Pointed AI Spark (Family Signature) -->
+        <path
+            android:pathData="M75.5,20.5 Q75.5,28.5 83.5,28.5 Q75.5,28.5 75.5,36.5 Q75.5,28.5 67.5,28.5 Q75.5,28.5 75.5,20.5 Z"
+            android:fillColor="#FFFBBF24" />
+        <path
+            android:pathData="M75.5,23.2 Q75.5,28.5 80.8,28.5 Q75.5,28.5 75.5,33.8 Q75.5,28.5 70.2,28.5 Q75.5,28.5 75.5,23.2 Z"
+            android:fillColor="#FFFEF9C3" />
+    </group>
+</vector>

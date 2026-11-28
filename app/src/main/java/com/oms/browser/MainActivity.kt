@@ -1,0 +1,232 @@
+package com.oms.browser
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
+import androidx.lifecycle.lifecycleScope
+import com.oms.browser.ai.SearchEngineTarget
+import com.oms.browser.protocol.ShowSourceResult
+import com.oms.browser.system.DefaultBrowserHelper
+import com.oms.browser.ui.OmsBrowserScreen
+import com.oms.browser.ui.theme.BrowserFeedbackController
+import com.oms.browser.ui.theme.BrowserThemeController
+import com.oms.browser.ui.theme.BrowserThemeRoot
+import com.oms.browser.ui.theme.BrowserToastKind
+import kotlinx.coroutines.launch
+
+class MainActivity : ComponentActivity() {
+
+    private var roleRequestLaunchedAtMs: Long = 0L
+    private var pendingVoiceGrantedCallback: (() -> Unit)? = null
+
+    private val fileChooserLauncher = registerForActivityResult(
+        ActivityResultContracts.GetMultipleContents()
+    ) { uris: List<Uri> ->
+        val pool = OmsBrowserApplication.instance?.runtime?.tabPool
+        val cb = pool?.pendingFileChooserCallback
+        pool?.pendingFileChooserCallback = null
+        cb?.onReceiveValue(uris.toTypedArray())
+    }
+
+    private val defaultBrowserRoleLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        val runtime = (application as OmsBrowserApplication).runtime
+        val elapsed = System.currentTimeMillis() - roleRequestLaunchedAtMs
+        runtime.refreshDefaultBrowserState()
+        when {
+            runtime.isDefaultBrowser -> {
+                BrowserFeedbackController.show("已将青简浏览器设为默认浏览器", BrowserToastKind.SUCCESS)
+            }
+            DefaultBrowserHelper.shouldFallbackToSystemDefaultSettings(elapsed, runtime.isDefaultBrowser) -> {
+                DefaultBrowserHelper.openDefaultAppsSettingsFallback(this)
+                BrowserFeedbackController.show(
+                    "请在系统「默认应用 → 浏览器」中选择青简浏览器",
+                    BrowserToastKind.INFO
+                )
+            }
+        }
+    }
+
+    private val audioPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val cb = pendingVoiceGrantedCallback
+        pendingVoiceGrantedCallback = null
+        if (granted) {
+            cb?.invoke()
+        } else {
+            BrowserFeedbackController.show("未授予麦克风权限，你仍可直接输入自然语言让 AI 搜索", BrowserToastKind.WARNING)
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        // Android 15/16 (SDK 35/36) Edge-to-Edge + IME keyboard inset coordination
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        val runtime = (application as OmsBrowserApplication).runtime
+        runtime.tabPool.attachActivity(this)
+        runtime.tabPool.onRequestOpenFileChooser = {
+            runCatching { fileChooserLauncher.launch("*/*") }
+                .onFailure {
+                    runtime.tabPool.pendingFileChooserCallback?.onReceiveValue(null)
+                    runtime.tabPool.pendingFileChooserCallback = null
+                }
+        }
+
+        BrowserThemeController.ensureLoaded(this)
+        runtime.refreshDefaultBrowserState()
+        handleIncomingIntent(intent, runtime)
+
+        setContent {
+            BrowserThemeRoot(
+                onDarkResolved = { isDark ->
+                    val ctrl = WindowCompat.getInsetsController(window, window.decorView)
+                    ctrl.isAppearanceLightStatusBars = !isDark
+                    ctrl.isAppearanceLightNavigationBars = !isDark
+                }
+            ) {
+                OmsBrowserScreen(
+                    runtime = runtime,
+                    onRequestSetDefaultBrowser = ::requestSetDefaultBrowser,
+                    onRequestVoicePermissionAndStart = ::ensureAudioPermissionAndRun,
+                    onExitToCallerApp = { finish() }
+                )
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val runtime = (application as OmsBrowserApplication).runtime
+        handleIncomingIntent(intent, runtime)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val runtime = (application as OmsBrowserApplication).runtime
+        runtime.tabPool.attachActivity(this)
+        runtime.refreshDefaultBrowserState()
+        runtime.otaManager.onActivityResumed()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        (application as OmsBrowserApplication).runtime.persistTabsState()
+    }
+
+    override fun onDestroy() {
+        (application as OmsBrowserApplication).runtime.tabPool.detachActivity(this)
+        super.onDestroy()
+    }
+
+    private fun requestSetDefaultBrowser() {
+        val runtime = (application as OmsBrowserApplication).runtime
+        runtime.refreshDefaultBrowserState()
+        if (runtime.isDefaultBrowser) {
+            BrowserFeedbackController.show("青简浏览器已是当前系统默认浏览器", BrowserToastKind.SUCCESS)
+            return
+        }
+        val roleIntent = DefaultBrowserHelper.createRoleRequestIntent(this)
+        if (roleIntent != null) {
+            roleRequestLaunchedAtMs = System.currentTimeMillis()
+            runCatching { defaultBrowserRoleLauncher.launch(roleIntent) }
+                .onFailure {
+                    DefaultBrowserHelper.openDefaultAppsSettingsFallback(this)
+                    BrowserFeedbackController.show("请在「默认应用 → 浏览器」中选择青简浏览器", BrowserToastKind.INFO)
+                }
+        } else {
+            DefaultBrowserHelper.openDefaultAppsSettingsFallback(this)
+            BrowserFeedbackController.show("请在「默认应用 → 浏览器」中选择青简浏览器", BrowserToastKind.INFO)
+        }
+    }
+
+    private fun ensureAudioPermissionAndRun(onGranted: () -> Unit) {
+        val granted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            onGranted()
+        } else {
+            pendingVoiceGrantedCallback = onGranted
+            audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    private fun handleIncomingIntent(intent: Intent?, runtime: BrowserRuntimeHub) {
+        if (intent == null) return
+        when (intent.action) {
+            Intent.ACTION_VIEW -> {
+                val data = intent.data ?: return
+                if (data.scheme == "oms-browser" && data.host == "handoff") {
+                    handleQingJianHandoffUri(data, runtime)
+                } else if (data.scheme == "http" || data.scheme == "https") {
+                    runtime.tabPool.openHumanTab(data.toString(), switchToTab = true)
+                }
+            }
+            Intent.ACTION_WEB_SEARCH -> {
+                val query = DefaultBrowserHelper.extractWebSearchQuery(intent) ?: return
+                lifecycleScope.launch {
+                    runtime.executeSmartSearch(query, SearchEngineTarget.AUTO_AI, targetTab = null)
+                }
+            }
+            Intent.ACTION_SEND -> {
+                val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim().orEmpty()
+                if (sharedText.isNotEmpty()) {
+                    val extractedUrl = Regex("""https?://[^\s\u4e00-\u9fa5"<>]+""", RegexOption.IGNORE_CASE)
+                        .find(sharedText)?.value
+                    if (extractedUrl != null) {
+                        runtime.tabPool.openHumanTab(extractedUrl, switchToTab = true)
+                    } else {
+                        lifecycleScope.launch {
+                            runtime.executeSmartSearch(sharedText, SearchEngineTarget.AUTO_AI, targetTab = null)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun handleQingJianHandoffUri(uri: Uri, runtime: BrowserRuntimeHub) {
+        val action = uri.getQueryParameter("action").orEmpty()
+        val taskId = uri.getQueryParameter("taskId").orEmpty()
+        val pageId = uri.getQueryParameter("pageId").orEmpty()
+        if (taskId.isEmpty() || pageId.isEmpty()) return
+
+        val (rec, _) = runtime.agentEngine.getRead(taskId, pageId)
+        val tab = runtime.tabPool.tabs.firstOrNull { it.boundTaskId == taskId && it.boundPageId == pageId }
+            ?: rec?.let { runtime.tabPool.openOrReuseAgentTab(taskId, pageId, it.targetUrl) }
+            ?: return
+
+        if (action == "showSource") {
+            val snapshotId = uri.getQueryParameter("snapshotId").orEmpty()
+            val quoteId = uri.getQueryParameter("quoteId").orEmpty()
+            runtime.tabPool.focusTabForHandoff(tab.tabId, bannerText = "✦ 来自青简查证任务 ($taskId · $pageId)")
+            lifecycleScope.launch {
+                val res = runtime.agentEngine.showSource(taskId, pageId, snapshotId, quoteId)
+                when (res) {
+                    is ShowSourceResult.HighlightedInPage -> {
+                        runtime.tabPool.highlightQuoteInTab(tab, res.locate.matchedExact, res.locate.blockAnchor)
+                    }
+                    is ShowSourceResult.HistoricalFallbackShown -> {
+                        runtime.tabPool.lastToastMessage = "当前网页已变化，历史引文：${res.fallback.savedQuote}"
+                    }
+                    is ShowSourceResult.SourcePurged -> {
+                        runtime.tabPool.lastToastMessage = res.message
+                    }
+                }
+            }
+        } else {
+            runtime.tabPool.focusTabForHandoff(tab.tabId, bannerText = "✦ 请在下方完成登录或验证后点击「继续读取」")
+        }
+    }
+}

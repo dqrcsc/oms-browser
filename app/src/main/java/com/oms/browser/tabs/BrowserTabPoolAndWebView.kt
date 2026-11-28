@@ -1,0 +1,805 @@
+package com.oms.browser.tabs
+
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.content.Context
+import android.content.MutableContextWrapper
+import android.graphics.Bitmap
+import android.net.Uri
+import android.os.Message
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.CookieManager
+import android.webkit.HttpAuthHandler
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.FrameLayout
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
+import com.oms.browser.BrowserRuntimeHub
+import com.oms.browser.ai.AiSearchRouter
+import com.oms.browser.ai.ResolvedSearchPlan
+import com.oms.browser.ai.SearchEngineTarget
+import com.oms.browser.page.BrowserDocumentScripts
+import com.oms.browser.page.ContentCompleteness
+import com.oms.browser.page.ExtractedLink
+import com.oms.browser.page.ExtractedTable
+import com.oms.browser.page.LReadSnapshot
+import com.oms.browser.page.NavigationSchemeVerdict
+import com.oms.browser.page.PageBlock
+import com.oms.browser.page.RequestFilterVerdict
+import com.oms.browser.page.TextQuoteLocator
+import com.oms.browser.page.UaAndUrlSanitizer
+import com.oms.browser.proxy.ConnectionStage
+import com.oms.browser.proxy.RouteAction
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.io.ByteArrayInputStream
+import kotlin.coroutines.resume
+
+enum class TabPlane {
+    HUMAN, // 「我的标签」
+    AGENT  // 「✦ 青简协作」后台标签组
+}
+
+data class BlockedHijackPrompt(
+    val scheme: String,
+    val appName: String,
+    val rawUrl: String
+)
+
+data class LongPressHitTarget(
+    val linkUrl: String? = null,
+    val imageUrl: String? = null
+)
+
+data class TabLoadErrorInfo(
+    val failedHost: String,
+    val errorCode: Int,
+    val description: String,
+    val routeAction: RouteAction,
+    val gatewayStage: ConnectionStage?,
+    val gatewayDetail: String
+)
+
+class TouchUnimpededWebView(context: Context) : WebView(context) {
+    override fun dispatchTouchEvent(ev: MotionEvent?): Boolean {
+        when (ev?.actionMasked) {
+            MotionEvent.ACTION_DOWN,
+            MotionEvent.ACTION_MOVE,
+            MotionEvent.ACTION_POINTER_DOWN -> parent?.requestDisallowInterceptTouchEvent(true)
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+}
+
+@Stable
+class BrowserTabItem(
+    val tabId: String,
+    var plane: TabPlane,
+    initialUrl: String,
+    val boundTaskId: String? = null,
+    val boundPageId: String? = null
+) {
+    var url by mutableStateOf(initialUrl)
+    var title by mutableStateOf(initialUrl)
+    var progress by mutableIntStateOf(0)
+    var isLoading by mutableStateOf(false)
+    var readerModeActive by mutableStateOf(false)
+    var desktopMode by mutableStateOf(false)
+    var selectedText by mutableStateOf("")
+    var selectedBlockAnchor by mutableStateOf("")
+    var readerSnapshot by mutableStateOf<LReadSnapshot?>(null)
+    var blockedAppHijack by mutableStateOf<BlockedHijackPrompt?>(null)
+    var longPressTarget by mutableStateOf<LongPressHitTarget?>(null)
+    var loadError by mutableStateOf<TabLoadErrorInfo?>(null)
+    var returnToTaskBanner by mutableStateOf<String?>(null)
+    var awaitingHumanLogin by mutableStateOf(false)
+    var aiSearchSummaryBadge by mutableStateOf<String?>(null)
+    var resultDigestDismissed by mutableStateOf(false)
+    var lastScrollY: Int = 0
+    var pendingRestoreScrollY: Int = 0
+
+    val observedPageHosts = LinkedHashSet<String>()
+    val blockedAdRuleIds = LinkedHashSet<String>()
+
+    var contextWrapper: MutableContextWrapper? = null
+    var webView: TouchUnimpededWebView? = null
+}
+
+/**
+ * Dual-Plane (`HUMAN` + `AGENT`) Tab Pool backed by `MutableContextWrapper`:
+ * - Background `AGENT` tabs measure/layout offscreen at `1080x2340` so SPAs render without stealing screen;
+ * - Mounting into `MainActivity` swaps `MutableContextWrapper` to `Activity` context so system `Autofill`,
+ *   `<select>` menus, OAuth `onCreateWindow` popups, and file choosers never throw `BadTokenException`!
+ */
+class BrowserTabPool(
+    private val appContext: Context,
+    private val runtime: BrowserRuntimeHub
+) {
+    val tabs = mutableStateListOf<BrowserTabItem>()
+    var activeTabId by mutableStateOf<String?>(null)
+    var fullscreenCustomView by mutableStateOf<View?>(null)
+    private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
+    var pendingFileChooserCallback: ValueCallback<Array<Uri>>? = null
+    var onRequestOpenFileChooser: (() -> Unit)? = null
+    var lastToastMessage by mutableStateOf("")
+
+    private var currentActivity: Activity? = null
+
+    val activeTab: BrowserTabItem?
+        get() = tabs.firstOrNull { it.tabId == activeTabId } ?: tabs.firstOrNull { it.plane == TabPlane.HUMAN }
+
+    val humanTabs: List<BrowserTabItem>
+        get() = tabs.filter { it.plane == TabPlane.HUMAN }
+
+    val agentTabs: List<BrowserTabItem>
+        get() = tabs.filter { it.plane == TabPlane.AGENT }
+
+    val agentAttentionCount: Int
+        get() = tabs.count { it.plane == TabPlane.AGENT && (it.awaitingHumanLogin || it.loadError != null) }
+
+    fun attachActivity(activity: Activity) {
+        currentActivity = activity
+        tabs.forEach { it.contextWrapper?.baseContext = activity }
+    }
+
+    fun detachActivity(activity: Activity) {
+        if (currentActivity === activity) {
+            currentActivity = null
+            tabs.forEach { it.contextWrapper?.baseContext = appContext }
+            runCatching { CookieManager.getInstance().flush() }
+        }
+    }
+
+    fun openHumanTab(url: String, switchToTab: Boolean = true): BrowserTabItem {
+        val clean = normalizeInputToUrl(url)
+        val tab = BrowserTabItem(
+            tabId = "tab_${System.currentTimeMillis()}_${tabs.size}",
+            plane = TabPlane.HUMAN,
+            initialUrl = clean
+        )
+        tabs.add(tab)
+        if (switchToTab || activeTabId == null) {
+            activeTabId = tab.tabId
+        }
+        if (clean.isNotBlank()) {
+            loadTabUrlWhenGateReady(tab, clean)
+        }
+        runtime.persistTabsState()
+        return tab
+    }
+
+    /**
+     * Opens or reuses a background Agent Tab (`✦ 青简协作`) WITHOUT switching `activeTabId`
+     * so the user's current foreground reading is never interrupted!
+     */
+    fun openOrReuseAgentTab(taskId: String, pageId: String, targetUrl: String): BrowserTabItem {
+        val existing = tabs.firstOrNull { it.boundTaskId == taskId && it.boundPageId == pageId }
+        if (existing != null) {
+            return existing
+        }
+        val tab = BrowserTabItem(
+            tabId = "agent_${taskId}_$pageId",
+            plane = TabPlane.AGENT,
+            initialUrl = targetUrl.trim(),
+            boundTaskId = taskId,
+            boundPageId = pageId
+        )
+        tabs.add(tab)
+        loadTabUrlWhenGateReady(tab, targetUrl.trim(), isBackgroundAgentRead = true)
+        runtime.persistTabsState()
+        return tab
+    }
+
+    fun promoteAgentTabToHuman(tabId: String) {
+        tabs.firstOrNull { it.tabId == tabId }?.let {
+            it.plane = TabPlane.HUMAN
+            activeTabId = it.tabId
+            runtime.persistTabsState()
+        }
+    }
+
+    fun focusTabForHandoff(tabId: String, bannerText: String? = null) {
+        tabs.firstOrNull { it.tabId == tabId }?.let {
+            if (bannerText != null) it.returnToTaskBanner = bannerText
+            activeTabId = it.tabId
+        }
+    }
+
+    fun closeTab(tabId: String) {
+        val idx = tabs.indexOfFirst { it.tabId == tabId }
+        if (idx < 0) return
+        val removed = tabs.removeAt(idx)
+        removed.webView?.let { wv ->
+            runCatching {
+                wv.stopLoading()
+                wv.loadUrl("about:blank")
+                (wv.parent as? ViewGroup)?.removeView(wv)
+                wv.destroy()
+            }
+        }
+        removed.webView = null
+        if (activeTabId == tabId) {
+            activeTabId = humanTabs.lastOrNull()?.tabId ?: tabs.lastOrNull()?.tabId
+        }
+        runtime.persistTabsState()
+        runCatching { CookieManager.getInstance().flush() }
+    }
+
+    fun exitFullscreenIfActive(): Boolean {
+        if (fullscreenCustomView != null) {
+            runCatching { fullscreenCallback?.onCustomViewHidden() }
+            fullscreenCallback = null
+            fullscreenCustomView = null
+            return true
+        }
+        return false
+    }
+
+    fun normalizeInputToUrl(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return ""
+        return AiSearchRouter.resolveDeterministically(
+            rawInput = trimmed,
+            preferredEngine = SearchEngineTarget.AUTO_AI,
+            hasProxyNodes = runtime.proxyNodeCount > 0
+        ).targetUrl
+    }
+
+    fun navigateTab(tab: BrowserTabItem, rawInput: String, preserveRestoreScroll: Boolean = false) {
+        val plan = AiSearchRouter.resolveDeterministically(
+            rawInput = rawInput,
+            preferredEngine = SearchEngineTarget.AUTO_AI,
+            hasProxyNodes = runtime.proxyNodeCount > 0
+        )
+        if (plan.targetUrl.isBlank()) return
+        applyResolvedNavigation(
+            tab = tab,
+            url = plan.targetUrl,
+            badge = if (plan.suggestResultDigest) plan.summaryBadge else AiSearchRouter.detectResultPageBadge(plan.targetUrl),
+            preserveRestoreScroll = preserveRestoreScroll
+        )
+    }
+
+    fun openOrNavigateSearchPlan(plan: ResolvedSearchPlan, targetTab: BrowserTabItem? = null): BrowserTabItem? {
+        if (plan.targetUrl.isBlank()) return null
+        val badge = if (plan.suggestResultDigest) {
+            plan.summaryBadge
+        } else {
+            AiSearchRouter.detectResultPageBadge(plan.targetUrl)
+        }
+        val tab = targetTab ?: BrowserTabItem(
+            tabId = "tab_${System.currentTimeMillis()}_${tabs.size}",
+            plane = TabPlane.HUMAN,
+            initialUrl = plan.targetUrl
+        ).also {
+            tabs.add(it)
+            activeTabId = it.tabId
+        }
+        activeTabId = tab.tabId
+        applyResolvedNavigation(tab, plan.targetUrl, badge, preserveRestoreScroll = false)
+        return tab
+    }
+
+    private fun applyResolvedNavigation(
+        tab: BrowserTabItem,
+        url: String,
+        badge: String?,
+        preserveRestoreScroll: Boolean
+    ) {
+        tab.url = url
+        if (!preserveRestoreScroll) {
+            tab.pendingRestoreScrollY = 0
+        }
+        tab.readerModeActive = false
+        tab.loadError = null
+        tab.blockedAppHijack = null
+        tab.aiSearchSummaryBadge = badge
+        tab.resultDigestDismissed = false
+        loadTabUrlWhenGateReady(tab, url)
+        runtime.persistTabsState()
+    }
+
+    fun downloadUrlControlled(rawUrl: String) {
+        runtime.scope.launch(Dispatchers.IO) {
+            runCatching {
+                val res = runtime.proxyGateway.executeControlledDownload(rawUrl)
+                val fileName = Uri.parse(res.finalUrl).lastPathSegment?.takeIf { it.isNotBlank() }
+                    ?: "saved_${System.currentTimeMillis()}.bin"
+                val dest = java.io.File(runtime.downloadsDir, fileName)
+                dest.writeBytes(res.bytes)
+                withContext(Dispatchers.Main) {
+                    lastToastMessage = "已按站规则安全保存: ${dest.name} (${res.bytes.size / 1024} KB)"
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    lastToastMessage = "受控保存已拦截或失败: ${err.message}"
+                }
+            }
+        }
+    }
+
+    private fun loadTabUrlWhenGateReady(
+        tab: BrowserTabItem,
+        url: String,
+        isBackgroundAgentRead: Boolean = false
+    ) {
+        runtime.scope.launch {
+            val gateOk = runtime.awaitProxyGateReady()
+            if (!gateOk) {
+                val host = runCatching { Uri.parse(url).host.orEmpty() }.getOrDefault("")
+                tab.loadError = TabLoadErrorInfo(
+                    failedHost = host,
+                    errorCode = -1,
+                    description = "当前设备 WebView 缺少按站代理能力，已阻断受保护请求",
+                    routeAction = RouteAction.STRICT_PROXY,
+                    gatewayStage = ConnectionStage.BLOCKED_BY_POLICY,
+                    gatewayDetail = runtime.proxyReadyStatus
+                )
+                return@launch
+            }
+            val wv = ensureWebViewCreated(tab)
+            if (tab.plane == TabPlane.AGENT && wv.parent == null) {
+                // Offscreen standard mobile viewport (1080x2340) so responsive layout & lazy-load compute cleanly!
+                wv.measure(
+                    View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(2340, View.MeasureSpec.EXACTLY)
+                )
+                wv.layout(0, 0, 1080, 2340)
+            }
+            wv.loadUrl(url)
+            if (isBackgroundAgentRead && tab.boundTaskId != null && tab.boundPageId != null) {
+                awaitSpaReadinessAndSealAgentSnapshot(tab)
+            }
+        }
+    }
+
+    /**
+     * SPA Readiness Gate (`MutationObserver` quiet window >= 600ms up to 8s budget) for background L1 reads.
+     */
+    private fun awaitSpaReadinessAndSealAgentSnapshot(tab: BrowserTabItem) {
+        val taskId = tab.boundTaskId ?: return
+        val pageId = tab.boundPageId ?: return
+        runtime.scope.launch {
+            val deadline = System.currentTimeMillis() + 8_500L
+            while (System.currentTimeMillis() < deadline) {
+                delay(450L)
+                if (tab.loadError != null) {
+                    runtime.agentEngine.markPageRetryableProxyError(
+                        taskId,
+                        pageId,
+                        tab.loadError?.gatewayDetail?.ifBlank { tab.loadError?.description.orEmpty() }.orEmpty()
+                    )
+                    return@launch
+                }
+                if (!tab.isLoading && tab.progress >= 90) {
+                    val quietCheck = evaluateJs(tab, "(Date.now() - (window.__omsLastMutationMs || 0)) >= 600")
+                    if (quietCheck == "true") break
+                }
+            }
+            delay(200L)
+            val snap = captureLReadSnapshotFromTab(tab, snapshotId = "snap_${taskId}_${pageId}_${System.currentTimeMillis()}")
+            if (snap == null) return@launch
+            if (snap.completeness == ContentCompleteness.LOGIN_REQUIRED) {
+                tab.awaitingHumanLogin = true
+                val host = runCatching { Uri.parse(tab.url).host.orEmpty() }.getOrDefault(tab.url)
+                runtime.agentEngine.markPageWaitingLogin(taskId, pageId, host)
+                return@launch
+            }
+            tab.awaitingHumanLogin = false
+            runtime.persistSnapshotFile(snap)
+            val defaultQuote = snap.blocks.firstOrNull()?.let { blk ->
+                listOf(TextQuoteLocator.createSelectorFromBlock("Q_${pageId}_1", blk, blk.plainText.take(48)))
+            }.orEmpty()
+            runtime.agentEngine.sealPageSnapshot(
+                taskId = taskId,
+                pageId = pageId,
+                finalUrl = tab.url,
+                snapshot = snap,
+                quotes = defaultQuote,
+                coordinatorHook = runtime.localCoordinator::onPageEvidenceDelivered
+            )
+        }
+    }
+
+    suspend fun captureLReadSnapshotFromTab(
+        tab: BrowserTabItem,
+        snapshotId: String = "snap_${System.currentTimeMillis()}"
+    ): LReadSnapshot? {
+        val rawJson = evaluateJs(tab, BrowserDocumentScripts.buildExtractLReadSnapshotScript())
+        if (rawJson.isBlank()) return null
+        return runCatching {
+            val root = JSONObject(rawJson)
+            if (root.has("error")) return null
+            val isLogin = root.optBoolean("isLoginWall", false)
+            val blocksArr = root.optJSONArray("blocks")
+            val blocks = ArrayList<PageBlock>()
+            if (blocksArr != null) {
+                for (i in 0 until blocksArr.length()) {
+                    val o = blocksArr.getJSONObject(i)
+                    blocks.add(
+                        PageBlock(
+                            anchorId = o.optString("anchorId", "b${i + 1}"),
+                            tag = o.optString("tag", "p"),
+                            plainText = o.optString("plainText"),
+                            markdown = o.optString("markdown", o.optString("plainText"))
+                        )
+                    )
+                }
+            }
+            val tablesArr = root.optJSONArray("tables")
+            val tables = ArrayList<ExtractedTable>()
+            if (tablesArr != null) {
+                for (i in 0 until tablesArr.length()) {
+                    val o = tablesArr.getJSONObject(i)
+                    val hdrs = ArrayList<String>()
+                    o.optJSONArray("headers")?.let { ha -> for (j in 0 until ha.length()) hdrs.add(ha.optString(j)) }
+                    val rows = ArrayList<List<String>>()
+                    o.optJSONArray("rows")?.let { ra ->
+                        for (r in 0 until ra.length()) {
+                            val rowCells = ArrayList<String>()
+                            ra.optJSONArray(r)?.let { ca -> for (c in 0 until ca.length()) rowCells.add(ca.optString(c)) }
+                            rows.add(rowCells)
+                        }
+                    }
+                    tables.add(ExtractedTable(o.optString("anchorId"), o.optString("caption"), hdrs, rows))
+                }
+            }
+            val linksArr = root.optJSONArray("links")
+            val links = ArrayList<ExtractedLink>()
+            if (linksArr != null) {
+                for (i in 0 until linksArr.length()) {
+                    val o = linksArr.getJSONObject(i)
+                    links.add(ExtractedLink(o.optString("text"), o.optString("href"), o.optString("blockAnchor")))
+                }
+            }
+            LReadSnapshot(
+                snapshotId = snapshotId,
+                canonicalUrl = root.optString("url", tab.url),
+                title = root.optString("title", tab.title),
+                author = root.optString("author", ""),
+                completeness = if (isLogin) ContentCompleteness.LOGIN_REQUIRED else ContentCompleteness.FULL,
+                blocks = blocks,
+                tables = tables,
+                links = links
+            )
+        }.getOrNull()
+    }
+
+    suspend fun toggleReaderMode(tab: BrowserTabItem) {
+        if (tab.readerModeActive) {
+            tab.readerModeActive = false
+            return
+        }
+        val snap = captureLReadSnapshotFromTab(tab)
+        if (snap != null && snap.blocks.isNotEmpty()) {
+            tab.readerSnapshot = snap
+            tab.readerModeActive = true
+        } else {
+            lastToastMessage = "当前页面暂未识别到可重排的文章主体"
+        }
+    }
+
+    suspend fun restoreHiddenElementsOnTab(tab: BrowserTabItem) {
+        val count = evaluateJs(tab, "window.__omsRestoreHiddenElements ? window.__omsRestoreHiddenElements() : 0")
+        lastToastMessage = "已恢复本页隐藏元素与滚动状态 ($count 处)"
+    }
+
+    fun reloadTabUnfilteredOnce(tab: BrowserTabItem) {
+        tab.readerModeActive = false
+        runtime.adAndSchemeGuard.enableTemporaryRawLoadForTab(tab.tabId)
+        tab.webView?.reload()
+        lastToastMessage = "本次已按原样重新加载（强制代理规则保持不变）"
+    }
+
+    suspend fun highlightQuoteInTab(tab: BrowserTabItem, exactQuote: String, blockAnchor: String): String {
+        tab.readerModeActive = false
+        val js = BrowserDocumentScripts.buildHighlightQuoteScript(
+            escapedExact = JSONObject.quote(exactQuote),
+            escapedBlockAnchor = JSONObject.quote(blockAnchor)
+        )
+        val raw = evaluateJs(tab, js)
+        return runCatching { JSONObject(raw).optString("status", "NOT_FOUND") }.getOrDefault("NOT_FOUND")
+    }
+
+    suspend fun evaluateJs(tab: BrowserTabItem, script: String): String = withContext(Dispatchers.Main) {
+        val wv = tab.webView ?: return@withContext ""
+        suspendCancellableCoroutine { cont ->
+            wv.evaluateJavascript(script) { raw ->
+                if (!cont.isActive) return@evaluateJavascript
+                val unquoted = if (raw != null && raw.startsWith("\"") && raw.endsWith("\"")) {
+                    runCatching { JSONObject("{\"v\":$raw}").optString("v", "") }.getOrDefault(raw)
+                } else {
+                    raw ?: ""
+                }
+                cont.resume(unquoted)
+            }
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled", "RequiresFeature")
+    fun ensureWebViewCreated(tab: BrowserTabItem): TouchUnimpededWebView {
+        tab.webView?.let { return it }
+        val wrapper = MutableContextWrapper(currentActivity ?: appContext)
+        tab.contextWrapper = wrapper
+
+        val wv = TouchUnimpededWebView(wrapper).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_YES
+            settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                databaseEnabled = true
+                useWideViewPort = true
+                loadWithOverviewMode = true
+                setSupportMultipleWindows(true)
+                javaScriptCanOpenWindowsAutomatically = true
+                allowFileAccess = false
+                allowContentAccess = true
+                userAgentString = UaAndUrlSanitizer.sanitizeStandardChromeUserAgent(
+                    WebSettings.getDefaultUserAgent(appContext)
+                )
+            }
+
+            val cm = CookieManager.getInstance()
+            cm.setAcceptCookie(true)
+            cm.setAcceptThirdPartyCookies(this, true)
+
+            // Install modern AndroidX DocumentStartJavaScript + WebMessageListener (replaces @JavascriptInterface!)
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+                WebViewCompat.addWebMessageListener(
+                    this,
+                    "omsBridge",
+                    setOf("*")
+                ) { _, message, _, _, _ ->
+                    val data = message.data ?: return@addWebMessageListener
+                    runCatching {
+                        val obj = JSONObject(data)
+                        if (obj.optString("type") == "selection_changed") {
+                            tab.selectedText = obj.optString("text")
+                            tab.selectedBlockAnchor = obj.optString("blockAnchor")
+                        }
+                    }
+                }
+            }
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                WebViewCompat.addDocumentStartJavaScript(
+                    this,
+                    BrowserDocumentScripts.buildDocumentStartBootstrapScript(
+                        blockWebRtcUdp = true,
+                        enableCosmeticClean = !runtime.adAndSchemeGuard.isTemporaryRawLoadEnabled(tab.tabId)
+                    ),
+                    setOf("*")
+                )
+            }
+
+            webViewClient = object : WebViewClient() {
+                // P1-6: Automatically answer ONLY our in-process loopback gateway's 407 challenge!
+                override fun onReceivedHttpAuthRequest(
+                    view: WebView?,
+                    handler: HttpAuthHandler?,
+                    host: String?,
+                    realm: String?
+                ) {
+                    val gw = runtime.proxyGateway
+                    if (handler != null && gw.matchesLocalAuthChallenge(host, gw.port, realm)) {
+                        handler.proceed(gw.authUser, gw.authSecret)
+                    } else {
+                        super.onReceivedHttpAuthRequest(view, handler, host, realm)
+                    }
+                }
+
+                // P2-2: Return empty 204 ONLY on verified ad blacklist hits; return `null` for all allowed requests!
+                override fun shouldInterceptRequest(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): WebResourceResponse? {
+                    val req = request ?: return null
+                    val reqUrl = req.url?.toString().orEmpty()
+                    req.url?.host?.let { h -> tab.observedPageHosts.add(h.lowercase()) }
+                    return when (val v = runtime.adAndSchemeGuard.evaluateRequest(
+                        tabId = tab.tabId,
+                        pageUrl = tab.url,
+                        requestUrl = reqUrl,
+                        isMainFrame = req.isForMainFrame
+                    )) {
+                        is RequestFilterVerdict.AllowToKernel -> null
+                        is RequestFilterVerdict.BlockEmptyResponse -> {
+                            tab.blockedAdRuleIds.add(v.ruleId)
+                            WebResourceResponse(
+                                "text/plain",
+                                "UTF-8",
+                                204,
+                                "No Content",
+                                mapOf("Access-Control-Allow-Origin" to "*"),
+                                ByteArrayInputStream(ByteArray(0))
+                            )
+                        }
+                    }
+                }
+
+                // P2-3: Block automatic external App scheme hijacking (`intent://`, `zhihu://`, `tbopen://`)
+                override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                    val rawTarget = request?.url?.toString().orEmpty()
+                    return when (val v = runtime.adAndSchemeGuard.evaluateNavigationScheme(rawTarget)) {
+                        is NavigationSchemeVerdict.AllowInBrowser -> false
+                        is NavigationSchemeVerdict.BlockAppHijack -> {
+                            tab.blockedAppHijack = BlockedHijackPrompt(v.scheme, v.appDisplayName, v.rawUrl)
+                            true
+                        }
+                        is NavigationSchemeVerdict.AllowExternalAppOnce,
+                        is NavigationSchemeVerdict.PromptSystemAction -> {
+                            runCatching {
+                                val intent = android.content.Intent.parseUri(rawTarget, android.content.Intent.URI_INTENT_SCHEME)
+                                intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                                (currentActivity ?: appContext).startActivity(intent)
+                            }
+                            true
+                        }
+                    }
+                }
+
+                override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                    tab.isLoading = true
+                    tab.selectedText = ""
+                    if (!url.isNullOrBlank()) {
+                        tab.url = url
+                        tab.observedPageHosts.clear()
+                        Uri.parse(url).host?.let { tab.observedPageHosts.add(it.lowercase()) }
+                    }
+                }
+
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    tab.isLoading = false
+                    runtime.adAndSchemeGuard.clearTemporaryRawLoadForTab(tab.tabId)
+                    if (!url.isNullOrBlank()) {
+                        tab.url = url
+                        val detectedBadge = AiSearchRouter.detectResultPageBadge(url)
+                        if (detectedBadge != null && tab.aiSearchSummaryBadge == null) {
+                            tab.aiSearchSummaryBadge = detectedBadge
+                        } else if (detectedBadge == null && tab.aiSearchSummaryBadge != null && !url.contains("search") && !url.contains("scholar")) {
+                            // Clear search result digest pill when user clicks through into an article/paper detail page
+                            tab.aiSearchSummaryBadge = null
+                        }
+                    }
+                    val pageTitle = view?.title?.trim().orEmpty()
+                    if (pageTitle.isNotBlank()) tab.title = pageTitle
+                    if (tab.pendingRestoreScrollY > 0 && view != null) {
+                        val targetY = tab.pendingRestoreScrollY
+                        tab.pendingRestoreScrollY = 0
+                        view.postDelayed({ view.scrollTo(0, targetY) }, 220L)
+                    }
+                    if (tab.plane == TabPlane.HUMAN && !url.isNullOrBlank()) {
+                        runtime.recordHistory(url, tab.title)
+                    }
+                    runtime.persistTabsState()
+                    runCatching { CookieManager.getInstance().flush() }
+                }
+
+                override fun onReceivedError(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                    error: WebResourceError?
+                ) {
+                    if (request?.isForMainFrame != true) return
+                    val failedHost = request.url?.host.orEmpty()
+                    val decision = runtime.ruleEngine.decide(failedHost)
+                    val latestDiag = runtime.proxyGateway.diagnostics.latestForHost(failedHost)
+                    tab.loadError = TabLoadErrorInfo(
+                        failedHost = failedHost,
+                        errorCode = error?.errorCode ?: -1,
+                        description = error?.description?.toString().orEmpty(),
+                        routeAction = decision.action,
+                        gatewayStage = latestDiag?.stage,
+                        gatewayDetail = latestDiag?.errorSummary.orEmpty()
+                    )
+                }
+            }
+
+            webChromeClient = object : WebChromeClient() {
+                override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                    tab.progress = newProgress
+                }
+
+                override fun onReceivedTitle(view: WebView?, title: String?) {
+                    if (!title.isNullOrBlank()) tab.title = title
+                }
+
+                // B0: OAuth popup child window support (`target="_blank"` / `window.open` sign-in flows)
+                override fun onCreateWindow(
+                    view: WebView?,
+                    isDialog: Boolean,
+                    isUserGesture: Boolean,
+                    resultMsg: Message?
+                ): Boolean {
+                    if (!isUserGesture) return false
+                    val popupTab = openHumanTab("", switchToTab = true)
+                    val childWv = ensureWebViewCreated(popupTab)
+                    val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                    transport.webView = childWv
+                    resultMsg.sendToTarget()
+                    return true
+                }
+
+                // B0: File upload chooser (`<input type="file">`)
+                override fun onShowFileChooser(
+                    webView: WebView?,
+                    filePathCallback: ValueCallback<Array<Uri>>?,
+                    fileChooserParams: FileChooserParams?
+                ): Boolean {
+                    pendingFileChooserCallback?.onReceiveValue(null)
+                    pendingFileChooserCallback = filePathCallback
+                    onRequestOpenFileChooser?.invoke()
+                    return true
+                }
+
+                // B0: Fullscreen video playback
+                override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                    fullscreenCustomView = view
+                    fullscreenCallback = callback
+                }
+
+                override fun onHideCustomView() {
+                    fullscreenCustomView = null
+                    fullscreenCallback = null
+                }
+            }
+
+            // Track scroll offset for cold-restart tab recovery
+            setOnScrollChangeListener { _, _, scrollY, _, _ ->
+                tab.lastScrollY = scrollY
+            }
+
+            // Native long-press menu on links & images (`HitTestResult`)
+            setOnLongClickListener { v ->
+                val wvSelf = v as? WebView ?: return@setOnLongClickListener false
+                val hit = wvSelf.hitTestResult
+                val extra = hit.extra?.takeIf { it.isNotBlank() } ?: return@setOnLongClickListener false
+                when (hit.type) {
+                    WebView.HitTestResult.SRC_ANCHOR_TYPE -> {
+                        tab.longPressTarget = LongPressHitTarget(linkUrl = extra, imageUrl = null)
+                        true
+                    }
+                    WebView.HitTestResult.IMAGE_TYPE -> {
+                        tab.longPressTarget = LongPressHitTarget(linkUrl = null, imageUrl = extra)
+                        true
+                    }
+                    WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE -> {
+                        tab.longPressTarget = LongPressHitTarget(linkUrl = extra, imageUrl = extra)
+                        true
+                    }
+                    else -> false
+                }
+            }
+
+            // P1-5 & B0: Self-governed proxy-aware downloader
+            setDownloadListener { dlUrl, _, _, _, _ ->
+                downloadUrlControlled(dlUrl)
+            }
+        }
+
+        tab.webView = wv
+        return wv
+    }
+}
