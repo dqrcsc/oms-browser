@@ -3,4 +3,5 @@
     <files-path name="verification_reports" path="reports/" />
     <files-path name="controlled_downloads" path="downloads/" />
     <cache-path name="verified_ota" path="verified_ota/" />
+    <cache-path name="vault_packages" path="vault_packages/" />
 </paths>

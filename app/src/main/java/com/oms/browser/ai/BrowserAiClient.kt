@@ -37,6 +37,12 @@ data class AiEndpointConfig(
     val baseUrl: String = "",
     val modelName: String = ""
 ) {
+    val maskedKeySummary: String
+        get() {
+            val k = apiKey.trim()
+            if (k.isEmpty()) return "未配置密钥"
+            return if (k.length <= 10) "${k.take(3)}***" else "${k.take(5)}…${k.takeLast(4)}"
+        }
     val effectiveModel: String
         get() = modelName.ifBlank {
             when (provider) {
@@ -58,6 +64,19 @@ data class AiEndpointConfig(
     val isLiveModelConfigured: Boolean
         get() = provider != AiProviderKind.OFFLINE_FIXTURE && apiKey.isNotBlank()
 }
+
+data class ModelConnectivityResult(
+    val ok: Boolean,
+    val latencyMs: Long,
+    val modelUsed: String,
+    val message: String
+)
+
+data class AmbientAiPreDigest(
+    val englishSlug: String,
+    val takeaways: List<String>,
+    val suggestedTriage: String
+)
 
 /**
  * Android Keystore AES-256-GCM encrypted credential store + citation-grounded LLM client
@@ -149,6 +168,99 @@ class BrowserAiClient(
         }
 
         return parseAndVerifyModelAnswer(rawModelJson, task, adopted, missingPages, targetUsed)
+    }
+
+    /**
+     * Live ping probe for Settings Center: tests API Key validity, model name, and built-in proxy routing.
+     */
+    fun testModelConnectivityBlocking(candidateConfig: AiEndpointConfig? = null): ModelConnectivityResult {
+        val cfg = candidateConfig ?: loadConfig()
+        if (!cfg.isLiveModelConfigured) {
+            return ModelConnectivityResult(false, 0L, cfg.effectiveModel, "请先选择服务商并填入有效的 API Key")
+        }
+        val startMs = System.currentTimeMillis()
+        return try {
+            val sysPrompt = "Respond strictly with JSON: {\"ok\":true}"
+            val raw = when (cfg.provider) {
+                AiProviderKind.GEMINI -> callGeminiBlocking(cfg, sysPrompt, "ping", readTimeoutSec = 12)
+                AiProviderKind.OPENAI_COMPAT -> callOpenAiCompatBlocking(cfg, sysPrompt, "ping", readTimeoutSec = 12)
+                AiProviderKind.OFFLINE_FIXTURE -> error("Unreachable")
+            }
+            val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+            if (raw.isNotBlank()) {
+                ModelConnectivityResult(
+                    ok = true,
+                    latencyMs = elapsed,
+                    modelUsed = cfg.effectiveModel,
+                    message = "✓ 连通成功 · 模型 ${cfg.effectiveModel} · 耗时 ${elapsed}ms"
+                )
+            } else {
+                ModelConnectivityResult(false, elapsed, cfg.effectiveModel, "接口返回空内容，请检查模型名是否正确")
+            }
+        } catch (err: Throwable) {
+            val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+            ModelConnectivityResult(
+                ok = false,
+                latencyMs = elapsed,
+                modelUsed = cfg.effectiveModel,
+                message = "连接失败 (${elapsed}ms)：${err.message ?: "请检查代理节点或 API Key"}"
+            )
+        }
+    }
+
+    /**
+     * Lightweight background digest for ambient article / paper / video capture:
+     * generates a clean lowercase underscore English slug + 3 concise Chinese takeaways + suggested triage.
+     */
+    fun generateAmbientPreDigestBlocking(
+        title: String,
+        url: String,
+        sourceKind: String,
+        excerpt: String
+    ): AmbientAiPreDigest? {
+        val cfg = loadConfig()
+        if (!cfg.isLiveModelConfigured) return null
+        val sysPrompt = """
+            你是个人第二大脑的初筛策展助手。请根据给定的网页/论文/视频片段输出严格 JSON（不要加代码块围栏）：
+            {
+              "englishSlug": "3到6个英文小写单词下划线连接的文件名短标识，如 kv_cache_compression_survey",
+              "takeaways": [
+                "核心干货或论点 1（简练中文，<= 55字）",
+                "核心方法或关键事实 2（简练中文，<= 55字）",
+                "适用边界或启发 3（简练中文，<= 55字）"
+              ],
+              "suggestedTriage": "reference | process_later"
+            }
+        """.trimIndent()
+        val userPrompt = "类型：$sourceKind\n标题：$title\n链接：$url\n正文/字幕摘录：\n${excerpt.take(9000)}"
+        val raw = runCatching {
+            when (cfg.provider) {
+                AiProviderKind.GEMINI -> callGeminiBlocking(cfg, sysPrompt, userPrompt, readTimeoutSec = 18)
+                AiProviderKind.OPENAI_COMPAT -> callOpenAiCompatBlocking(cfg, sysPrompt, userPrompt, readTimeoutSec = 18)
+                AiProviderKind.OFFLINE_FIXTURE -> ""
+            }
+        }.getOrDefault("")
+        val cleaned = raw.trim().removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
+        val obj = runCatching { JSONObject(cleaned) }.getOrNull() ?: return null
+        val slug = obj.optString("englishSlug").lowercase()
+            .replace(Regex("""[^a-z0-9]+"""), "_")
+            .trim('_')
+            .take(52)
+        val arr = obj.optJSONArray("takeaways") ?: JSONArray()
+        val bullets = ArrayList<String>()
+        for (i in 0 until arr.length()) {
+            val line = arr.optString(i).trim()
+            if (line.isNotEmpty()) bullets.add(line)
+        }
+        if (bullets.isEmpty()) return null
+        val triage = obj.optString("suggestedTriage", "process_later").lowercase().let {
+            if (it in setOf("keep_raw", "reference", "process_later", "process_now")) it else "process_later"
+        }
+        return AmbientAiPreDigest(
+            englishSlug = slug,
+            takeaways = bullets.take(4),
+            suggestedTriage = triage
+        )
     }
 
     /**

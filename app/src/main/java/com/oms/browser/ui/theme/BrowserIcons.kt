@@ -556,4 +556,64 @@ object BrowserIcons {
             }
         }
     }
+
+    val Settings: ImageVector by lazy {
+        strokeIcon("Settings") {
+            linePath {
+                moveTo(12f, 15.2f)
+                curveTo(13.77f, 15.2f, 15.2f, 13.77f, 15.2f, 12f)
+                curveTo(15.2f, 10.23f, 13.77f, 8.8f, 12f, 8.8f)
+                curveTo(10.23f, 8.8f, 8.8f, 10.23f, 8.8f, 12f)
+                curveTo(8.8f, 13.77f, 10.23f, 15.2f, 12f, 15.2f)
+                close()
+                moveTo(12f, 3.2f); verticalLineTo(5.4f)
+                moveTo(12f, 18.6f); verticalLineTo(20.8f)
+                moveTo(3.2f, 12f); horizontalLineTo(5.4f)
+                moveTo(18.6f, 12f); horizontalLineTo(20.8f)
+                moveTo(5.8f, 5.8f); lineTo(7.4f, 7.4f)
+                moveTo(16.6f, 16.6f); lineTo(18.2f, 18.2f)
+                moveTo(18.2f, 5.8f); lineTo(16.6f, 7.4f)
+                moveTo(7.4f, 16.6f); lineTo(5.8f, 18.2f)
+            }
+        }
+    }
+
+    val Eye: ImageVector by lazy {
+        strokeIcon("Eye") {
+            linePath {
+                moveTo(2.5f, 12f)
+                curveTo(4.4f, 7.8f, 7.9f, 5.5f, 12f, 5.5f)
+                curveTo(16.1f, 5.5f, 19.6f, 7.8f, 21.5f, 12f)
+                curveTo(19.6f, 16.2f, 16.1f, 18.5f, 12f, 18.5f)
+                curveTo(7.9f, 18.5f, 4.4f, 16.2f, 2.5f, 12f)
+                close()
+                moveTo(14.5f, 12f)
+                curveTo(14.5f, 13.38f, 13.38f, 14.5f, 12f, 14.5f)
+                curveTo(10.62f, 14.5f, 9.5f, 13.38f, 9.5f, 12f)
+                curveTo(9.5f, 10.62f, 10.62f, 9.5f, 12f, 9.5f)
+                curveTo(13.38f, 9.5f, 14.5f, 10.62f, 14.5f, 12f)
+                close()
+            }
+        }
+    }
+
+    val Video: ImageVector by lazy {
+        strokeIcon("Video") {
+            linePath(fillAlpha = 0.12f) {
+                moveTo(4f, 6f)
+                horizontalLineTo(16f)
+                curveTo(16.8f, 6f, 17.5f, 6.7f, 17.5f, 7.5f)
+                verticalLineTo(16.5f)
+                curveTo(17.5f, 17.3f, 16.8f, 18f, 16f, 18f)
+                horizontalLineTo(4f)
+                curveTo(3.2f, 18f, 2.5f, 17.3f, 2.5f, 16.5f)
+                verticalLineTo(7.5f)
+                curveTo(2.5f, 6.7f, 3.2f, 6f, 4f, 6f)
+                close()
+            }
+            linePath {
+                moveTo(17.5f, 10.2f); lineTo(21.5f, 7.6f); verticalLineTo(16.4f); lineTo(17.5f, 13.8f)
+            }
+        }
+    }
 }

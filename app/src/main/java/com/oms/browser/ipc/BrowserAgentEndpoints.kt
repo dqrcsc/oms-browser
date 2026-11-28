@@ -46,6 +46,7 @@ class BrowserAgentService : Service() {
         const val MSG_OBSERVE_PAGE = 106
         const val MSG_ACT_ON_PAGE = 107
         const val MSG_SYNC_PROXY_SUB = 108
+        const val MSG_SYNC_AI_AND_CONFIG = 109
         const val MSG_RPC_REPLY = 200
     }
 
@@ -195,6 +196,27 @@ class BrowserAgentService : Service() {
                     enableSubRules = req.optBoolean("enableSubRules", false)
                 )
                 JSONObject().put("ok", true).put("importedNodes", count)
+            }
+
+            MSG_SYNC_AI_AND_CONFIG -> {
+                val key = req.optString("apiKey").trim()
+                if (key.isNotEmpty()) {
+                    val provStr = req.optString("provider", if (key.startsWith("AIza")) "GEMINI" else "OPENAI_COMPAT").uppercase()
+                    val prov = if (provStr.contains("GEMINI")) com.oms.browser.ai.AiProviderKind.GEMINI else com.oms.browser.ai.AiProviderKind.OPENAI_COMPAT
+                    rt.aiClient.saveConfig(
+                        com.oms.browser.ai.AiEndpointConfig(
+                            provider = prov,
+                            apiKey = key,
+                            baseUrl = req.optString("baseUrl"),
+                            modelName = req.optString("model")
+                        )
+                    )
+                }
+                val rawSub = req.optString("rawSubscription").trim()
+                val importedNodes = if (rawSub.isNotEmpty()) {
+                    rt.importSubscriptionTextOrNodes(rawSub, req.optBoolean("enableSubRules", false))
+                } else 0
+                JSONObject().put("ok", true).put("importedNodes", importedNodes).put("aiKeyConfigured", key.isNotEmpty())
             }
 
             else -> JSONObject().put("ok", false).put("error", "UNKNOWN_OP_$code")

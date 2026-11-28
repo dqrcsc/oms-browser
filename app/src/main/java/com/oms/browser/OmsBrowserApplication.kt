@@ -31,10 +31,12 @@ import com.oms.browser.protocol.QingJianTaskCoordinator
 import com.oms.browser.proxy.BrowserStrictProxyGateway
 import com.oms.browser.proxy.RouteAction
 import com.oms.browser.proxy.StrictHostRuleEngine
+import com.oms.browser.settings.BrowserSettingsStore
 import com.oms.browser.system.DefaultBrowserHelper
 import com.oms.browser.tabs.BrowserTabItem
 import com.oms.browser.tabs.BrowserTabPool
 import com.oms.browser.tabs.TabPlane
+import com.oms.browser.vault.AmbientVaultManager
 import com.oms.core.proxy.SmartRegionRouter
 import com.oms.core.proxy.SubscriptionParser
 import kotlinx.coroutines.CompletableDeferred
@@ -99,9 +101,19 @@ class BrowserRuntimeHub(private val appContext: Context) {
     val router = SmartRegionRouter(initialNodes = emptyList())
     val proxyGateway = BrowserStrictProxyGateway(router = router, ruleEngine = ruleEngine)
     val adAndSchemeGuard = AdAndSchemeGuard()
+    val settings = BrowserSettingsStore(appContext)
     val aiClient = BrowserAiClient(appContext, proxyGateway)
     val otaManager = BrowserOtaManager(appContext, scope, proxyGateway)
     val voiceController = VoiceCaptureController(appContext, scope)
+    val ambientVault = AmbientVaultManager(
+        appContext = appContext,
+        scope = scope,
+        settings = settings,
+        aiClient = aiClient,
+        onRecordLocalCuratedNote = { title, url, summaryMd ->
+            saveNoteToVault(title, url, summaryMd, handoffToQingJianApp = false)
+        }
+    )
 
     var isDefaultBrowser by mutableStateOf(false)
         private set
@@ -242,10 +254,15 @@ class BrowserRuntimeHub(private val appContext: Context) {
         preferredEngine: SearchEngineTarget = SearchEngineTarget.AUTO_AI,
         targetTab: BrowserTabItem? = null
     ): ResolvedSearchPlan {
+        val effectiveEngine = if (preferredEngine == SearchEngineTarget.AUTO_AI) {
+            settings.defaultSearchEngine
+        } else {
+            preferredEngine
+        }
         val plan = withContext(Dispatchers.IO) {
             AiSearchRouter.resolveSmartTextBlocking(
                 rawInput = rawInput,
-                preferredEngine = preferredEngine,
+                preferredEngine = effectiveEngine,
                 hasProxyNodes = proxyNodeCount > 0,
                 aiClient = aiClient
             )

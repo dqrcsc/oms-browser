@@ -45,6 +45,7 @@ import com.oms.browser.page.TextQuoteLocator
 import com.oms.browser.page.UaAndUrlSanitizer
 import com.oms.browser.proxy.ConnectionStage
 import com.oms.browser.proxy.RouteAction
+import com.oms.browser.vault.WebVideoTelemetry
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -520,6 +521,36 @@ class BrowserTabPool(
         return runCatching { JSONObject(raw).optString("status", "NOT_FOUND") }.getOrDefault("NOT_FOUND")
     }
 
+    /**
+     * Captures either active `<video>` + CC captions or `L-Read` article/paper blocks into `AmbientVaultManager`.
+     */
+    suspend fun captureTabForAmbientOrManualReview(tab: BrowserTabItem, forceManual: Boolean = false) {
+        if (tab.url.isBlank()) return
+        val rawVideoJson = evaluateJs(tab, BrowserDocumentScripts.buildExtractVideoTelemetryScript())
+        if (rawVideoJson.isNotBlank() && rawVideoJson != "null") {
+            val vo = runCatching { JSONObject(rawVideoJson) }.getOrNull()
+            if (vo != null && vo.optString("type") == "video_telemetry") {
+                runtime.ambientVault.onVideoTelemetryReceived(
+                    telemetry = WebVideoTelemetry(
+                        url = vo.optString("url", tab.url),
+                        title = vo.optString("title", tab.title),
+                        channelName = vo.optString("channel"),
+                        durationSec = vo.optInt("durationSec", 0),
+                        watchedSec = vo.optInt("watchedSec", 0),
+                        description = vo.optString("description"),
+                        captionLang = vo.optString("captionLang"),
+                        captionTranscript = vo.optString("captionTranscript")
+                    ),
+                    forceManual = forceManual
+                )
+                return
+            }
+        }
+        val snap = captureLReadSnapshotFromTab(tab, "snap_amb_${System.currentTimeMillis()}") ?: return
+        if (snap.completeness == ContentCompleteness.LOGIN_REQUIRED && !forceManual) return
+        runtime.ambientVault.captureArticleOrPaperSnapshot(snap, tab.url, forceManual = forceManual)
+    }
+
     suspend fun evaluateJs(tab: BrowserTabItem, script: String): String = withContext(Dispatchers.Main) {
         val wv = tab.webView ?: return@withContext ""
         suspendCancellableCoroutine { cont ->
@@ -576,9 +607,28 @@ class BrowserTabPool(
                     val data = message.data ?: return@addWebMessageListener
                     runCatching {
                         val obj = JSONObject(data)
-                        if (obj.optString("type") == "selection_changed") {
-                            tab.selectedText = obj.optString("text")
-                            tab.selectedBlockAnchor = obj.optString("blockAnchor")
+                        when (obj.optString("type")) {
+                            "selection_changed" -> {
+                                tab.selectedText = obj.optString("text")
+                                tab.selectedBlockAnchor = obj.optString("blockAnchor")
+                            }
+                            "video_telemetry" -> {
+                                if (tab.plane == TabPlane.HUMAN) {
+                                    runtime.ambientVault.onVideoTelemetryReceived(
+                                        WebVideoTelemetry(
+                                            url = obj.optString("url", tab.url),
+                                            title = obj.optString("title", tab.title),
+                                            channelName = obj.optString("channel"),
+                                            durationSec = obj.optInt("durationSec", 0),
+                                            watchedSec = obj.optInt("watchedSec", 0),
+                                            description = obj.optString("description"),
+                                            captionLang = obj.optString("captionLang"),
+                                            captionTranscript = obj.optString("captionTranscript")
+                                        ),
+                                        forceManual = false
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -618,6 +668,7 @@ class BrowserTabPool(
                     val req = request ?: return null
                     val reqUrl = req.url?.toString().orEmpty()
                     req.url?.host?.let { h -> tab.observedPageHosts.add(h.lowercase()) }
+                    if (!runtime.settings.adBlockEnabled) return null
                     return when (val v = runtime.adAndSchemeGuard.evaluateRequest(
                         tabId = tab.tabId,
                         pageUrl = tab.url,

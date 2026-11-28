@@ -203,6 +203,125 @@ object BrowserDocumentScripts {
               } catch (_) {}
             }, 200);
           });
+
+          // 5. Non-intrusive Video & YouTube/Bilibili CC Caption Telemetry (`video_telemetry` -> `omsBridge`)
+          window.__omsVideoCache = { key: '', transcript: '', lang: '', fetching: false, lastPostMs: 0 };
+
+          function formatClock(sec) {
+            var s = Math.max(0, Math.floor(sec || 0));
+            var m = Math.floor(s / 60);
+            var r = s % 60;
+            return String(m).padStart(2, '0') + ':' + String(r).padStart(2, '0');
+          }
+
+          function tryFetchYoutubeCaptions(videoKey) {
+            if (!videoKey || window.__omsVideoCache.key === videoKey || window.__omsVideoCache.fetching) return;
+            try {
+              var pr = window.ytInitialPlayerResponse;
+              var tracks = pr && pr.captions && pr.captions.playerCaptionsTracklistRenderer &&
+                pr.captions.playerCaptionsTracklistRenderer.captionTracks;
+              if (!tracks || !tracks.length) return;
+              var chosen = tracks[0];
+              for (var i = 0; i < tracks.length; i++) {
+                var lc = (tracks[i].languageCode || '').toLowerCase();
+                if (lc.indexOf('zh') === 0) { chosen = tracks[i]; break; }
+                if (lc.indexOf('en') === 0) { chosen = tracks[i]; }
+              }
+              if (!chosen || !chosen.baseUrl) return;
+              window.__omsVideoCache.key = videoKey;
+              window.__omsVideoCache.fetching = true;
+              window.__omsVideoCache.lang = chosen.languageCode || '';
+              var url = chosen.baseUrl.indexOf('fmt=') >= 0 ? chosen.baseUrl : (chosen.baseUrl + '&fmt=json3');
+              fetch(url, { credentials: 'same-origin' })
+                .then(function(r) { return r.text(); })
+                .then(function(txt) {
+                  window.__omsVideoCache.fetching = false;
+                  var lines = [];
+                  if (txt.trim().indexOf('{') === 0) {
+                    var j = JSON.parse(txt);
+                    var evs = j.events || [];
+                    for (var e = 0; e < evs.length && lines.length < 450; e++) {
+                      var segs = evs[e].segs;
+                      if (!segs) continue;
+                      var line = '';
+                      for (var s = 0; s < segs.length; s++) line += (segs[s].utf8 || '');
+                      line = line.replace(/\s+/g, ' ').trim();
+                      if (line) {
+                        var ts = formatClock((evs[e].tStartMs || 0) / 1000);
+                        lines.push('[' + ts + '] ' + line);
+                      }
+                    }
+                  } else {
+                    var doc = new DOMParser().parseFromString(txt, 'text/xml');
+                    var nodes = doc.getElementsByTagName('text');
+                    for (var n = 0; n < nodes.length && lines.length < 450; n++) {
+                      var start = parseFloat(nodes[n].getAttribute('start') || '0');
+                      var t = (nodes[n].textContent || '').replace(/\s+/g, ' ').trim();
+                      if (t) lines.push('[' + formatClock(start) + '] ' + t);
+                    }
+                  }
+                  if (lines.length > 0) {
+                    window.__omsVideoCache.transcript = lines.join('\n').slice(0, 32000);
+                    emitVideoTelemetry(true);
+                  }
+                })
+                .catch(function() { window.__omsVideoCache.fetching = false; });
+            } catch (_) {
+              window.__omsVideoCache.fetching = false;
+            }
+          }
+
+          window.__omsCollectVideoTelemetry = function() {
+            var v = document.querySelector('video');
+            var host = (location.hostname || '').toLowerCase();
+            var isVideoSite = host.indexOf('youtube.com') >= 0 || host.indexOf('youtu.be') >= 0 || host.indexOf('bilibili.com') >= 0;
+            if (!v && !isVideoSite) return null;
+
+            var dur = v && isFinite(v.duration) ? Math.floor(v.duration) : 0;
+            var cur = v && isFinite(v.currentTime) ? Math.floor(v.currentTime) : 0;
+            if (!isVideoSite && dur < 20 && cur < 5) return null;
+
+            if (host.indexOf('youtube.com') >= 0) {
+              tryFetchYoutubeCaptions(location.href);
+            }
+
+            var chEl = document.querySelector(
+              'ytd-channel-name a, .slim-owner-channel-name, .up-name, .bili-video-card__info--author, [itemprop="author"], meta[name="author"]'
+            );
+            var channel = chEl ? (chEl.content || chEl.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 80) : '';
+            var descEl = document.querySelector(
+              '#description-inline-expander, .slim-video-metadata-description, .basic-desc-info, meta[name="description"], meta[property="og:description"]'
+            );
+            var desc = descEl ? (descEl.content || descEl.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 1200) : '';
+            return {
+              type: 'video_telemetry',
+              url: location.href,
+              title: (document.title || '').replace(/\s*-\s*(YouTube|哔哩哔哩.*)$/i, '').trim() || document.title,
+              channel: channel,
+              durationSec: dur,
+              watchedSec: cur,
+              description: desc,
+              captionLang: window.__omsVideoCache.lang || '',
+              captionTranscript: window.__omsVideoCache.transcript || ''
+            };
+          };
+
+          function emitVideoTelemetry(force) {
+            try {
+              var now = Date.now();
+              if (!force && now - (window.__omsVideoCache.lastPostMs || 0) < 6000) return;
+              if (!window.omsBridge || typeof window.omsBridge.postMessage !== 'function') return;
+              var data = window.__omsCollectVideoTelemetry();
+              if (!data) return;
+              if (!force && data.watchedSec < 8 && !data.captionTranscript) return;
+              window.__omsVideoCache.lastPostMs = now;
+              window.omsBridge.postMessage(JSON.stringify(data));
+            } catch (_) {}
+          }
+
+          document.addEventListener('timeupdate', function(ev) {
+            if (ev && ev.target && ev.target.tagName === 'VIDEO') emitVideoTelemetry(false);
+          }, true);
         })();
     """.trimIndent()
 
@@ -419,6 +538,19 @@ object BrowserDocumentScripts {
             CSS.highlights.set('oms-source-quote', new Highlight(r));
           }
           return JSON.stringify({ status: 'LOCATED_UNIQUE' });
+        })();
+    """.trimIndent()
+
+    /**
+     * Reads current video metadata, playback progress, and cached CC captions on demand.
+     */
+    fun buildExtractVideoTelemetryScript(): String = """
+        (function() {
+          if (typeof window.__omsCollectVideoTelemetry === 'function') {
+            var d = window.__omsCollectVideoTelemetry();
+            return d ? JSON.stringify(d) : '';
+          }
+          return '';
         })();
     """.trimIndent()
 }

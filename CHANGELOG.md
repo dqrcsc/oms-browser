@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.0] - 2026-11-28
+
+### 新功能 (Features)
+- **一级浏览器设置与 AI 中心 (`BrowserSettingsSheet`)**：新增独立 `⚙️ 设置` 入口（起始页顶栏与 `⋯` 菜单置顶），支持 Google Gemini / OpenAI 兼容服务商可视化配置、密钥明暗文查看与一键粘贴、模型快速切换（`gemini-2.5-flash` / `gemini-2.5-pro` 等）、经内置分流网关的 **实时连通性与延迟测试**，以及 `scripts/push-config-to-phone.sh` Mac 一键同步脚本。
+- **文章 / 论文 / 视频无感同步采集 (`AmbientVaultManager`)**：有效阅读停留达标（支持 15s/25s/45s 切换）或观看 YouTube / Bilibili / HTML5 视频时，后台静默提取 `L-Read` 正文、视频观看进度时间戳与 YouTube 页面内嵌 CC 字幕轨，并由 AI 预提炼 3 条核心要点与英文 `slug` 收入「✦ 待审沉淀箱」，阅读与观影全程零弹窗打断。
+- **手机端审核直通个人知识库 Vault 闭环**：在 `✦` 抽屉首屏支持调整 `triage` 分诊与补充个人想法（严格分离至 `03_ideas/seeds/`），点击「审核通过」即经同签名青简免弹窗通道加密同步至 Mac `omsd`，自动按个人知识库规范安全落盘至 `/Users/dqrcsc/entropy/thoughts/01_inputs/{articles/web,papers,video}/` 与 `03_ideas/seeds/`。
+
 ## [0.4.0] - 2026-11-28
 
 ### 新功能 (Features)

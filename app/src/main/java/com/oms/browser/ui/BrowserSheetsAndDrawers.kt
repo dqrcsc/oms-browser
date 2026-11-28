@@ -78,6 +78,9 @@ import com.oms.browser.protocol.TaskScenario
 import com.oms.browser.proxy.RouteAction
 import com.oms.browser.tabs.BrowserTabItem
 import com.oms.browser.tabs.TabPlane
+import com.oms.browser.vault.AmbientVaultManager
+import com.oms.browser.vault.VaultSourceKind
+import com.oms.browser.vault.VaultTriageChoice
 import com.oms.browser.ui.theme.BrowserAppearanceMode
 import com.oms.browser.ui.theme.BrowserCircleIconButton
 import com.oms.browser.ui.theme.BrowserFeedbackController
@@ -794,6 +797,7 @@ fun QuickMenuAndThemeSheet(
     onOpenFindInPage: () -> Unit,
     onOpenBookmarksHistory: () -> Unit,
     onOpenProxyHub: () -> Unit,
+    onOpenSettings: () -> Unit = {},
     onRequestSetDefaultBrowser: () -> Unit = {},
     onOpenDiagnosticsLab: () -> Unit,
     onDismiss: () -> Unit
@@ -870,6 +874,45 @@ fun QuickMenuAndThemeSheet(
                         )
                     }
                 }
+            }
+        }
+
+        // First-Class Settings & Gemini Key Entry Banner
+        val aiCfgSummary = remember { runtime.aiClient.loadConfig() }
+        BrowserSurfaceCard(
+            cornerRadius = 15.dp,
+            containerColor = if (aiCfgSummary.isLiveModelConfigured) palette.cardSurface else palette.accentSoft,
+            borderColor = if (aiCfgSummary.isLiveModelConfigured) palette.hairline else palette.accent.copy(alpha = 0.5f),
+            contentPadding = PaddingValues(horizontal = 13.dp, vertical = 11.dp),
+            onClick = {
+                onDismiss()
+                onOpenSettings()
+            }
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(BrowserIcons.Settings, contentDescription = null, tint = palette.accent, modifier = Modifier.size(19.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("设置中心 · Google Gemini 与无感沉淀", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                        Text(
+                            if (aiCfgSummary.isLiveModelConfigured) "已配置 ${aiCfgSummary.effectiveModel} (${aiCfgSummary.maskedKeySummary})"
+                            else "点此配置 Gemini API Key、模型切换与无感伴读开关",
+                            fontSize = 11.5.sp,
+                            color = palette.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                Text("设置 ›", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = palette.accent)
             }
         }
 
@@ -1374,16 +1417,20 @@ fun QingJianCompanionSheet(
     initialQuestion: String? = null,
     autoStartOnOpen: Boolean = false,
     onSelectTask: (String) -> Unit,
-    onOpenDiagnostics: () -> Unit,
+    onOpenSettings: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val palette = BrowserTheme.colors
     val scope = rememberCoroutineScope()
+    val pendingReviewList = runtime.ambientVault.pendingItems
     var modeTab by remember {
         mutableIntStateOf(
-            if (!initialQuestion.isNullOrBlank() || autoStartOnOpen) 0
-            else if (focusedTaskId != null && activeTab?.selectedText.isNullOrBlank()) 1
-            else 0
+            when {
+                !initialQuestion.isNullOrBlank() || autoStartOnOpen || !activeTab?.selectedText.isNullOrBlank() -> 1
+                pendingReviewList.isNotEmpty() -> 0
+                focusedTaskId != null -> 2
+                else -> 0
+            }
         )
     }
     var targetChoice by remember { mutableStateOf(ProcessingTarget.ON_DEVICE) }
@@ -1394,6 +1441,7 @@ fun QingJianCompanionSheet(
     var urlBInput by remember { mutableStateOf("https://www.stats.gov.cn/sj/zxfb/202502/t20250228_1958817.html") }
     var qaResponseText by remember { mutableStateOf("") }
     var isModelRunning by remember { mutableStateOf(false) }
+    var isCapturingCurrent by remember { mutableStateOf(false) }
 
     val aiCfg = remember { runtime.aiClient.loadConfig() }
     val allSavedTasks = runtime.localCoordinator.allTasksSnapshot()
@@ -1453,6 +1501,7 @@ fun QingJianCompanionSheet(
 
     LaunchedEffect(autoStartOnOpen, initialQuestion) {
         if (autoStartOnOpen && activeTab != null) {
+            modeTab = 1
             runSinglePageOrSelectionQa()
         }
     }
@@ -1473,47 +1522,223 @@ fun QingJianCompanionSheet(
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Icon(BrowserIcons.Sparkles, contentDescription = null, tint = palette.accent, modifier = Modifier.size(20.dp))
                 Column {
-                    Text("青简伴读与后台查证", fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                    Text("青简伴读与知识沉淀", fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
                     Text(
-                        if (aiCfg.isLiveModelConfigured) "实时模型：${aiCfg.effectiveModel}" else "离线引文核验引擎 · 点右侧配置模型",
+                        if (aiCfg.isLiveModelConfigured) "实时模型：${aiCfg.effectiveModel}" else "未配模型 Key · 点右侧设置配置 Gemini",
                         fontSize = 11.5.sp,
-                        color = palette.textSecondary
+                        color = if (aiCfg.isLiveModelConfigured) palette.textSecondary else palette.warning
                     )
                 }
             }
             BrowserSecondaryButton(
-                label = if (aiCfg.isLiveModelConfigured) "切换模型" else "配模型",
-                icon = BrowserIcons.Sliders,
+                label = if (aiCfg.isLiveModelConfigured) "模型设置" else "配 Gemini",
+                icon = BrowserIcons.Settings,
                 height = 32.dp,
-                onClick = onOpenDiagnostics
+                onClick = onOpenSettings
             )
         }
 
         BrowserSlidingSegmentedBar(
             items = listOf(
-                BrowserSegmentItem(0, "问选段 · 本页"),
-                BrowserSegmentItem(1, "双页后台查证"),
-                BrowserSegmentItem(2, "已存笔记 (${runtime.curatedVaultNotes.size})")
+                BrowserSegmentItem(
+                    0,
+                    "待审 (${pendingReviewList.size})",
+                    dotColor = if (pendingReviewList.isNotEmpty()) palette.accent else null
+                ),
+                BrowserSegmentItem(1, "问本页"),
+                BrowserSegmentItem(2, "双页查证"),
+                BrowserSegmentItem(3, "已存 (${runtime.curatedVaultNotes.size})")
             ),
             selected = modeTab,
             onSelect = { modeTab = it },
             modifier = Modifier.fillMaxWidth()
         )
 
-        BrowserSlidingSegmentedBar(
-            items = listOf(
-                BrowserSegmentItem(ProcessingTarget.ON_DEVICE, "内置代理直连"),
-                BrowserSegmentItem(ProcessingTarget.MAC_OMSD, "Mac 重脑协同"),
-                BrowserSegmentItem(ProcessingTarget.CLOUD_PROVIDER, "云端 API")
-            ),
-            selected = targetChoice,
-            onSelect = { targetChoice = it },
-            modifier = Modifier.fillMaxWidth(),
-            height = 32.dp
-        )
-
         when (modeTab) {
             0 -> {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (activeTab != null && activeTab.url.isNotBlank()) {
+                        BrowserSecondaryButton(
+                            label = if (isCapturingCurrent) "提取并提炼中…" else "+ 采入当前网页/视频",
+                            icon = BrowserIcons.Sparkles,
+                            enabled = !isCapturingCurrent,
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                scope.launch {
+                                    isCapturingCurrent = true
+                                    runtime.tabPool.captureTabForAmbientOrManualReview(activeTab, forceManual = true)
+                                    isCapturingCurrent = false
+                                    BrowserFeedbackController.show("已将当前内容提取至待审沉淀箱", BrowserToastKind.SUCCESS)
+                                }
+                            }
+                        )
+                    }
+                    if (pendingReviewList.size > 1) {
+                        BrowserPrimaryButton(
+                            label = "一键全过审 (${pendingReviewList.size})",
+                            icon = BrowserIcons.Check,
+                            onClick = {
+                                scope.launch {
+                                    val cnt = runtime.ambientVault.approveAllPending()
+                                    BrowserFeedbackController.show("已将 $cnt 条内容经青简同步写入个人知识库", BrowserToastKind.SUCCESS)
+                                }
+                            }
+                        )
+                    }
+                }
+
+                if (pendingReviewList.isEmpty()) {
+                    BrowserSurfaceCard(modifier = Modifier.fillMaxWidth()) {
+                        Text("待审沉淀箱为空", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "你在浏览深度文章、arXiv 论文（默认停留满 ${runtime.settings.ambientDwellSeconds} 秒）或观看 YouTube / Bilibili 视频时，AI 会在后台无感提取正文或字幕并在此生成待审卡片；你点「审核通过」后即自动按规范写入电脑 Vault。",
+                            fontSize = 12.5.sp,
+                            color = palette.textSecondary,
+                            lineHeight = 19.sp
+                        )
+                    }
+                } else {
+                    pendingReviewList.forEach { item ->
+                        val domain = runCatching { Uri.parse(item.canonicalUrl).host?.removePrefix("www.").orEmpty() }.getOrDefault("")
+                        val videoClock = if (item.sourceKind == VaultSourceKind.VIDEO && item.videoWatchedSec > 0) {
+                            " · ${AmbientVaultManager.formatSecondsClock(item.videoWatchedSec)}"
+                        } else ""
+
+                        BrowserSurfaceCard(
+                            cornerRadius = 16.dp,
+                            borderColor = palette.accent.copy(alpha = 0.35f),
+                            contentPadding = PaddingValues(13.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    "${item.sourceKind.badge}$videoClock · $domain",
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.accent
+                                )
+                                if (item.captionStatus.startsWith("available")) {
+                                    Text("✓ 已含网页字幕", fontSize = 11.sp, color = palette.success)
+                                }
+                            }
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                item.title,
+                                fontSize = 14.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.textPrimary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+
+                            if (item.takeaways.isNotEmpty()) {
+                                Spacer(Modifier.height(6.dp))
+                                item.takeaways.forEach { bullet ->
+                                    Text(
+                                        "• $bullet",
+                                        fontSize = 12.5.sp,
+                                        lineHeight = 18.5.sp,
+                                        color = palette.textSecondary
+                                    )
+                                }
+                            }
+
+                            Spacer(Modifier.height(8.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                VaultTriageChoice.entries.forEach { choice ->
+                                    val selected = item.triage == choice
+                                    val cShape = RoundedCornerShape(12.dp)
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .height(27.dp)
+                                            .browserBounceClick(scaleDown = 0.94f, shape = cShape) {
+                                                runtime.ambientVault.updateDraftReviewFields(item.captureId, triage = choice)
+                                            }
+                                            .background(if (selected) palette.accentSoft else palette.subtleSurface, cShape)
+                                            .border(if (selected) 0.8.dp else 0.5.dp, if (selected) palette.accent else palette.hairline, cShape)
+                                            .padding(horizontal = 9.dp)
+                                    ) {
+                                        Text(
+                                            choice.label,
+                                            fontSize = 11.5.sp,
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                            color = if (selected) palette.accent else palette.textSecondary
+                                        )
+                                    }
+                                }
+                            }
+
+                            Spacer(Modifier.height(8.dp))
+                            OutlinedTextField(
+                                value = item.personalThought,
+                                onValueChange = {
+                                    runtime.ambientVault.updateDraftReviewFields(item.captureId, personalThought = it)
+                                },
+                                placeholder = {
+                                    Text("可选：补一句个人判断或灵感（独立存入 03_ideas/seeds/）", fontSize = 12.sp)
+                                },
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+
+                            Spacer(Modifier.height(10.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                BrowserPrimaryButton(
+                                    label = "审核通过 · 入知识库",
+                                    icon = BrowserIcons.Check,
+                                    height = 36.dp,
+                                    modifier = Modifier.weight(1.6f),
+                                    onClick = {
+                                        scope.launch {
+                                            val delivered = runtime.ambientVault.approveAndDeposit(item.captureId)
+                                            BrowserFeedbackController.show(
+                                                if (delivered) "✓ 已经青简通道自动沉淀至个人知识库"
+                                                else "已归档至本机知识库记录（未检测到手机端青简 App）",
+                                                BrowserToastKind.SUCCESS
+                                            )
+                                        }
+                                    }
+                                )
+                                BrowserSecondaryButton(
+                                    label = "忽略",
+                                    icon = BrowserIcons.Close,
+                                    height = 36.dp,
+                                    modifier = Modifier.weight(0.8f),
+                                    onClick = {
+                                        runtime.ambientVault.dismissReviewItem(item.captureId)
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            1 -> {
+                BrowserSlidingSegmentedBar(
+                    items = listOf(
+                        BrowserSegmentItem(ProcessingTarget.ON_DEVICE, "内置代理直连"),
+                        BrowserSegmentItem(ProcessingTarget.MAC_OMSD, "Mac 重脑协同"),
+                        BrowserSegmentItem(ProcessingTarget.CLOUD_PROVIDER, "云端 API")
+                    ),
+                    selected = targetChoice,
+                    onSelect = { targetChoice = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    height = 32.dp
+                )
+                Spacer(Modifier.height(6.dp))
                 if (!activeTab?.selectedText.isNullOrBlank()) {
                     BrowserSurfaceCard(containerColor = palette.accentSoft, borderColor = palette.accent.copy(alpha = 0.45f)) {
                         Text(
@@ -1557,14 +1782,14 @@ fun QingJianCompanionSheet(
                         )
                     }
                 }
-                if (qaResponseText.isNotBlank()) {
-                    BrowserSurfaceCard {
-                        Text(qaResponseText, fontSize = 13.5.sp, lineHeight = 21.sp, color = palette.textPrimary)
+                    if (qaResponseText.isNotBlank()) {
+                        BrowserSurfaceCard {
+                            Text(qaResponseText, fontSize = 13.5.sp, lineHeight = 21.sp, color = palette.textPrimary)
+                        }
                     }
                 }
-            }
 
-            1 -> {
+            2 -> {
                 OutlinedTextField(
                     value = urlAInput,
                     onValueChange = { urlAInput = it },
@@ -1686,7 +1911,7 @@ fun QingJianCompanionSheet(
                 }
             }
 
-            2 -> {
+            3 -> {
                 if (runtime.curatedVaultNotes.isEmpty()) {
                     BrowserSurfaceCard(modifier = Modifier.fillMaxWidth()) {
                         Text("暂无已归档笔记，选中网页段落即可一键沉淀至知识库。", fontSize = 13.sp, color = palette.textSecondary)

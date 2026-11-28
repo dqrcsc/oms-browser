@@ -147,6 +147,7 @@ fun OmsBrowserScreen(
     var companionAutoStart by remember { mutableStateOf(false) }
     var showTabsSheet by remember { mutableStateOf(false) }
     var showQuickMenuSheet by remember { mutableStateOf(false) }
+    var showSettingsSheet by remember { mutableStateOf(false) }
     var showBookmarksHistorySheet by remember { mutableStateOf(false) }
     var showDiagnosticsLabSheet by remember { mutableStateOf(false) }
     var showFindBar by remember { mutableStateOf(false) }
@@ -167,6 +168,23 @@ fun OmsBrowserScreen(
         if (pool.lastToastMessage.isNotBlank()) {
             BrowserFeedbackController.show(pool.lastToastMessage, BrowserToastKind.INFO)
             pool.lastToastMessage = ""
+        }
+    }
+
+    // Zero-disruption Ambient Dwell Watcher: silently captures eligible articles/papers/videos after reading dwell!
+    LaunchedEffect(
+        activeTab?.tabId,
+        activeTab?.url,
+        activeTab?.isLoading,
+        runtime.settings.ambientCaptureEnabled,
+        runtime.settings.ambientDwellSeconds
+    ) {
+        val tab = activeTab ?: return@LaunchedEffect
+        if (!runtime.settings.ambientCaptureEnabled) return@LaunchedEffect
+        if (tab.plane != TabPlane.HUMAN || tab.url.isBlank() || tab.isLoading || tab.loadError != null) return@LaunchedEffect
+        delay(runtime.settings.ambientDwellSeconds * 1000L)
+        if (!tab.isLoading && tab.url.isNotBlank()) {
+            runCatching { pool.captureTabForAmbientOrManualReview(tab, forceManual = false) }
         }
     }
 
@@ -276,6 +294,7 @@ fun OmsBrowserScreen(
                                 },
                                 onStartVoiceSearch = openVoiceSearchWithEngine,
                                 onRequestSetDefaultBrowser = onRequestSetDefaultBrowser,
+                                onOpenSettings = { showSettingsSheet = true },
                                 onOpenProxyHub = {
                                     proxySheetInitialTab = 1
                                     showProxySheet = true
@@ -700,9 +719,29 @@ fun OmsBrowserScreen(
                     proxySheetInitialTab = if (runtime.proxyNodeCount == 0) 1 else 0
                     showProxySheet = true
                 },
+                onOpenSettings = { showSettingsSheet = true },
                 onRequestSetDefaultBrowser = onRequestSetDefaultBrowser,
                 onOpenDiagnosticsLab = { showDiagnosticsLabSheet = true },
                 onDismiss = { showQuickMenuSheet = false }
+            )
+        }
+    }
+
+    if (showSettingsSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showSettingsSheet = false },
+            containerColor = palette.sheetSurface,
+            contentColor = palette.textPrimary
+        ) {
+            BrowserSettingsSheet(
+                runtime = runtime,
+                onRequestSetDefaultBrowser = onRequestSetDefaultBrowser,
+                onOpenProxyHub = {
+                    proxySheetInitialTab = 1
+                    showProxySheet = true
+                },
+                onOpenDiagnosticsLab = { showDiagnosticsLabSheet = true },
+                onDismiss = { showSettingsSheet = false }
             )
         }
     }
@@ -747,10 +786,10 @@ fun OmsBrowserScreen(
                 initialQuestion = companionInitialQuestion,
                 autoStartOnOpen = companionAutoStart,
                 onSelectTask = { activeTaskIdForPanel = it },
-                onOpenDiagnostics = {
+                onOpenSettings = {
                     showCompanionSheet = false
                     companionAutoStart = false
-                    showDiagnosticsLabSheet = true
+                    showSettingsSheet = true
                 },
                 onDismiss = {
                     showCompanionSheet = false
@@ -810,6 +849,7 @@ private fun StartHomeScreen(
     onOpenSearchOverlay: (SearchEngineTarget) -> Unit,
     onStartVoiceSearch: (SearchEngineTarget) -> Unit,
     onRequestSetDefaultBrowser: () -> Unit,
+    onOpenSettings: () -> Unit,
     onOpenProxyHub: () -> Unit,
     onOpenCompanion: () -> Unit,
     onNavigateUrl: (String) -> Unit
@@ -820,6 +860,7 @@ private fun StartHomeScreen(
     val nodeCount = remember(proxyVer) { runtime.proxyNodeCount }
     val proxyDesc = remember(proxyVer) { runtime.router.describeSelection() }
     val otaState = runtime.otaManager.uiState
+    val isAiConfigured = remember(runtime.ambientVault.pendingCount) { runtime.aiClient.loadConfig().isLiveModelConfigured }
 
     Column(
         modifier = Modifier
@@ -870,19 +911,31 @@ private fun StartHomeScreen(
                 }
             }
 
-            BrowserCircleIconButton(
-                icon = BrowserIcons.Palette,
-                contentDescription = "切换昼夜主题",
-                size = 36.dp,
-                iconSize = 18.dp,
-                containerColor = palette.subtleSurface,
-                borderColor = palette.hairline,
-                onClick = {
-                    BrowserThemeController.cycleAppearanceMode(ctx)
-                    val modeLabel = BrowserThemeController.settingsFlow.value.mode.label
-                    BrowserFeedbackController.show("外观已切换：$modeLabel")
-                }
-            )
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                BrowserCircleIconButton(
+                    icon = BrowserIcons.Settings,
+                    contentDescription = "浏览器设置与 Gemini 配置",
+                    size = 36.dp,
+                    iconSize = 18.dp,
+                    containerColor = palette.subtleSurface,
+                    borderColor = palette.hairline,
+                    badgeColor = if (!isAiConfigured) palette.warning else null,
+                    onClick = onOpenSettings
+                )
+                BrowserCircleIconButton(
+                    icon = BrowserIcons.Palette,
+                    contentDescription = "切换昼夜主题",
+                    size = 36.dp,
+                    iconSize = 18.dp,
+                    containerColor = palette.subtleSurface,
+                    borderColor = palette.hairline,
+                    onClick = {
+                        BrowserThemeController.cycleAppearanceMode(ctx)
+                        val modeLabel = BrowserThemeController.settingsFlow.value.mode.label
+                        BrowserFeedbackController.show("外观已切换：$modeLabel")
+                    }
+                )
+            }
         }
 
         // In-App Verified OTA Update Banner (Appears automatically when a new release is detected/downloaded)
@@ -1405,14 +1458,15 @@ private fun FloatingCapsuleBottomDock(
                 }
             }
 
-            // QingJian AI Companion Button (`✦`)
+            // QingJian AI Companion Button (`✦`) with subtle badge when ambient review items await curation!
             BrowserCircleIconButton(
                 icon = BrowserIcons.Sparkles,
-                contentDescription = "青简伴读",
+                contentDescription = "青简伴读与待审沉淀箱",
                 size = 38.dp,
                 iconSize = 18.5.dp,
                 containerColor = palette.accentSoft,
                 contentColor = palette.accent,
+                badgeColor = if (runtime.ambientVault.pendingCount > 0) palette.accent else null,
                 onClick = onOpenCompanion
             )
 
