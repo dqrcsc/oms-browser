@@ -46,6 +46,8 @@ import com.oms.browser.BrowserRuntimeHub
 import com.oms.browser.BuildConfig
 import com.oms.browser.ai.AiEndpointConfig
 import com.oms.browser.ai.AiProviderKind
+import com.oms.browser.ai.BrowserAiClient
+import com.oms.browser.ai.LiveModelOption
 import com.oms.browser.ai.ModelConnectivityResult
 import com.oms.browser.ai.SearchEngineTarget
 import com.oms.browser.ota.BrowserOtaUiState
@@ -92,7 +94,7 @@ fun BrowserSettingsSheet(
             if (savedCfg.provider == selectedProvider && savedCfg.modelName.isNotBlank()) {
                 savedCfg.modelName
             } else if (selectedProvider == AiProviderKind.GEMINI) {
-                "gemini-2.5-flash"
+                BrowserAiClient.DEFAULT_GEMINI_MODEL
             } else {
                 "deepseek-chat"
             }
@@ -105,16 +107,23 @@ fun BrowserSettingsSheet(
     }
     var isTestingModel by remember { mutableStateOf(false) }
     var connectivityResult by remember { mutableStateOf<ModelConnectivityResult?>(null) }
+    var isFetchingLiveModels by remember { mutableStateOf(false) }
+    var liveFetchedModels by remember(selectedProvider) { mutableStateOf<List<LiveModelOption>>(emptyList()) }
 
     val geminiPresets = listOf(
-        "gemini-2.5-flash" to "Flash 极速推荐",
-        "gemini-2.5-pro" to "Pro 深度推理",
-        "gemini-2.5-flash-lite" to "Lite 轻量低耗"
+        "gemini-4-hydrogen" to "Gemini 4 Hydrogen 主力推荐",
+        "gemini-4-neon" to "Gemini 4 Neon 高智速通",
+        "gemini-4-argon" to "Gemini 4 Argon 多模态推理",
+        "gemini-4-carbon" to "Gemini 4 Carbon 最强深度推理",
+        "gemini-3.8-flash" to "Gemini 3.8 Flash 极速问答",
+        "gemini-3.5-flash-lite" to "Gemini 3.5 Flash-Lite 超低耗"
     )
     val openAiPresets = listOf(
         Triple("deepseek-chat", "https://api.deepseek.com/v1", "DeepSeek V3"),
-        Triple("gpt-4o-mini", "https://api.openai.com/v1", "GPT-4o mini"),
-        Triple("gpt-4.1-mini", "https://api.openai.com/v1", "GPT-4.1 mini")
+        Triple("deepseek-reasoner", "https://api.deepseek.com/v1", "DeepSeek R1"),
+        Triple("gpt-6.2-sol", "https://api.openai.com/v1", "GPT-6.2 Sol 主力"),
+        Triple("gpt-6.2-astra", "https://api.openai.com/v1", "GPT-6.2 Astra 推理"),
+        Triple("gpt-6-luna", "https://api.openai.com/v1", "GPT-6 Luna 轻量")
     )
 
     fun buildCandidateConfig(): AiEndpointConfig {
@@ -273,25 +282,80 @@ fun BrowserSettingsSheet(
                 )
 
                 Spacer(Modifier.height(8.dp))
-                Text("快速选择模型：", fontSize = 11.5.sp, color = palette.textSecondary)
-                Spacer(Modifier.height(5.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        if (selectedProvider == AiProviderKind.GEMINI) "最新官方模型预设（已剔除即将停服的 2.5 系列）："
+                        else "快速选择模型：",
+                        fontSize = 11.5.sp,
+                        color = palette.textSecondary
+                    )
+                    TextButton(
+                        enabled = !isFetchingLiveModels && apiKeyInput.isNotBlank(),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                        onClick = {
+                            scope.launch {
+                                isFetchingLiveModels = true
+                                runCatching {
+                                    withContext(Dispatchers.IO) {
+                                        runtime.aiClient.fetchLiveModelsBlocking(buildCandidateConfig())
+                                    }
+                                }.onSuccess { list ->
+                                    liveFetchedModels = list
+                                    if (list.isNotEmpty()) {
+                                        BrowserFeedbackController.show("已从官方接口同步 ${list.size} 个最新可用模型", BrowserToastKind.SUCCESS)
+                                    } else {
+                                        BrowserFeedbackController.show("接口未返回额外新模型，已保留最新预设", BrowserToastKind.INFO)
+                                    }
+                                }.onFailure { err ->
+                                    BrowserFeedbackController.show("拉取模型列表失败：${err.message}", BrowserToastKind.WARNING)
+                                }
+                                isFetchingLiveModels = false
+                            }
+                        }
+                    ) {
+                        Text(
+                            if (isFetchingLiveModels) "同步中…" else "🔄 在线拉取最新模型",
+                            fontSize = 11.5.sp,
+                            color = palette.accent
+                        )
+                    }
+                }
+                Spacer(Modifier.height(4.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(7.dp)
                 ) {
                     if (selectedProvider == AiProviderKind.GEMINI) {
+                        val presetIds = geminiPresets.map { it.first }.toSet()
                         geminiPresets.forEach { (id, desc) ->
                             val active = modelInput.trim() == id
                             PresetChip(label = "$desc ($id)", active = active) {
                                 modelInput = id
                             }
                         }
+                        liveFetchedModels.filterNot { it.modelId in presetIds }.forEach { opt ->
+                            val active = modelInput.trim() == opt.modelId
+                            PresetChip(label = "✦ ${opt.displayLabel} (${opt.modelId})", active = active) {
+                                modelInput = opt.modelId
+                            }
+                        }
                     } else {
+                        val presetIds = openAiPresets.map { it.first }.toSet()
                         openAiPresets.forEach { (id, url, label) ->
                             val active = modelInput.trim() == id
                             PresetChip(label = label, active = active) {
                                 modelInput = id
                                 baseUrlInput = url
+                            }
+                        }
+                        liveFetchedModels.filterNot { it.modelId in presetIds }.forEach { opt ->
+                            val active = modelInput.trim() == opt.modelId
+                            PresetChip(label = "✦ ${opt.modelId}", active = active) {
+                                modelInput = opt.modelId
                             }
                         }
                     }

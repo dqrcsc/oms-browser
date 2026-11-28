@@ -410,8 +410,14 @@ class BrowserRuntimeHub(private val appContext: Context) {
 
         // 2. Bare Gemini API Key
         if (text.startsWith("AIza") && !text.contains(" ") && text.length in 30..60) {
-            aiClient.saveConfig(AiEndpointConfig(provider = AiProviderKind.GEMINI, apiKey = text))
-            return "已自动识别并加密保存 Gemini API Key (gemini-2.5-flash)"
+            aiClient.saveConfig(
+                AiEndpointConfig(
+                    provider = AiProviderKind.GEMINI,
+                    apiKey = text,
+                    modelName = BrowserAiClient.DEFAULT_GEMINI_MODEL
+                )
+            )
+            return "已自动识别并加密保存 Gemini API Key (${BrowserAiClient.DEFAULT_GEMINI_MODEL})"
         }
 
         // 3. Bare OpenAI / DeepSeek API Key
@@ -422,7 +428,7 @@ class BrowserRuntimeHub(private val appContext: Context) {
                     provider = AiProviderKind.OPENAI_COMPAT,
                     apiKey = text,
                     baseUrl = if (isDeepSeek) "https://api.deepseek.com/v1" else "https://api.openai.com/v1",
-                    modelName = if (isDeepSeek) "deepseek-chat" else "gpt-4o-mini"
+                    modelName = if (isDeepSeek) "deepseek-chat" else BrowserAiClient.DEFAULT_OPENAI_MODEL
                 )
             )
             return "已自动识别并加密保存 API Key"

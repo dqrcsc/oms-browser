@@ -6,7 +6,7 @@ set -euo pipefail
 
 GEMINI_KEY="${GEMINI_API_KEY:-}"
 SUB_URL="${OMS_SUBSCRIPTION_URL:-}"
-MODEL_NAME="${OMS_BROWSER_MODEL:-gemini-2.5-flash}"
+MODEL_NAME="${OMS_BROWSER_MODEL:-gemini-4-hydrogen}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -19,11 +19,11 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     --model)
-      MODEL_NAME="${2:-gemini-2.5-flash}"
+      MODEL_NAME="${2:-gemini-4-hydrogen}"
       shift 2
       ;;
     *)
-      echo "用法: $0 [--gemini-key AIza...] [--sub-url https://...] [--model gemini-2.5-flash]"
+      echo "用法: $0 [--gemini-key AIza...] [--sub-url https://...] [--model gemini-4-hydrogen]"
       exit 1
       ;;
   esac

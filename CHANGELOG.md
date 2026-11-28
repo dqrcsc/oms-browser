@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.5.1] - 2026-11-28
+
+### 模型升级与改进 (Enhancements)
+- **全面切换至 Google Gemini 4 最新主力模型矩阵**：全面移除即将于 2026-12-01 停服重定向的 `gemini-2.5-*` 旧版预设，升级默认与快捷预设为官方最新 `gemini-4-hydrogen`（高速均衡全能主力，默认推荐）、`gemini-4-neon`（高智速通）、`gemini-4-argon`（1M 多模态推理）、`gemini-4-carbon`（最强前沿深度推理）、`gemini-3.8-flash` 与 `gemini-3.5-flash-lite`；同时升级 OpenAI 预设至 `gpt-6.2-sol` / `gpt-6.2-astra` / `gpt-6-luna`（原生适配 `/v1/responses` 接口）与 `deepseek-chat` / `deepseek-reasoner`。
+- **存量旧模型配置无感自动迁移**：升级安装 `v0.5.1` 后，已保存的 `gemini-2.5-flash` / `gemini-2.5-pro` / `gemini-2.5-flash-lite` 等旧模型配置会在启动时自动平滑迁移至对应的 `gemini-4-hydrogen` / `gemini-4-argon` / `gemini-3.5-flash-lite`，无需重新输入 API Key。
+- **适配 Gemini 4 原生 `thinkingLevel` 与思维链分块解析**：按场景动态调度 `thinkingLevel`（检索路由/连通性测试/无感初筛使用 `low` 实现 ~2 秒级低延迟响应，多页引文核验使用 `medium`），并在解析 `candidates[].content.parts` 时自动跳过 `thought: true` 思维链块。
+- **支持一键「🔄 在线拉取最新模型」**：设置中心新增实时查询 `/v1beta/models` 与 `/v1/models` 按钮，自动过滤已废弃/预览/非对话模型，未来谷歌发布新模型时无需发版即可一键点选。
+
 ## [0.5.0] - 2026-11-28
 
 ### 新功能 (Features)

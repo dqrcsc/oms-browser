@@ -1,5 +1,8 @@
 package com.oms.browser
 
+import com.oms.browser.ai.AiEndpointConfig
+import com.oms.browser.ai.AiProviderKind
+import com.oms.browser.ai.BrowserAiClient
 import com.oms.browser.ai.SearchEngineTarget
 import com.oms.browser.vault.AmbientVaultManager
 import com.oms.browser.vault.PendingVaultReviewItem
@@ -113,5 +116,97 @@ class SettingsAndAmbientVaultTest {
         assertTrue(seedText.contains("type: idea"))
         assertTrue(seedText.contains("status: seed"))
         assertTrue(seedText.contains("迁移到我们浏览器的 L-Read"))
+    }
+
+    @Test
+    fun `deprecated gemini 2_5 and gpt_4 models auto-migrate to Gemini 4 and GPT-6_2`() {
+        assertEquals(
+            "gemini-4-hydrogen",
+            BrowserAiClient.migrateDeprecatedModelId(AiProviderKind.GEMINI, "gemini-2.5-flash")
+        )
+        assertEquals(
+            "gemini-4-argon",
+            BrowserAiClient.migrateDeprecatedModelId(AiProviderKind.GEMINI, "models/gemini-2.5-pro")
+        )
+        assertEquals(
+            "gemini-3.5-flash-lite",
+            BrowserAiClient.migrateDeprecatedModelId(AiProviderKind.GEMINI, "gemini-2.5-flash-lite")
+        )
+        assertEquals(
+            "gemini-4-neon",
+            BrowserAiClient.migrateDeprecatedModelId(AiProviderKind.GEMINI, "gemini-4-neon")
+        )
+        assertEquals(
+            "gpt-6.2-sol",
+            BrowserAiClient.migrateDeprecatedModelId(AiProviderKind.OPENAI_COMPAT, "gpt-4o-mini", "https://api.openai.com/v1")
+        )
+        assertEquals(
+            "deepseek-chat",
+            BrowserAiClient.migrateDeprecatedModelId(AiProviderKind.OPENAI_COMPAT, "deepseek-chat", "https://api.deepseek.com/v1")
+        )
+
+        val app = RuntimeEnvironment.getApplication() as OmsBrowserApplication
+        app.runtime.aiClient.saveConfig(
+            AiEndpointConfig(
+                provider = AiProviderKind.GEMINI,
+                apiKey = "AIzaSyDummyKeyForUnitTest1234567890",
+                modelName = "gemini-2.5-flash"
+            )
+        )
+        val loaded = app.runtime.aiClient.loadConfig()
+        assertEquals("gemini-4-hydrogen", loaded.effectiveModel)
+    }
+
+    @Test
+    fun `gemini 4 response parser skips thought parts and live catalog hides deprecated 2_5 models`() {
+        val gemini4Payload = JSONObject(
+            """
+            {
+              "candidates": [
+                {
+                  "content": {
+                    "parts": [
+                      {"thought": true, "text": "Internal reasoning step before outputting JSON..."},
+                      {"text": "{\"ok\":true,\"model\":\"gemini-4-hydrogen\"}"}
+                    ]
+                  }
+                }
+              ]
+            }
+            """.trimIndent()
+        )
+        assertEquals(
+            "{\"ok\":true,\"model\":\"gemini-4-hydrogen\"}",
+            BrowserAiClient.extractGeminiResponseText(gemini4Payload)
+        )
+
+        val filtered = BrowserAiClient.filterLiveModelCatalog(
+            AiProviderKind.GEMINI,
+            listOf(
+                "models/gemini-2.5-flash" to "Gemini 2.5 Flash",
+                "models/gemini-2.5-pro" to "Gemini 2.5 Pro",
+                "models/gemini-2.5-flash-preview-tts" to "Gemini 2.5 TTS",
+                "models/gemini-embedding-001" to "Embedding",
+                "models/gemini-3.5-flash" to "Gemini 3.5 Flash",
+                "models/gemini-3.5-flash-lite" to "Gemini 3.5 Flash Lite",
+                "models/gemini-3.8-flash" to "Gemini 3.8 Flash",
+                "models/gemini-4-argon" to "Gemini 4 Argon",
+                "models/gemini-4-carbon" to "Gemini 4 Carbon",
+                "models/gemini-4-hydrogen" to "Gemini 4 Hydrogen",
+                "models/gemini-4-neon" to "Gemini 4 Neon"
+            )
+        )
+        val ids = filtered.map { it.modelId }
+        assertEquals(
+            listOf(
+                "gemini-4-hydrogen",
+                "gemini-4-neon",
+                "gemini-4-argon",
+                "gemini-4-carbon",
+                "gemini-3.8-flash",
+                "gemini-3.5-flash-lite"
+            ),
+            ids
+        )
     }
 }

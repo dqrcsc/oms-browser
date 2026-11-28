@@ -44,10 +44,13 @@ data class AiEndpointConfig(
             return if (k.length <= 10) "${k.take(3)}***" else "${k.take(5)}…${k.takeLast(4)}"
         }
     val effectiveModel: String
-        get() = modelName.ifBlank {
+        get() = modelName.trim().removePrefix("models/").ifBlank {
             when (provider) {
-                AiProviderKind.GEMINI -> "gemini-2.5-flash"
-                AiProviderKind.OPENAI_COMPAT -> "gpt-4o-mini"
+                AiProviderKind.GEMINI -> BrowserAiClient.DEFAULT_GEMINI_MODEL
+                AiProviderKind.OPENAI_COMPAT -> {
+                    if (effectiveBaseUrl.contains("deepseek", ignoreCase = true)) "deepseek-chat"
+                    else BrowserAiClient.DEFAULT_OPENAI_MODEL
+                }
                 AiProviderKind.OFFLINE_FIXTURE -> "p3-p4-fixture"
             }
         }
@@ -64,6 +67,11 @@ data class AiEndpointConfig(
     val isLiveModelConfigured: Boolean
         get() = provider != AiProviderKind.OFFLINE_FIXTURE && apiKey.isNotBlank()
 }
+
+data class LiveModelOption(
+    val modelId: String,
+    val displayLabel: String
+)
 
 data class ModelConnectivityResult(
     val ok: Boolean,
@@ -89,8 +97,141 @@ class BrowserAiClient(
     private val prefs = context.applicationContext.getSharedPreferences("oms_browser_ai_cfg", Context.MODE_PRIVATE)
 
     companion object {
+        const val DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
+        const val DEFAULT_OPENAI_MODEL = "gpt-6.2-sol"
         private const val KEY_ALIAS = "oms_browser_ai_secret_v1"
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+        private val DATE_SUFFIX_REGEX = Regex(
+            """(?:-\d{4}-\d{2}-\d{2}|-\d{2}-\d{4}|-\d{4}|-0\d-\d{2})(?:-[a-z]+)?$""",
+            RegexOption.IGNORE_CASE
+        )
+        private val PREFERRED_GEMINI_ORDER = listOf(
+            "gemini-4-hydrogen",
+            "gemini-4-neon",
+            "gemini-4-argon",
+            "gemini-4-carbon",
+            "gemini-3.8-flash",
+            "gemini-3.5-flash-lite"
+        )
+
+        /**
+         * Automatically migrates deprecated Gemini 2.5 / 2.0 / 1.5 (and legacy GPT-4) model IDs
+         * to current 2026-11 Google Gemini 4 / 3.5 Flash-Lite & GPT-6.2 equivalents.
+         */
+        fun migrateDeprecatedModelId(
+            provider: AiProviderKind,
+            rawModel: String,
+            baseUrl: String = ""
+        ): String {
+            val cleaned = rawModel.trim().removePrefix("models/")
+            if (cleaned.isEmpty()) return ""
+            val low = cleaned.lowercase()
+            return when (provider) {
+                AiProviderKind.GEMINI -> when {
+                    low.startsWith("gemini-2.5-flash-lite") ||
+                        low.startsWith("gemini-2.0-flash-lite") ||
+                        low == "gemini-3.1-flash-lite" -> "gemini-3.5-flash-lite"
+                    low.startsWith("gemini-2.5-pro") ||
+                        low.startsWith("gemini-1.5-pro") ||
+                        low.startsWith("gemini-3.1-pro") ||
+                        low.startsWith("gemini-3-pro-preview") -> "gemini-4-argon"
+                    low.startsWith("gemini-2.") ||
+                        low.startsWith("gemini-1.") ||
+                        low in setOf(
+                            "gemini-pro",
+                            "gemini-flash",
+                            "gemini-flash-latest",
+                            "gemini-pro-latest",
+                            "gemini-3-flash-preview",
+                            "gemini-3.5-flash",
+                            "gemini-3.7-flash"
+                        ) -> DEFAULT_GEMINI_MODEL
+                    else -> cleaned
+                }
+                AiProviderKind.OPENAI_COMPAT -> {
+                    val isDeepSeek = baseUrl.contains("deepseek", ignoreCase = true) || low.startsWith("deepseek")
+                    if (!isDeepSeek && (low.startsWith("gpt-4") || low.startsWith("gpt-3.5"))) {
+                        DEFAULT_OPENAI_MODEL
+                    } else {
+                        cleaned
+                    }
+                }
+                AiProviderKind.OFFLINE_FIXTURE -> cleaned
+            }
+        }
+
+        /**
+         * Extracts non-thought model output text from Gemini `:generateContent` JSON,
+         * safely skipping Gemini 4 `{"thought": true, "text": "..."}` reasoning parts.
+         */
+        fun extractGeminiResponseText(root: JSONObject): String {
+            val parts = root.optJSONArray("candidates")
+                ?.optJSONObject(0)
+                ?.optJSONObject("content")
+                ?.optJSONArray("parts")
+                ?: return ""
+            val sb = StringBuilder()
+            for (i in 0 until parts.length()) {
+                val part = parts.optJSONObject(i) ?: continue
+                if (part.optBoolean("thought", false)) continue
+                val text = part.optString("text")
+                if (text.isNotEmpty()) sb.append(text)
+            }
+            return sb.toString()
+        }
+
+        /**
+         * Filters `/v1beta/models` or `/v1/models` responses to clean, active text/multimodal chat models,
+         * hiding deprecated `gemini-2.5-*` / `gemini-2.0-*` / `gpt-4*` and non-chat media/embedding models.
+         */
+        fun filterLiveModelCatalog(
+            provider: AiProviderKind,
+            rawItems: List<Pair<String, String>>
+        ): List<LiveModelOption> {
+            val noisyMarkers = listOf(
+                "embedding", "moderation", "babbage", "davinci", "curie", "ada",
+                "-preview", "-exp", "-experimental", "-customtools", "-latest",
+                "-tts", "tts-", "whisper", "dall-e", "imagen", "banana", "-image",
+                "omni-", "lyria", "veo-", "robotics", "computer-use", "antigravity",
+                "deep-research", "decision-", "genie-", "aqa", "bison", "transcribe", "-live"
+            )
+            val deduped = LinkedHashMap<String, LiveModelOption>()
+            for ((rawId, rawDisplay) in rawItems) {
+                val id = rawId.trim().removePrefix("models/")
+                if (id.isEmpty()) continue
+                val low = id.lowercase()
+                if (DATE_SUFFIX_REGEX.containsMatchIn(low)) continue
+                if (noisyMarkers.any { low.contains(it) }) continue
+
+                when (provider) {
+                    AiProviderKind.GEMINI -> {
+                        val legacyGemini = listOf(
+                            "gemini-1", "gemini-2", "gemini-pro", "gemini-flash",
+                            "gemini-3.0", "gemini-3-flash", "gemini-3.1", "gemini-3.5-flash",
+                            "gemini-3.6", "gemini-3.7", "gemma-"
+                        )
+                        // Keep `gemini-3.5-flash-lite` while hiding deprecated `gemini-3.5-flash`
+                        val isFlashLite35 = low == "gemini-3.5-flash-lite"
+                        if (!isFlashLite35 && legacyGemini.any { low.startsWith(it) }) continue
+                        if (!low.startsWith("gemini-")) continue
+                    }
+                    AiProviderKind.OPENAI_COMPAT -> {
+                        val legacyOpenAi = listOf("gpt-3", "gpt-4", "gpt-5", "o1", "o3", "o4", "chatgpt-", "gpt-audio", "gpt-image", "gpt-realtime")
+                        if (legacyOpenAi.any { low.startsWith(it) }) continue
+                    }
+                    AiProviderKind.OFFLINE_FIXTURE -> continue
+                }
+                val label = rawDisplay.trim().ifBlank { id }
+                deduped[id] = LiveModelOption(modelId = id, displayLabel = label)
+            }
+
+            return deduped.values.sortedWith(
+                compareBy<LiveModelOption> { opt ->
+                    val idx = PREFERRED_GEMINI_ORDER.indexOf(opt.modelId)
+                    if (idx >= 0) idx else 100
+                }.thenByDescending { it.modelId }
+            )
+        }
     }
 
     fun loadConfig(): AiEndpointConfig {
@@ -99,20 +240,29 @@ class BrowserAiClient(
         }.getOrDefault(AiProviderKind.OFFLINE_FIXTURE)
         val encKey = prefs.getString("enc_api_key", "").orEmpty()
         val plainKey = decryptSecret(encKey)
+        val effectiveKind = if (kind != AiProviderKind.OFFLINE_FIXTURE && plainKey.isBlank()) AiProviderKind.OFFLINE_FIXTURE else kind
+        val savedBaseUrl = prefs.getString("base_url", "").orEmpty()
+        val rawModel = prefs.getString("model_name", "").orEmpty()
+        val migratedModel = migrateDeprecatedModelId(effectiveKind, rawModel, savedBaseUrl)
+        if (rawModel.isNotBlank() && migratedModel != rawModel.trim()) {
+            prefs.edit().putString("model_name", migratedModel).apply()
+        }
         return AiEndpointConfig(
-            provider = if (kind != AiProviderKind.OFFLINE_FIXTURE && plainKey.isBlank()) AiProviderKind.OFFLINE_FIXTURE else kind,
+            provider = effectiveKind,
             apiKey = plainKey,
-            baseUrl = prefs.getString("base_url", "").orEmpty(),
-            modelName = prefs.getString("model_name", "").orEmpty()
+            baseUrl = savedBaseUrl,
+            modelName = migratedModel
         )
     }
 
     fun saveConfig(cfg: AiEndpointConfig) {
+        val cleanBase = cfg.baseUrl.trim()
+        val cleanModel = migrateDeprecatedModelId(cfg.provider, cfg.modelName, cleanBase)
         prefs.edit()
             .putString("provider", cfg.provider.name)
             .putString("enc_api_key", encryptSecret(cfg.apiKey.trim()))
-            .putString("base_url", cfg.baseUrl.trim())
-            .putString("model_name", cfg.modelName.trim())
+            .putString("base_url", cleanBase)
+            .putString("model_name", cleanModel)
             .apply()
     }
 
@@ -162,8 +312,14 @@ class BrowserAiClient(
         """.trimIndent()
 
         val rawModelJson = when (cfg.provider) {
-            AiProviderKind.GEMINI -> callGeminiBlocking(cfg, systemInstruction, evidencePrompt)
-            AiProviderKind.OPENAI_COMPAT -> callOpenAiCompatBlocking(cfg, systemInstruction, evidencePrompt)
+            AiProviderKind.GEMINI -> callGeminiBlocking(
+                cfg = cfg,
+                sysPrompt = systemInstruction,
+                userPrompt = evidencePrompt,
+                readTimeoutSec = 75,
+                thinkingLevel = "medium"
+            )
+            AiProviderKind.OPENAI_COMPAT -> callOpenAiCompatBlocking(cfg, systemInstruction, evidencePrompt, readTimeoutSec = 75)
             AiProviderKind.OFFLINE_FIXTURE -> error("Unreachable")
         }
 
@@ -171,10 +327,64 @@ class BrowserAiClient(
     }
 
     /**
+     * Queries the live `/models` catalog through the built-in strict proxy gateway so newly launched
+     * Google Gemini or OpenAI/DeepSeek models can be selected without waiting for an APK update.
+     */
+    fun fetchLiveModelsBlocking(candidateConfig: AiEndpointConfig? = null): List<LiveModelOption> {
+        val rawCfg = candidateConfig ?: loadConfig()
+        check(rawCfg.isLiveModelConfigured) { "请先填入有效的 API Key" }
+        val url = "${rawCfg.effectiveBaseUrl}/models"
+        val client = gateway.createAuthenticatedGatewayClient(connectTimeoutSec = 10, readTimeoutSec = 15)
+        val reqBuilder = Request.Builder().url(url).get()
+        if (rawCfg.provider == AiProviderKind.GEMINI) {
+            reqBuilder.header("x-goog-api-key", rawCfg.apiKey.trim())
+        } else {
+            reqBuilder.header("Authorization", "Bearer ${rawCfg.apiKey.trim()}")
+        }
+        client.newCall(reqBuilder.build()).execute().use { resp ->
+            val bodyStr = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("拉取模型列表 HTTP ${resp.code}: ${bodyStr.take(140)}")
+            }
+            val root = JSONObject(bodyStr)
+            val pairs = ArrayList<Pair<String, String>>()
+            if (rawCfg.provider == AiProviderKind.GEMINI) {
+                val arr = root.optJSONArray("models") ?: JSONArray()
+                for (i in 0 until arr.length()) {
+                    val m = arr.optJSONObject(i) ?: continue
+                    val methods = m.optJSONArray("supportedGenerationMethods")
+                    var supportsGenerate = false
+                    if (methods != null) {
+                        for (j in 0 until methods.length()) {
+                            if (methods.optString(j) == "generateContent") {
+                                supportsGenerate = true
+                                break
+                            }
+                        }
+                    }
+                    if (!supportsGenerate) continue
+                    pairs.add(m.optString("name") to m.optString("displayName"))
+                }
+            } else {
+                val arr = root.optJSONArray("data") ?: JSONArray()
+                for (i in 0 until arr.length()) {
+                    val m = arr.optJSONObject(i) ?: continue
+                    val id = m.optString("id")
+                    pairs.add(id to id)
+                }
+            }
+            return filterLiveModelCatalog(rawCfg.provider, pairs)
+        }
+    }
+
+    /**
      * Live ping probe for Settings Center: tests API Key validity, model name, and built-in proxy routing.
      */
     fun testModelConnectivityBlocking(candidateConfig: AiEndpointConfig? = null): ModelConnectivityResult {
-        val cfg = candidateConfig ?: loadConfig()
+        val rawCfg = candidateConfig ?: loadConfig()
+        val cfg = rawCfg.copy(
+            modelName = migrateDeprecatedModelId(rawCfg.provider, rawCfg.modelName, rawCfg.baseUrl)
+        )
         if (!cfg.isLiveModelConfigured) {
             return ModelConnectivityResult(false, 0L, cfg.effectiveModel, "请先选择服务商并填入有效的 API Key")
         }
@@ -182,8 +392,8 @@ class BrowserAiClient(
         return try {
             val sysPrompt = "Respond strictly with JSON: {\"ok\":true}"
             val raw = when (cfg.provider) {
-                AiProviderKind.GEMINI -> callGeminiBlocking(cfg, sysPrompt, "ping", readTimeoutSec = 12)
-                AiProviderKind.OPENAI_COMPAT -> callOpenAiCompatBlocking(cfg, sysPrompt, "ping", readTimeoutSec = 12)
+                AiProviderKind.GEMINI -> callGeminiBlocking(cfg, sysPrompt, "ping", readTimeoutSec = 18, thinkingLevel = "low")
+                AiProviderKind.OPENAI_COMPAT -> callOpenAiCompatBlocking(cfg, sysPrompt, "ping", readTimeoutSec = 18)
                 AiProviderKind.OFFLINE_FIXTURE -> error("Unreachable")
             }
             val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
@@ -235,8 +445,8 @@ class BrowserAiClient(
         val userPrompt = "类型：$sourceKind\n标题：$title\n链接：$url\n正文/字幕摘录：\n${excerpt.take(9000)}"
         val raw = runCatching {
             when (cfg.provider) {
-                AiProviderKind.GEMINI -> callGeminiBlocking(cfg, sysPrompt, userPrompt, readTimeoutSec = 18)
-                AiProviderKind.OPENAI_COMPAT -> callOpenAiCompatBlocking(cfg, sysPrompt, userPrompt, readTimeoutSec = 18)
+                AiProviderKind.GEMINI -> callGeminiBlocking(cfg, sysPrompt, userPrompt, readTimeoutSec = 24, thinkingLevel = "low")
+                AiProviderKind.OPENAI_COMPAT -> callOpenAiCompatBlocking(cfg, sysPrompt, userPrompt, readTimeoutSec = 24)
                 AiProviderKind.OFFLINE_FIXTURE -> ""
             }
         }.getOrDefault("")
@@ -274,8 +484,8 @@ class BrowserAiClient(
         check(cfg.isLiveModelConfigured) { "AI model not configured" }
         val sysPrompt = buildSearchRoutingSystemPrompt(preferredEngine, isVoiceInput = false)
         return when (cfg.provider) {
-            AiProviderKind.GEMINI -> callGeminiBlocking(cfg, sysPrompt, userInput, readTimeoutSec = 10)
-            AiProviderKind.OPENAI_COMPAT -> callOpenAiCompatBlocking(cfg, sysPrompt, userInput, readTimeoutSec = 10)
+            AiProviderKind.GEMINI -> callGeminiBlocking(cfg, sysPrompt, userInput, readTimeoutSec = 15, thinkingLevel = "low")
+            AiProviderKind.OPENAI_COMPAT -> callOpenAiCompatBlocking(cfg, sysPrompt, userInput, readTimeoutSec = 15)
             AiProviderKind.OFFLINE_FIXTURE -> error("Unreachable")
         }
     }
@@ -306,6 +516,7 @@ class BrowserAiClient(
             )
             .put(JSONObject().put("text", "请听取这段语音检索指令并输出 JSON 检索路由结果。"))
 
+        val genCfg = buildGeminiGenerationConfig(cfg.effectiveModel, thinkingLevel = "low")
         val payload = JSONObject()
             .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", sysPrompt))))
             .put(
@@ -316,9 +527,9 @@ class BrowserAiClient(
                         .put("parts", userParts)
                 )
             )
-            .put("generationConfig", JSONObject().put("responseMimeType", "application/json").put("temperature", 0.1))
+            .put("generationConfig", genCfg)
 
-        val client = gateway.createAuthenticatedGatewayClient(connectTimeoutSec = 10, readTimeoutSec = 20)
+        val client = gateway.createAuthenticatedGatewayClient(connectTimeoutSec = 10, readTimeoutSec = 25)
         val req = Request.Builder()
             .url(url)
             .header("x-goog-api-key", cfg.apiKey)
@@ -330,14 +541,7 @@ class BrowserAiClient(
             if (!resp.isSuccessful) {
                 throw IllegalStateException("Gemini 语音识别 HTTP ${resp.code}: ${bodyStr.take(140)}")
             }
-            val root = JSONObject(bodyStr)
-            return root.optJSONArray("candidates")
-                ?.optJSONObject(0)
-                ?.optJSONObject("content")
-                ?.optJSONArray("parts")
-                ?.optJSONObject(0)
-                ?.optString("text")
-                .orEmpty()
+            return extractGeminiResponseText(JSONObject(bodyStr))
         }
     }
 
@@ -406,11 +610,23 @@ class BrowserAiClient(
         """.trimIndent()
     }
 
+    private fun buildGeminiGenerationConfig(modelId: String, thinkingLevel: String): JSONObject {
+        val low = modelId.lowercase()
+        val cfg = JSONObject().put("responseMimeType", "application/json")
+        if (low.startsWith("gemini-4") || low.startsWith("gemini-3.5") || low.startsWith("gemini-3.8") || low.startsWith("gemini-5")) {
+            cfg.put("thinkingConfig", JSONObject().put("thinkingLevel", thinkingLevel))
+        } else {
+            cfg.put("temperature", 0.2)
+        }
+        return cfg
+    }
+
     private fun callGeminiBlocking(
         cfg: AiEndpointConfig,
         sysPrompt: String,
         userPrompt: String,
-        readTimeoutSec: Long = 60
+        readTimeoutSec: Long = 60,
+        thinkingLevel: String = "low"
     ): String {
         val url = "${cfg.effectiveBaseUrl}/models/${cfg.effectiveModel}:generateContent"
         val payload = JSONObject()
@@ -423,7 +639,7 @@ class BrowserAiClient(
                         .put("parts", JSONArray().put(JSONObject().put("text", userPrompt)))
                 )
             )
-            .put("generationConfig", JSONObject().put("responseMimeType", "application/json").put("temperature", 0.2))
+            .put("generationConfig", buildGeminiGenerationConfig(cfg.effectiveModel, thinkingLevel))
 
         val client = gateway.createAuthenticatedGatewayClient(connectTimeoutSec = 10, readTimeoutSec = readTimeoutSec)
         val req = Request.Builder()
@@ -435,16 +651,9 @@ class BrowserAiClient(
         client.newCall(req).execute().use { resp ->
             val bodyStr = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
-                throw IllegalStateException("Gemini HTTP ${resp.code}: ${bodyStr.take(160)}")
+                throw IllegalStateException("Gemini HTTP ${resp.code} (${cfg.effectiveModel}): ${bodyStr.take(160)}")
             }
-            val root = JSONObject(bodyStr)
-            return root.optJSONArray("candidates")
-                ?.optJSONObject(0)
-                ?.optJSONObject("content")
-                ?.optJSONArray("parts")
-                ?.optJSONObject(0)
-                ?.optString("text")
-                .orEmpty()
+            return extractGeminiResponseText(JSONObject(bodyStr))
         }
     }
 
@@ -454,6 +663,13 @@ class BrowserAiClient(
         userPrompt: String,
         readTimeoutSec: Long = 60
     ): String {
+        val modelLow = cfg.effectiveModel.lowercase()
+        val useResponsesApi = !cfg.effectiveBaseUrl.contains("deepseek", ignoreCase = true) &&
+            (modelLow.startsWith("gpt-6") || modelLow.startsWith("gpt-5") || modelLow.startsWith("gpt-7"))
+        if (useResponsesApi) {
+            return callOpenAiResponsesBlocking(cfg, sysPrompt, userPrompt, readTimeoutSec)
+        }
+
         val url = "${cfg.effectiveBaseUrl}/chat/completions"
         val messages = JSONArray()
             .put(JSONObject().put("role", "system").put("content", sysPrompt))
@@ -482,6 +698,56 @@ class BrowserAiClient(
                 ?.optJSONObject("message")
                 ?.optString("content")
                 .orEmpty()
+        }
+    }
+
+    private fun callOpenAiResponsesBlocking(
+        cfg: AiEndpointConfig,
+        sysPrompt: String,
+        userPrompt: String,
+        readTimeoutSec: Long
+    ): String {
+        val url = "${cfg.effectiveBaseUrl}/responses"
+        val inputArr = JSONArray()
+            .put(JSONObject().put("role", "developer").put("content", sysPrompt))
+            .put(JSONObject().put("role", "user").put("content", userPrompt))
+        val payload = JSONObject()
+            .put("model", cfg.effectiveModel)
+            .put("reasoning", JSONObject().put("effort", "low"))
+            .put("input", inputArr)
+            .put("text", JSONObject().put("format", JSONObject().put("type", "json_object")))
+
+        val client = gateway.createAuthenticatedGatewayClient(connectTimeoutSec = 10, readTimeoutSec = readTimeoutSec)
+        val req = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer ${cfg.apiKey}")
+            .post(payload.toString().toRequestBody(JSON_MEDIA))
+            .build()
+
+        client.newCall(req).execute().use { resp ->
+            val bodyStr = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("OpenAI Responses HTTP ${resp.code}: ${bodyStr.take(160)}")
+            }
+            val root = JSONObject(bodyStr)
+            val topText = root.optString("output_text")
+            if (topText.isNotBlank()) return topText
+            val sb = StringBuilder()
+            val outArr = root.optJSONArray("output") ?: JSONArray()
+            for (i in 0 until outArr.length()) {
+                val item = outArr.optJSONObject(i) ?: continue
+                if (item.optString("type") == "message") {
+                    val contentArr = item.optJSONArray("content") ?: continue
+                    for (j in 0 until contentArr.length()) {
+                        val c = contentArr.optJSONObject(j) ?: continue
+                        val ct = c.optString("type")
+                        if (ct == "output_text" || ct == "text") {
+                            sb.append(c.optString("text"))
+                        }
+                    }
+                }
+            }
+            return sb.toString()
         }
     }
 
