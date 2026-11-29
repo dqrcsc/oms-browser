@@ -1,5 +1,8 @@
 package com.oms.browser.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -27,6 +30,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -34,10 +39,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.oms.browser.BrowserRuntimeHub
 import com.oms.browser.data.MemorySearchHit
+import com.oms.browser.data.SavedSnapshotSummary
+import com.oms.browser.page.SnapshotDiffReport
 import com.oms.browser.tabs.BrowserTabItem
 import com.oms.browser.ui.theme.BrowserCircleIconButton
 import com.oms.browser.ui.theme.BrowserFeedbackController
 import com.oms.browser.ui.theme.BrowserIcons
+import com.oms.browser.ui.theme.BrowserPrimaryButton
 import com.oms.browser.ui.theme.BrowserSecondaryButton
 import com.oms.browser.ui.theme.BrowserSurfaceCard
 import com.oms.browser.ui.theme.BrowserTheme
@@ -47,6 +55,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /**
  * SuJian Memory & Vault Panel (`✦` Tab 3: `记忆与已存`):
@@ -87,6 +98,11 @@ fun MemoryAndVaultPanel(
     }
 
     val activeUrl = activeTab?.url.orEmpty()
+    val canCaptureActiveTab = activeTab != null && (
+        activeUrl.startsWith("http://") ||
+            activeUrl.startsWith("https://") ||
+            activeTab.pdfState != null
+        )
     val relatedHits = if (activeUrl.startsWith("http")) {
         runtime.vaultRelatedLookup.getCachedHitsForUrl(activeUrl)
     } else {
@@ -94,6 +110,8 @@ fun MemoryAndVaultPanel(
     }
     val approvedItems = runtime.ambientVault.approvedHistoryItems
     val queuedCount = runtime.ambientVault.queuedForMacCount
+    val savedBaselines = runtime.snapshotMonitor.baselines
+    val latestDiff = runtime.snapshotMonitor.latestDiff
 
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -310,6 +328,18 @@ fun MemoryAndVaultPanel(
             HorizontalDivider(color = palette.hairline)
         }
 
+        // 2b. Snapshot Revisit Diff Monitoring Section
+        SnapshotMonitorSection(
+            runtime = runtime,
+            activeTab = activeTab,
+            canCaptureActiveTab = canCaptureActiveTab,
+            baselines = savedBaselines,
+            latestDiff = latestDiff,
+            onOpenUrl = onOpenUrl,
+            onDismiss = onDismiss
+        )
+        HorizontalDivider(color = palette.hairline)
+
         // 3. Approved Ambient Items & Silent Mac Vault Delivery Receipts
         if (approvedItems.isNotEmpty()) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -479,7 +509,7 @@ fun MemoryAndVaultPanel(
             }
         }
 
-        if (approvedItems.isEmpty() && runtime.curatedVaultNotes.isEmpty() && relatedHits.isEmpty()) {
+        if (approvedItems.isEmpty() && runtime.curatedVaultNotes.isEmpty() && relatedHits.isEmpty() && savedBaselines.isEmpty()) {
             BrowserSurfaceCard(modifier = Modifier.fillMaxWidth()) {
                 Text(
                     "暂无已归档记忆。可在上方直接检索浏览历史与书签，或在「待审」过审入库后查看 Mac Vault 静默落盘回执。",
@@ -489,5 +519,383 @@ fun MemoryAndVaultPanel(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun SnapshotMonitorSection(
+    runtime: BrowserRuntimeHub,
+    activeTab: BrowserTabItem?,
+    canCaptureActiveTab: Boolean,
+    baselines: List<SavedSnapshotSummary>,
+    latestDiff: SnapshotDiffReport?,
+    onOpenUrl: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val palette = BrowserTheme.colors
+    val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    val isWorking = runtime.snapshotMonitor.isWorking
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = "网页快照变更监控 (Diff)",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.textSecondary
+            )
+            if (baselines.isNotEmpty()) {
+                Text(
+                    text = "${baselines.size} 个基线",
+                    fontSize = 11.sp,
+                    color = palette.textTertiary
+                )
+            }
+        }
+
+        if (canCaptureActiveTab && activeTab != null) {
+            BrowserPrimaryButton(
+                label = if (isWorking) "正在提取结构化快照…" else "+ 保存当前页为基线快照",
+                icon = BrowserIcons.Plus,
+                enabled = !isWorking,
+                containerColor = palette.accent,
+                contentColor = palette.onAccent,
+                height = 38.dp,
+                modifier = Modifier.fillMaxWidth(),
+                onClick = {
+                    scope.launch {
+                        val saved = runtime.snapshotMonitor.captureAndSaveCurrentTab(activeTab)
+                        if (saved != null) {
+                            BrowserFeedbackController.show(
+                                "✓ 已保存基线快照：${saved.title.take(24)}",
+                                BrowserToastKind.SUCCESS
+                            )
+                        } else {
+                            BrowserFeedbackController.show(
+                                "当前页暂未提取到可对比的结构化正文或表格",
+                                BrowserToastKind.WARNING
+                            )
+                        }
+                    }
+                }
+            )
+        }
+
+        if (latestDiff != null) {
+            SnapshotDiffResultCard(
+                diff = latestDiff,
+                onCopyDiff = {
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newPlainText("snapshot_diff", latestDiff.toMarkdownSummary()))
+                    BrowserFeedbackController.show("✓ 已复制结构化 Diff 报告", BrowserToastKind.SUCCESS)
+                },
+                onSaveToVault = {
+                    runtime.saveNoteToVault(
+                        title = "变更对比：${latestDiff.baselineTitle.ifBlank { latestDiff.url }}",
+                        url = latestDiff.url,
+                        markdown = latestDiff.toMarkdownSummary(),
+                        handoffToQingJianApp = false
+                    )
+                    BrowserFeedbackController.show("✓ Diff 报告已存入本机知识库", BrowserToastKind.SUCCESS)
+                },
+                onClose = { runtime.snapshotMonitor.clearLatestDiff() }
+            )
+        }
+
+        if (baselines.isEmpty()) {
+            BrowserSurfaceCard(
+                cornerRadius = 14.dp,
+                contentPadding = PaddingValues(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = "保存价格页、公告或论文基线快照后，重访时可一键对比正文增删与表格数值变动。",
+                    fontSize = 12.sp,
+                    lineHeight = 18.sp,
+                    color = palette.textSecondary
+                )
+            }
+        } else {
+            baselines.take(20).forEach { baseline ->
+                val host = runCatching {
+                    Uri.parse(baseline.canonicalUrl).host?.removePrefix("www.").orEmpty()
+                }.getOrDefault("")
+                val timeLabel = remember(baseline.capturedAtMs) {
+                    SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(baseline.capturedAtMs))
+                }
+                val canOpen = baseline.canonicalUrl.startsWith("http://") || baseline.canonicalUrl.startsWith("https://")
+                BrowserSurfaceCard(
+                    cornerRadius = 14.dp,
+                    contentPadding = PaddingValues(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = baseline.title.ifBlank { baseline.canonicalUrl },
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = timeLabel,
+                            fontSize = 11.sp,
+                            color = palette.textTertiary,
+                            modifier = Modifier.padding(start = 8.dp)
+                        )
+                    }
+                    Spacer(Modifier.height(3.dp))
+                    Text(
+                        text = buildString {
+                            if (host.isNotEmpty()) append("$host · ")
+                            append("${baseline.blockCount} 段 · ${baseline.tableCount} 表格")
+                        },
+                        fontSize = 11.5.sp,
+                        color = palette.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (canOpen) {
+                            BrowserSecondaryButton(
+                                label = "打开",
+                                icon = BrowserIcons.ExternalLink,
+                                height = 30.dp,
+                                onClick = {
+                                    onOpenUrl(baseline.canonicalUrl)
+                                    onDismiss()
+                                }
+                            )
+                        }
+                        BrowserSecondaryButton(
+                            label = "对比当前页",
+                            icon = BrowserIcons.Layers,
+                            height = 30.dp,
+                            contentColor = palette.accent,
+                            enabled = canCaptureActiveTab && activeTab != null && !isWorking,
+                            onClick = {
+                                val targetTab = activeTab ?: return@BrowserSecondaryButton
+                                scope.launch {
+                                    val report = runtime.snapshotMonitor.diffBaselineAgainstTab(
+                                        baselineId = baseline.snapshotId,
+                                        tab = targetTab
+                                    )
+                                    if (report == null) {
+                                        BrowserFeedbackController.show(
+                                            "无法提取当前页快照，请确认页面已加载完成",
+                                            BrowserToastKind.WARNING
+                                        )
+                                    } else if (!report.hasChanges) {
+                                        BrowserFeedbackController.show(
+                                            "✓ 对比完成：未检测到内容变动",
+                                            BrowserToastKind.SUCCESS
+                                        )
+                                    } else {
+                                        BrowserFeedbackController.show(
+                                            "检测到 +${report.addedBlocks.size} / -${report.removedBlocks.size} 段、${report.changedTableCells.size} 处表格变动",
+                                            BrowserToastKind.INFO
+                                        )
+                                    }
+                                }
+                            }
+                        )
+                        BrowserSecondaryButton(
+                            label = "删除",
+                            icon = BrowserIcons.Trash,
+                            height = 30.dp,
+                            contentColor = palette.danger,
+                            onClick = {
+                                runtime.snapshotMonitor.deleteBaseline(baseline.snapshotId)
+                                BrowserFeedbackController.show("已删除基线快照", BrowserToastKind.INFO)
+                            }
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SnapshotDiffResultCard(
+    diff: SnapshotDiffReport,
+    onCopyDiff: () -> Unit,
+    onSaveToVault: () -> Unit,
+    onClose: () -> Unit
+) {
+    val palette = BrowserTheme.colors
+    BrowserSurfaceCard(
+        cornerRadius = 14.dp,
+        containerColor = palette.subtleSurface,
+        borderColor = palette.strongBorder,
+        contentPadding = PaddingValues(12.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = "对比结果 · ${diff.baselineTitle.ifBlank { diff.url }}",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            BrowserCircleIconButton(
+                icon = BrowserIcons.Close,
+                contentDescription = "关闭对比结果",
+                size = 26.dp,
+                iconSize = 14.dp,
+                containerColor = palette.cardSurface,
+                onClick = onClose
+            )
+        }
+
+        Spacer(Modifier.height(8.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            DiffSemanticChip(
+                label = "新增 ${diff.addedBlocks.size}",
+                textColor = palette.success,
+                bgColor = palette.successSoft
+            )
+            DiffSemanticChip(
+                label = "删除 ${diff.removedBlocks.size}",
+                textColor = palette.danger,
+                bgColor = palette.dangerSoft
+            )
+            DiffSemanticChip(
+                label = "表格数值变动 ${diff.changedTableCells.size}",
+                textColor = palette.warning,
+                bgColor = palette.warningSoft
+            )
+        }
+
+        Spacer(Modifier.height(8.dp))
+
+        if (!diff.hasChanges) {
+            Text(
+                text = "✓ 当前页面与基线快照一致，未检测到正文或表格数值变动。",
+                fontSize = 12.sp,
+                lineHeight = 17.5.sp,
+                color = palette.success
+            )
+        } else {
+            if (diff.changedTableCells.isNotEmpty()) {
+                diff.changedTableCells.take(5).forEach { cell ->
+                    Text(
+                        text = "• [${cell.tableLabel}] ${cell.rowLabel} · ${cell.columnHeader}: ${cell.beforeValue.ifEmpty { "—" }} → ${cell.afterValue.ifEmpty { "—" }}",
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                        color = palette.warning,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (diff.changedTableCells.size > 5) {
+                    Text(
+                        text = "…其余 ${diff.changedTableCells.size - 5} 处表格变动已包含在完整报告中",
+                        fontSize = 11.sp,
+                        color = palette.textTertiary
+                    )
+                }
+            }
+            if (diff.addedBlocks.isNotEmpty()) {
+                Spacer(Modifier.height(4.dp))
+                diff.addedBlocks.take(3).forEach { added ->
+                    Text(
+                        text = "+ $added",
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                        color = palette.success,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            if (diff.removedBlocks.isNotEmpty()) {
+                Spacer(Modifier.height(4.dp))
+                diff.removedBlocks.take(3).forEach { removed ->
+                    Text(
+                        text = "- $removed",
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                        color = palette.danger,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            BrowserSecondaryButton(
+                label = "复制 Diff",
+                icon = BrowserIcons.Copy,
+                height = 32.dp,
+                onClick = onCopyDiff
+            )
+            BrowserSecondaryButton(
+                label = "存入知识库",
+                icon = BrowserIcons.Bookmark,
+                height = 32.dp,
+                contentColor = palette.accent,
+                onClick = onSaveToVault
+            )
+        }
+    }
+}
+
+@Composable
+private fun DiffSemanticChip(
+    label: String,
+    textColor: Color,
+    bgColor: Color
+) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(bgColor)
+            .padding(horizontal = 8.dp, vertical = 3.dp)
+    ) {
+        Text(
+            text = label,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = textColor,
+            maxLines = 1
+        )
     }
 }

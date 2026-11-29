@@ -8,6 +8,11 @@ import android.database.sqlite.SQLiteOpenHelper
 import com.oms.browser.BookmarkEntry
 import com.oms.browser.HistoryEntry
 import com.oms.browser.VaultCuratedNote
+import com.oms.browser.page.ContentCompleteness
+import com.oms.browser.page.ExtractedLink
+import com.oms.browser.page.ExtractedTable
+import com.oms.browser.page.LReadSnapshot
+import com.oms.browser.page.PageBlock
 import com.oms.browser.vault.PendingVaultReviewItem
 import com.oms.browser.vault.VaultReviewStatus
 import com.oms.browser.vault.VaultSourceKind
@@ -34,6 +39,15 @@ data class MemorySearchHit(
     val snippet: String
 )
 
+data class SavedSnapshotSummary(
+    val snapshotId: String,
+    val canonicalUrl: String,
+    val title: String,
+    val capturedAtMs: Long,
+    val blockCount: Int = 0,
+    val tableCount: Int = 0
+)
+
 /**
  * Local SQLite + FTS5 unified database (`oms_browser_v1.db`) storing bookmarks, history,
  * ambient capture queue & dismissed URLs, curated vault notes, Mac Chrome handoff queue,
@@ -51,7 +65,7 @@ class OmsBrowserDb(
 
     companion object {
         const val DEFAULT_DB_NAME = "oms_browser_v1.db"
-        const val DB_VERSION = 1
+        const val DB_VERSION = 2
         const val PREF_MIGRATED_SQLITE_V1 = "migrated_sqlite_v1"
 
         private const val DOC_TYPE_BOOKMARK = "bookmark"
@@ -160,6 +174,7 @@ class OmsBrowserDb(
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_ambient_captured ON ambient_queue(captured_at_ms DESC)")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_vault_notes_saved ON vault_notes(saved_at_ms DESC)")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_mac_handoff_status ON mac_handoff_queue(status, created_at_ms ASC)")
+        createSavedSnapshotsSchema(db)
 
         fts5Available = try {
             db.execSQL(
@@ -181,6 +196,9 @@ class OmsBrowserDb(
 
     override fun onOpen(db: SQLiteDatabase) {
         super.onOpen(db)
+        if (!db.isReadOnly) {
+            runCatching { createSavedSnapshotsSchema(db) }
+        }
         fts5Available = runCatching {
             db.rawQuery(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memory_fts' LIMIT 1",
@@ -190,7 +208,24 @@ class OmsBrowserDb(
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        // Version 1 initial schema; future migrations go here without destructive drops.
+        if (oldVersion < 2) {
+            createSavedSnapshotsSchema(db)
+        }
+    }
+
+    private fun createSavedSnapshotsSchema(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS saved_snapshots (
+                snapshot_id TEXT PRIMARY KEY,
+                canonical_url TEXT NOT NULL,
+                title TEXT NOT NULL,
+                captured_at_ms INTEGER NOT NULL,
+                snapshot_json TEXT NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_saved_snapshots_captured ON saved_snapshots(captured_at_ms DESC)")
     }
 
     // -------------------------------------------------------------------------
@@ -626,6 +661,230 @@ class OmsBrowserDb(
             }
             writableDatabase.insertWithOnConflict("translation_cache", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Saved L-Read Baseline Snapshots (Revisit Diff Monitoring)
+    // -------------------------------------------------------------------------
+
+    fun upsertSavedSnapshot(snapshot: LReadSnapshot) {
+        val cleanId = snapshot.snapshotId.trim()
+        if (cleanId.isEmpty()) return
+        val payloadJson = serializeLReadSnapshot(snapshot)
+        synchronized(writeLock) {
+            val cv = ContentValues().apply {
+                put("snapshot_id", cleanId)
+                put("canonical_url", snapshot.canonicalUrl.trim())
+                put("title", snapshot.title.ifBlank { snapshot.canonicalUrl })
+                put("captured_at_ms", snapshot.capturedAtMs)
+                put("snapshot_json", payloadJson)
+            }
+            writableDatabase.insertWithOnConflict("saved_snapshots", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        }
+    }
+
+    fun listSavedSnapshots(limit: Int = 100): List<SavedSnapshotSummary> {
+        val out = ArrayList<SavedSnapshotSummary>()
+        readableDatabase.rawQuery(
+            """
+            SELECT snapshot_id, canonical_url, title, captured_at_ms, snapshot_json
+            FROM saved_snapshots
+            ORDER BY captured_at_ms DESC
+            LIMIT ?
+            """.trimIndent(),
+            arrayOf(limit.coerceIn(1, 500).toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                val rawJson = c.getString(4)
+                val counts = runCatching {
+                    val obj = JSONObject(rawJson)
+                    val bc = obj.optInt("blockCount", obj.optJSONArray("blocks")?.length() ?: 0)
+                    val tc = obj.optInt("tableCount", obj.optJSONArray("tables")?.length() ?: 0)
+                    bc to tc
+                }.getOrDefault(0 to 0)
+                out.add(
+                    SavedSnapshotSummary(
+                        snapshotId = c.getString(0),
+                        canonicalUrl = c.getString(1),
+                        title = c.getString(2),
+                        capturedAtMs = c.getLong(3),
+                        blockCount = counts.first,
+                        tableCount = counts.second
+                    )
+                )
+            }
+        }
+        return out
+    }
+
+    fun getSavedSnapshot(snapshotId: String): LReadSnapshot? {
+        val cleanId = snapshotId.trim()
+        if (cleanId.isEmpty()) return null
+        return readableDatabase.rawQuery(
+            "SELECT snapshot_json FROM saved_snapshots WHERE snapshot_id = ? LIMIT 1",
+            arrayOf(cleanId)
+        ).use { c ->
+            if (c.moveToFirst()) deserializeLReadSnapshot(c.getString(0)) else null
+        }
+    }
+
+    fun deleteSavedSnapshot(snapshotId: String) {
+        val cleanId = snapshotId.trim()
+        if (cleanId.isEmpty()) return
+        synchronized(writeLock) {
+            writableDatabase.delete("saved_snapshots", "snapshot_id = ?", arrayOf(cleanId))
+        }
+    }
+
+    private fun serializeLReadSnapshot(snapshot: LReadSnapshot): String {
+        val blocksArr = JSONArray()
+        for (b in snapshot.blocks) {
+            blocksArr.put(
+                JSONObject()
+                    .put("anchorId", b.anchorId)
+                    .put("tag", b.tag)
+                    .put("plainText", b.plainText)
+                    .put("markdown", b.markdown)
+            )
+        }
+        val tablesArr = JSONArray()
+        for (t in snapshot.tables) {
+            val headersArr = JSONArray().apply { t.headers.forEach { put(it) } }
+            val rowsArr = JSONArray()
+            for (r in t.rows) {
+                rowsArr.put(JSONArray().apply { r.forEach { put(it) } })
+            }
+            val rowHeaderColsArr = JSONArray()
+            for (cols in t.rowHeaderColumns) {
+                rowHeaderColsArr.put(JSONArray().apply { cols.forEach { put(it) } })
+            }
+            tablesArr.put(
+                JSONObject()
+                    .put("anchorId", t.anchorId)
+                    .put("caption", t.caption)
+                    .put("headers", headersArr)
+                    .put("rows", rowsArr)
+                    .put("footnote", t.footnote)
+                    .put("rowHeaderColumns", rowHeaderColsArr)
+            )
+        }
+        val linksArr = JSONArray()
+        for (l in snapshot.links) {
+            linksArr.put(
+                JSONObject()
+                    .put("text", l.text)
+                    .put("href", l.href)
+                    .put("blockAnchor", l.blockAnchor)
+            )
+        }
+        return JSONObject()
+            .put("snapshotId", snapshot.snapshotId)
+            .put("canonicalUrl", snapshot.canonicalUrl)
+            .put("title", snapshot.title)
+            .put("author", snapshot.author)
+            .put("publishedTime", snapshot.publishedTime)
+            .put("capturedAtMs", snapshot.capturedAtMs)
+            .put("completeness", snapshot.completeness.name)
+            .put("completenessNote", snapshot.completenessNote)
+            .put("blockCount", snapshot.blocks.size)
+            .put("tableCount", snapshot.tables.size)
+            .put("blocks", blocksArr)
+            .put("tables", tablesArr)
+            .put("links", linksArr)
+            .toString()
+    }
+
+    private fun deserializeLReadSnapshot(rawJson: String): LReadSnapshot? {
+        if (rawJson.isBlank()) return null
+        return runCatching {
+            val root = JSONObject(rawJson)
+            val blocks = ArrayList<PageBlock>()
+            val blocksArr = root.optJSONArray("blocks")
+            if (blocksArr != null) {
+                for (i in 0 until blocksArr.length()) {
+                    val o = blocksArr.getJSONObject(i)
+                    val plain = o.optString("plainText")
+                    blocks.add(
+                        PageBlock(
+                            anchorId = o.optString("anchorId"),
+                            tag = o.optString("tag", "p"),
+                            plainText = plain,
+                            markdown = o.optString("markdown", plain)
+                        )
+                    )
+                }
+            }
+            val tables = ArrayList<ExtractedTable>()
+            val tablesArr = root.optJSONArray("tables")
+            if (tablesArr != null) {
+                for (i in 0 until tablesArr.length()) {
+                    val o = tablesArr.getJSONObject(i)
+                    val headers = ArrayList<String>()
+                    o.optJSONArray("headers")?.let { ha ->
+                        for (j in 0 until ha.length()) headers.add(ha.optString(j))
+                    }
+                    val rows = ArrayList<List<String>>()
+                    o.optJSONArray("rows")?.let { ra ->
+                        for (r in 0 until ra.length()) {
+                            val cells = ArrayList<String>()
+                            ra.optJSONArray(r)?.let { ca ->
+                                for (c in 0 until ca.length()) cells.add(ca.optString(c))
+                            }
+                            rows.add(cells)
+                        }
+                    }
+                    val rowHeaderColumns = ArrayList<List<Int>>()
+                    o.optJSONArray("rowHeaderColumns")?.let { rhc ->
+                        for (r in 0 until rhc.length()) {
+                            val cols = ArrayList<Int>()
+                            rhc.optJSONArray(r)?.let { ca ->
+                                for (c in 0 until ca.length()) cols.add(ca.optInt(c))
+                            }
+                            rowHeaderColumns.add(cols)
+                        }
+                    }
+                    tables.add(
+                        ExtractedTable(
+                            anchorId = o.optString("anchorId"),
+                            caption = o.optString("caption"),
+                            headers = headers,
+                            rows = rows,
+                            footnote = o.optString("footnote"),
+                            rowHeaderColumns = rowHeaderColumns
+                        )
+                    )
+                }
+            }
+            val links = ArrayList<ExtractedLink>()
+            val linksArr = root.optJSONArray("links")
+            if (linksArr != null) {
+                for (i in 0 until linksArr.length()) {
+                    val o = linksArr.getJSONObject(i)
+                    links.add(
+                        ExtractedLink(
+                            text = o.optString("text"),
+                            href = o.optString("href"),
+                            blockAnchor = o.optString("blockAnchor")
+                        )
+                    )
+                }
+            }
+            LReadSnapshot(
+                snapshotId = root.optString("snapshotId"),
+                canonicalUrl = root.optString("canonicalUrl"),
+                title = root.optString("title"),
+                author = root.optString("author"),
+                publishedTime = root.optString("publishedTime"),
+                capturedAtMs = root.optLong("capturedAtMs", 0L),
+                completeness = runCatching {
+                    ContentCompleteness.valueOf(root.optString("completeness", ContentCompleteness.FULL.name))
+                }.getOrDefault(ContentCompleteness.FULL),
+                completenessNote = root.optString("completenessNote"),
+                blocks = blocks,
+                tables = tables,
+                links = links
+            )
+        }.getOrNull()
     }
 
     // -------------------------------------------------------------------------

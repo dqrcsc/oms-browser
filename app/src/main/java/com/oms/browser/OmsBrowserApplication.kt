@@ -39,6 +39,7 @@ import com.oms.browser.system.DefaultBrowserHelper
 import com.oms.browser.tabs.BilingualTranslationManager
 import com.oms.browser.tabs.BrowserTabItem
 import com.oms.browser.tabs.BrowserTabPool
+import com.oms.browser.tabs.SnapshotMonitorManager
 import com.oms.browser.tabs.TabPlane
 import com.oms.browser.vault.AmbientVaultManager
 import com.oms.browser.vault.VaultRelatedLookupManager
@@ -153,6 +154,7 @@ class BrowserRuntimeHub(private val appContext: Context) {
 
     val tabPool = BrowserTabPool(appContext, this)
     val bilingualTranslator = BilingualTranslationManager(scope, db, tabPool, aiClient)
+    val snapshotMonitor = SnapshotMonitorManager(scope, db, tabPool)
     val externalVerification by lazy { com.oms.browser.ipc.ExternalVerification(appContext, this) }
     val exploreController by lazy { com.oms.browser.ipc.BrowserExploreController(appContext, this) }
     val tabComparison by lazy { com.oms.browser.tabs.MobileTabComparison(this) }
@@ -673,6 +675,7 @@ class BrowserRuntimeHub(private val appContext: Context) {
             curatedVaultNotes.addAll(db.listVaultNotes())
         }
         ambientVault.reloadFromDb()
+        snapshotMonitor.reloadFromDb()
     }
 
     fun persistSiteAdExceptions() {
