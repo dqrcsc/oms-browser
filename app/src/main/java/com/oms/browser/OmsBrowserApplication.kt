@@ -20,6 +20,7 @@ import com.oms.browser.ai.BrowserAiClient
 import com.oms.browser.ai.ResolvedSearchPlan
 import com.oms.browser.ai.SearchEngineTarget
 import com.oms.browser.ai.VoiceCaptureController
+import com.oms.browser.data.OmsBrowserDb
 import com.oms.browser.ota.BrowserOtaManager
 import com.oms.browser.page.AdAndSchemeGuard
 import com.oms.browser.page.LReadSnapshot
@@ -96,6 +97,7 @@ class BrowserRuntimeHub(private val appContext: Context) {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val prefs = appContext.getSharedPreferences("oms_browser_prefs", Context.MODE_PRIVATE)
     private val stateDir: File = File(appContext.filesDir, "state").apply { mkdirs() }
+    val db = OmsBrowserDb(appContext)
 
     val ruleEngine = StrictHostRuleEngine()
     val router = SmartRegionRouter(initialNodes = emptyList())
@@ -112,7 +114,8 @@ class BrowserRuntimeHub(private val appContext: Context) {
         aiClient = aiClient,
         onRecordLocalCuratedNote = { title, url, summaryMd ->
             saveNoteToVault(title, url, summaryMd, handoffToQingJianApp = false)
-        }
+        },
+        db = db
     )
 
     var isDefaultBrowser by mutableStateOf(false)
@@ -471,18 +474,33 @@ class BrowserRuntimeHub(private val appContext: Context) {
     fun addBookmark(url: String, title: String) {
         val clean = url.trim()
         if (clean.isEmpty()) return
+        val entry = BookmarkEntry(clean, title.ifBlank { clean })
         bookmarks.removeAll { it.url == clean }
-        bookmarks.add(0, BookmarkEntry(clean, title.ifBlank { clean }))
-        saveBookmarks()
+        bookmarks.add(0, entry)
+        scope.launch(Dispatchers.IO) {
+            runCatching { db.upsertBookmark(entry.url, entry.title, addedAtMs = entry.addedAtMs) }
+        }
+    }
+
+    fun removeBookmark(url: String) {
+        val clean = url.trim()
+        if (clean.isEmpty()) return
+        bookmarks.removeAll { it.url == clean }
+        scope.launch(Dispatchers.IO) {
+            runCatching { db.deleteBookmark(clean) }
+        }
     }
 
     fun recordHistory(url: String, title: String) {
         val clean = url.trim()
         if (!clean.startsWith("http")) return
+        val entry = HistoryEntry(clean, title.ifBlank { clean })
         history.removeAll { it.url == clean }
-        history.add(0, HistoryEntry(clean, title.ifBlank { clean }))
+        history.add(0, entry)
         while (history.size > 120) history.removeLast()
-        saveHistory()
+        scope.launch(Dispatchers.IO) {
+            runCatching { db.recordHistory(entry.url, entry.title, visitedAtMs = entry.visitedAtMs) }
+        }
     }
 
     fun saveNoteToVault(title: String, url: String, markdown: String, handoffToQingJianApp: Boolean = false): VaultCuratedNote {
@@ -493,7 +511,9 @@ class BrowserRuntimeHub(private val appContext: Context) {
             summaryMarkdown = markdown
         )
         curatedVaultNotes.add(0, item)
-        saveVaultNotes()
+        scope.launch(Dispatchers.IO) {
+            runCatching { db.upsertVaultNote(item) }
+        }
         if (handoffToQingJianApp) {
             runCatching {
                 val intent = Intent(Intent.ACTION_SEND).apply {
@@ -623,55 +643,24 @@ class BrowserRuntimeHub(private val appContext: Context) {
             }
         }
         runCatching {
-            val arr = JSONArray(prefs.getString("bookmarks_json", "[]") ?: "[]")
-            for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
-                bookmarks.add(BookmarkEntry(o.optString("url"), o.optString("title"), o.optLong("ts")))
-            }
+            db.migrateLegacyStorageIfNeeded(prefs, File(stateDir, "ambient_vault_queue.json"))
         }
         runCatching {
-            val arr = JSONArray(prefs.getString("history_json", "[]") ?: "[]")
-            for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
-                history.add(HistoryEntry(o.optString("url"), o.optString("title"), o.optLong("ts")))
-            }
+            bookmarks.clear()
+            bookmarks.addAll(db.listBookmarks())
         }
         runCatching {
-            val arr = JSONArray(prefs.getString("vault_notes_json", "[]") ?: "[]")
-            for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
-                curatedVaultNotes.add(
-                    VaultCuratedNote(o.optString("id"), o.optString("title"), o.optString("url"), o.optString("md"), o.optLong("ts"))
-                )
-            }
+            history.clear()
+            history.addAll(db.listHistory())
         }
+        runCatching {
+            curatedVaultNotes.clear()
+            curatedVaultNotes.addAll(db.listVaultNotes())
+        }
+        ambientVault.reloadFromDb()
     }
 
     fun persistSiteAdExceptions() {
         prefs.edit().putString("site_ad_exceptions", adAndSchemeGuard.listSiteExceptions().joinToString(",")).apply()
-    }
-
-    private fun saveBookmarks() {
-        val arr = JSONArray()
-        bookmarks.take(80).forEach { b ->
-            arr.put(JSONObject().put("url", b.url).put("title", b.title).put("ts", b.addedAtMs))
-        }
-        prefs.edit().putString("bookmarks_json", arr.toString()).apply()
-    }
-
-    private fun saveHistory() {
-        val arr = JSONArray()
-        history.take(120).forEach { h ->
-            arr.put(JSONObject().put("url", h.url).put("title", h.title).put("ts", h.visitedAtMs))
-        }
-        prefs.edit().putString("history_json", arr.toString()).apply()
-    }
-
-    private fun saveVaultNotes() {
-        val arr = JSONArray()
-        curatedVaultNotes.take(60).forEach { v ->
-            arr.put(JSONObject().put("id", v.id).put("title", v.title).put("url", v.url).put("md", v.summaryMarkdown).put("ts", v.savedAtMs))
-        }
-        prefs.edit().putString("vault_notes_json", arr.toString()).apply()
     }
 }

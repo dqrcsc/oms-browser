@@ -8,20 +8,23 @@ import android.net.Uri
 import androidx.compose.runtime.mutableStateListOf
 import androidx.core.content.FileProvider
 import com.oms.browser.ai.BrowserAiClient
+import com.oms.browser.data.OmsBrowserDb
 import com.oms.browser.page.LReadSnapshot
 import com.oms.browser.page.UaAndUrlSanitizer
 import com.oms.browser.settings.BrowserSettingsStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.security.MessageDigest
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.util.concurrent.ConcurrentHashMap
 
 enum class VaultSourceKind(val badge: String) {
     ARTICLE("📄 文章"),
@@ -75,7 +78,9 @@ data class PendingVaultReviewItem(
     val captionStatus: String = "",
     val capturedAtMs: Long = System.currentTimeMillis(),
     val status: VaultReviewStatus = VaultReviewStatus.PENDING_REVIEW,
-    val usedAiDigest: Boolean = false
+    val usedAiDigest: Boolean = false,
+    val deliveryState: String = "",
+    val depositedPaths: List<String> = emptyList()
 )
 
 data class BuiltVaultPackage(
@@ -97,12 +102,13 @@ class AmbientVaultManager(
     private val scope: CoroutineScope,
     private val settings: BrowserSettingsStore,
     private val aiClient: BrowserAiClient,
-    private val onRecordLocalCuratedNote: (title: String, url: String, summaryMd: String) -> Unit
+    private val onRecordLocalCuratedNote: (title: String, url: String, summaryMd: String) -> Unit,
+    private val db: OmsBrowserDb = OmsBrowserDb(appContext)
 ) {
-    private val storageFile = File(File(appContext.filesDir, "state").apply { mkdirs() }, "ambient_vault_queue.json")
     val items = mutableStateListOf<PendingVaultReviewItem>()
     private val dismissedCanonicalUrls = LinkedHashSet<String>()
     private val inFlightUrls = HashSet<String>()
+    private val draftSaveJobs = ConcurrentHashMap<String, Job>()
 
     val pendingItems: List<PendingVaultReviewItem>
         get() = items.filter { it.status == VaultReviewStatus.PENDING_REVIEW }
@@ -114,7 +120,7 @@ class AmbientVaultManager(
         get() = items.filter { it.status == VaultReviewStatus.APPROVED_DEPOSITED }
 
     init {
-        loadFromDisk()
+        reloadFromDb()
     }
 
     companion object {
@@ -411,11 +417,18 @@ class AmbientVaultManager(
 
                 val existingIdx = items.indexOfFirst { it.canonicalUrl == canonical }
                 if (existingIdx >= 0) {
-                    if (forceManual) items[existingIdx] = newItem
+                    if (forceManual) {
+                        val oldId = items[existingIdx].captureId
+                        items[existingIdx] = newItem
+                        if (oldId != newItem.captureId) {
+                            scope.launch(Dispatchers.IO) { runCatching { db.deleteAmbientItem(oldId) } }
+                        }
+                        persistItemAsync(newItem)
+                    }
                 } else {
                     items.add(0, newItem)
+                    persistItemAsync(newItem)
                 }
-                persistToDisk()
             } finally {
                 inFlightUrls.remove(canonical)
             }
@@ -438,13 +451,14 @@ class AmbientVaultManager(
                 val progressedFurther = telemetry.watchedSec > prev.videoWatchedSec + 5
                 if (upgradedTranscript || progressedFurther) {
                     val updatedRaw = formatVideoRawEvidence(telemetry)
-                    items[existingIdx] = prev.copy(
+                    val updated = prev.copy(
                         videoDurationSec = maxOf(prev.videoDurationSec, telemetry.durationSec),
                         videoWatchedSec = maxOf(prev.videoWatchedSec, telemetry.watchedSec),
                         captionStatus = if (telemetry.captionTranscript.isNotBlank()) "available (${telemetry.captionLang})" else prev.captionStatus,
                         rawBodyMarkdown = if (upgradedTranscript) updatedRaw else prev.rawBodyMarkdown
                     )
-                    persistToDisk()
+                    items[existingIdx] = updated
+                    persistItemAsync(updated)
                 }
             }
             return
@@ -495,7 +509,7 @@ class AmbientVaultManager(
                     usedAiDigest = aiDigest != null
                 )
                 items.add(0, item)
-                persistToDisk()
+                persistItemAsync(item)
             } finally {
                 inFlightUrls.remove(canonical)
             }
@@ -510,11 +524,12 @@ class AmbientVaultManager(
         val idx = items.indexOfFirst { it.captureId == captureId }
         if (idx < 0) return
         val cur = items[idx]
-        items[idx] = cur.copy(
+        val updated = cur.copy(
             triage = triage ?: cur.triage,
             personalThought = personalThought ?: cur.personalThought
         )
-        persistToDisk()
+        items[idx] = updated
+        scheduleDebouncedItemPersist(updated)
     }
 
     fun dismissReviewItem(captureId: String) {
@@ -522,7 +537,13 @@ class AmbientVaultManager(
         if (idx < 0) return
         val removed = items.removeAt(idx)
         dismissedCanonicalUrls.add(removed.canonicalUrl)
-        persistToDisk()
+        draftSaveJobs.remove(removed.captureId)?.cancel()
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                db.deleteAmbientItem(removed.captureId)
+                db.addDismissedAmbientUrl(removed.canonicalUrl)
+            }
+        }
     }
 
     /**
@@ -533,6 +554,7 @@ class AmbientVaultManager(
         val idx = items.indexOfFirst { it.captureId == captureId }
         if (idx < 0) return false
         val item = items[idx]
+        draftSaveJobs.remove(captureId)?.cancel()
 
         val pkg = withContext(Dispatchers.IO) {
             val outDir = File(File(appContext.cacheDir, "vault_packages"), item.captureId)
@@ -544,8 +566,13 @@ class AmbientVaultManager(
         }
 
         val updated = item.copy(status = VaultReviewStatus.APPROVED_DEPOSITED)
-        items[idx] = updated
-        persistToDisk()
+        val curIdx = items.indexOfFirst { it.captureId == captureId }
+        if (curIdx >= 0) {
+            items[curIdx] = updated
+        }
+        withContext(Dispatchers.IO) {
+            runCatching { db.upsertAmbientItem(updated) }
+        }
         onRecordLocalCuratedNote(item.title, item.canonicalUrl, pkg.summaryMarkdown)
         return sentToQingJian
     }
@@ -624,81 +651,30 @@ class AmbientVaultManager(
         }
     }
 
-    private fun persistToDisk() {
+    fun reloadFromDb() {
         runCatching {
-            val arr = JSONArray()
-            items.take(80).forEach { it ->
-                val bullets = JSONArray().apply { it.takeaways.forEach { b -> put(b) } }
-                arr.put(
-                    JSONObject()
-                        .put("captureId", it.captureId)
-                        .put("sourceKind", it.sourceKind.name)
-                        .put("canonicalUrl", it.canonicalUrl)
-                        .put("title", it.title)
-                        .put("author", it.authorOrChannel)
-                        .put("englishSlug", it.englishSlug)
-                        .put("rawBodyMarkdown", it.rawBodyMarkdown)
-                        .put("takeaways", bullets)
-                        .put("triage", it.triage.wireValue)
-                        .put("personalThought", it.personalThought)
-                        .put("videoDurationSec", it.videoDurationSec)
-                        .put("videoWatchedSec", it.videoWatchedSec)
-                        .put("captionStatus", it.captionStatus)
-                        .put("capturedAtMs", it.capturedAtMs)
-                        .put("status", it.status.name)
-                        .put("usedAiDigest", it.usedAiDigest)
-                )
-            }
-            val dismissedArr = JSONArray().apply { dismissedCanonicalUrls.take(200).forEach { put(it) } }
-            val root = JSONObject()
-                .put("items", arr)
-                .put("dismissed", dismissedArr)
-            val tmp = File(storageFile.parentFile, "${storageFile.name}.tmp")
-            tmp.writeText(root.toString(), Charsets.UTF_8)
-            if (!tmp.renameTo(storageFile)) {
-                storageFile.writeText(root.toString(), Charsets.UTF_8)
-                tmp.delete()
-            }
+            val loadedItems = db.listAmbientItems()
+            val loadedDismissed = db.listDismissedAmbientUrls()
+            items.clear()
+            items.addAll(loadedItems)
+            dismissedCanonicalUrls.clear()
+            dismissedCanonicalUrls.addAll(loadedDismissed)
         }
     }
 
-    private fun loadFromDisk() {
-        if (!storageFile.exists()) return
-        runCatching {
-            val root = JSONObject(storageFile.readText(Charsets.UTF_8))
-            val dArr = root.optJSONArray("dismissed")
-            if (dArr != null) {
-                for (i in 0 until dArr.length()) {
-                    val u = dArr.optString(i)
-                    if (u.isNotBlank()) dismissedCanonicalUrls.add(u)
-                }
-            }
-            val arr = root.optJSONArray("items") ?: return
-            for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
-                val bArr = o.optJSONArray("takeaways") ?: JSONArray()
-                val bullets = (0 until bArr.length()).mapNotNull { idx -> bArr.optString(idx).takeIf { it.isNotBlank() } }
-                items.add(
-                    PendingVaultReviewItem(
-                        captureId = o.optString("captureId"),
-                        sourceKind = runCatching { VaultSourceKind.valueOf(o.optString("sourceKind")) }.getOrDefault(VaultSourceKind.ARTICLE),
-                        canonicalUrl = o.optString("canonicalUrl"),
-                        title = o.optString("title"),
-                        authorOrChannel = o.optString("author"),
-                        englishSlug = o.optString("englishSlug"),
-                        rawBodyMarkdown = o.optString("rawBodyMarkdown"),
-                        takeaways = bullets,
-                        triage = VaultTriageChoice.fromWire(o.optString("triage")),
-                        personalThought = o.optString("personalThought"),
-                        videoDurationSec = o.optInt("videoDurationSec", 0),
-                        videoWatchedSec = o.optInt("videoWatchedSec", 0),
-                        captionStatus = o.optString("captionStatus"),
-                        capturedAtMs = o.optLong("capturedAtMs", System.currentTimeMillis()),
-                        status = runCatching { VaultReviewStatus.valueOf(o.optString("status")) }.getOrDefault(VaultReviewStatus.PENDING_REVIEW),
-                        usedAiDigest = o.optBoolean("usedAiDigest", false)
-                    )
-                )
-            }
+    private fun persistItemAsync(item: PendingVaultReviewItem) {
+        draftSaveJobs.remove(item.captureId)?.cancel()
+        scope.launch(Dispatchers.IO) {
+            runCatching { db.upsertAmbientItem(item) }
+        }
+    }
+
+    private fun scheduleDebouncedItemPersist(item: PendingVaultReviewItem) {
+        draftSaveJobs.remove(item.captureId)?.cancel()
+        draftSaveJobs[item.captureId] = scope.launch(Dispatchers.IO) {
+            delay(300L)
+            runCatching { db.upsertAmbientItem(item) }
+            draftSaveJobs.remove(item.captureId)
         }
     }
 }
