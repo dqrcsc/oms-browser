@@ -5,8 +5,10 @@ import android.app.Activity
 import android.content.Context
 import android.content.MutableContextWrapper
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Message
+import android.util.Base64
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
@@ -57,6 +59,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.security.MessageDigest
 import kotlin.coroutines.resume
@@ -545,6 +548,110 @@ class BrowserTabPool(
                     lastToastMessage = "受控保存已拦截或失败: ${err.message}"
                 }
             }
+        }
+    }
+
+    /**
+     * Fetches a webpage image for multimodal vision analysis:
+     * - Supports inline `data:image/...;base64,...` URIs directly;
+     * - Fetches `http://` / `https://` URLs exclusively through [BrowserStrictProxyGateway.executeControlledDownload]
+     *   (`maxBytes = 15 MB`) so every redirect hop obeys `STRICT_PER_HOST`;
+     * - Downscales proportionally to `<= 1280px` on the longest side and compresses to `WEBP_LOSSY` (quality 82),
+     *   falling back cleanly to raw bytes + detected MIME when `BitmapFactory` cannot decode (e.g. SVG/AVIF/Robolectric).
+     */
+    suspend fun fetchAndCompressImageForVision(imageUrl: String): Pair<ByteArray, String> =
+        withContext(Dispatchers.IO) {
+            val cleanUrl = imageUrl.trim()
+            require(cleanUrl.isNotEmpty()) { "图片地址为空" }
+
+            val maxBytes = 15 * 1024 * 1024
+            val (rawBytes, detectedMime) = if (cleanUrl.startsWith("data:", ignoreCase = true)) {
+                val commaIdx = cleanUrl.indexOf(',')
+                require(commaIdx > 5) { "无效的 Data URI 图片格式" }
+                val header = cleanUrl.substring(5, commaIdx)
+                val payload = cleanUrl.substring(commaIdx + 1)
+                val mime = header.substringBefore(';').trim().lowercase()
+                    .takeIf { it.startsWith("image/") } ?: "image/png"
+                val isBase64 = header.split(';').any { it.trim().equals("base64", ignoreCase = true) }
+                val bytes = if (isBase64) {
+                    Base64.decode(payload, Base64.DEFAULT)
+                } else {
+                    Uri.decode(payload).toByteArray(Charsets.UTF_8)
+                }
+                require(bytes.isNotEmpty()) { "内联图片数据为空" }
+                require(bytes.size <= maxBytes) { "内联图片体积超出 15 MB 上限" }
+                bytes to mime
+            } else {
+                val lower = cleanUrl.lowercase()
+                require(lower.startsWith("http://") || lower.startsWith("https://")) {
+                    "不支持的图片链接协议，仅支持 http(s) 与 data:image"
+                }
+                val downloadRes = runtime.proxyGateway.executeControlledDownload(
+                    initialUrl = cleanUrl,
+                    maxBytes = maxBytes
+                )
+                require(downloadRes.bytes.isNotEmpty()) { "下载的图片内容为空" }
+                val headerMime = downloadRes.contentType.substringBefore(';').trim().lowercase()
+                val mime = if (headerMime.startsWith("image/")) {
+                    headerMime
+                } else {
+                    inferImageMimeFromUrl(downloadRes.finalUrl)
+                }
+                downloadRes.bytes to mime
+            }
+
+            val decoded = runCatching {
+                BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size)
+            }.getOrNull() ?: return@withContext rawBytes to detectedMime
+
+            var scaled: Bitmap? = null
+            try {
+                val width = decoded.width
+                val height = decoded.height
+                if (width <= 0 || height <= 0) {
+                    return@withContext rawBytes to detectedMime
+                }
+                val maxDim = maxOf(width, height)
+                val targetBitmap = if (maxDim > 1280) {
+                    val ratio = 1280f / maxDim.toFloat()
+                    val targetW = (width * ratio).toInt().coerceAtLeast(1)
+                    val targetH = (height * ratio).toInt().coerceAtLeast(1)
+                    Bitmap.createScaledBitmap(decoded, targetW, targetH, true).also {
+                        if (it !== decoded) scaled = it
+                    }
+                } else {
+                    decoded
+                }
+                val baos = ByteArrayOutputStream()
+                val compressedOk = runCatching {
+                    targetBitmap.compress(Bitmap.CompressFormat.WEBP_LOSSY, 82, baos)
+                }.getOrDefault(false)
+                val outBytes = baos.toByteArray()
+                if (compressedOk && outBytes.isNotEmpty()) {
+                    outBytes to "image/webp"
+                } else {
+                    rawBytes to detectedMime
+                }
+            } finally {
+                if (scaled != null && scaled !== decoded && !scaled!!.isRecycled) {
+                    scaled!!.recycle()
+                }
+                if (!decoded.isRecycled) {
+                    decoded.recycle()
+                }
+            }
+        }
+
+    private fun inferImageMimeFromUrl(url: String): String {
+        val path = runCatching { Uri.parse(url).path.orEmpty().lowercase() }.getOrDefault(url.lowercase())
+        return when {
+            path.endsWith(".png") -> "image/png"
+            path.endsWith(".webp") -> "image/webp"
+            path.endsWith(".gif") -> "image/gif"
+            path.endsWith(".svg") -> "image/svg+xml"
+            path.endsWith(".avif") -> "image/avif"
+            path.endsWith(".bmp") -> "image/bmp"
+            else -> "image/jpeg"
         }
     }
 
