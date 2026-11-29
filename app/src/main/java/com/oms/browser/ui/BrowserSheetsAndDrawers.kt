@@ -66,6 +66,8 @@ import com.oms.browser.ai.AiProviderKind
 import com.oms.browser.ai.SearchEngineTarget
 import com.oms.browser.ai.VoiceCaptureState
 import com.oms.browser.diagnostics.DeviceForensicsAndReporter
+import com.oms.browser.ipc.MacChromeHandoffManager
+import com.oms.browser.ipc.MacHandoffStatus
 import com.oms.browser.ota.BrowserOtaUiState
 import com.oms.browser.page.ContentCompleteness
 import com.oms.browser.page.LReadSnapshot
@@ -877,6 +879,128 @@ fun QuickMenuAndThemeSheet(
             }
         }
 
+        // Prominent Phone -> Mac Chrome Handoff Card (when active tab is http/https)
+        if (activeTab != null && MacChromeHandoffManager.isValidHttpUrl(activeTab.url)) {
+            val handoff = runtime.macChromeHandoff
+            val openInBg = handoff.defaultOpenInBackground
+            val pendingCount = handoff.pendingOfflineCount
+            var sendingToMac by remember { mutableStateOf(false) }
+
+            BrowserSurfaceCard(
+                cornerRadius = 15.dp,
+                containerColor = palette.cardSurface,
+                borderColor = palette.accent.copy(alpha = 0.42f),
+                contentPadding = PaddingValues(13.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            BrowserIcons.Desktop,
+                            contentDescription = null,
+                            tint = palette.accent,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    "Mac Chrome 接力打开",
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.textPrimary
+                                )
+                                if (pendingCount > 0) {
+                                    Text(
+                                        "待同步 $pendingCount",
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = palette.warning,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(palette.warningSoft)
+                                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+                            Text(
+                                if (openInBg) "将在电脑端后台静默新建标签" else "将在电脑端置前同步打开当前页",
+                                fontSize = 11.5.sp,
+                                color = palette.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    // Toggle chip: 置前打开 / 后台标签
+                    val chipShape = RoundedCornerShape(12.dp)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier
+                            .browserBounceClick(scaleDown = 0.94f, shape = chipShape) {
+                                handoff.defaultOpenInBackground = !openInBg
+                            }
+                            .background(if (openInBg) palette.accentSoft else palette.subtleSurface, chipShape)
+                            .border(
+                                0.6.dp,
+                                if (openInBg) palette.accent.copy(alpha = 0.5f) else palette.hairline,
+                                chipShape
+                            )
+                            .padding(horizontal = 9.dp, vertical = 5.dp)
+                    ) {
+                        Text(
+                            if (openInBg) "后台标签" else "置前打开",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (openInBg) palette.accent else palette.textSecondary
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
+
+                BrowserPrimaryButton(
+                    label = if (sendingToMac) "正在发送到 Mac Chrome…" else "发送到 Mac Chrome",
+                    icon = BrowserIcons.Desktop,
+                    enabled = !sendingToMac,
+                    modifier = Modifier.fillMaxWidth(),
+                    height = 38.dp,
+                    onClick = {
+                        sendingToMac = true
+                        scope.launch {
+                            val outcome = handoff.sendUrlToMacChrome(
+                                url = activeTab.url,
+                                title = activeTab.title.ifBlank { activeTab.url },
+                                openInBackground = handoff.defaultOpenInBackground
+                            )
+                            sendingToMac = false
+                            val kind = when (outcome.status) {
+                                MacHandoffStatus.OPENED_ON_MAC,
+                                MacHandoffStatus.OPENED_ON_MAC_BACKGROUND -> BrowserToastKind.SUCCESS
+                                MacHandoffStatus.QUEUED_OFFLINE -> BrowserToastKind.INFO
+                                else -> BrowserToastKind.WARNING
+                            }
+                            BrowserFeedbackController.show(outcome.message, kind)
+                            if (outcome.isSuccess) {
+                                onDismiss()
+                            }
+                        }
+                    }
+                )
+            }
+        }
+
         // First-Class Settings & Gemini Key Entry Banner
         val aiCfgSummary = remember { runtime.aiClient.loadConfig() }
         BrowserSurfaceCard(
@@ -1203,10 +1327,13 @@ fun DualPlaneTabGridSheet(
 ) {
     val palette = BrowserTheme.colors
     val pool = runtime.tabPool
+    val scope = rememberCoroutineScope()
     var selectedPlane by remember {
         mutableStateOf(if (pool.agentAttentionCount > 0) TabPlane.AGENT else TabPlane.HUMAN)
     }
     val list = if (selectedPlane == TabPlane.HUMAN) pool.humanTabs else pool.agentTabs
+    val httpHumanTabs = pool.humanTabs.filter { MacChromeHandoffManager.isValidHttpUrl(it.url) }
+    var batchSendingToMac by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -1229,7 +1356,55 @@ fun DualPlaneTabGridSheet(
             modifier = Modifier.fillMaxWidth()
         )
 
-        if (selectedPlane == TabPlane.HUMAN) TextButton(onClick = onCompare) { Text("多标签查证") }
+        if (selectedPlane == TabPlane.HUMAN) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                BrowserSecondaryButton(
+                    label = "多标签查证",
+                    icon = BrowserIcons.Layers,
+                    height = 34.dp,
+                    onClick = onCompare
+                )
+                if (httpHumanTabs.size > 1) {
+                    BrowserSecondaryButton(
+                        label = if (batchSendingToMac) "推送中…" else "推送全部到 Mac",
+                        icon = BrowserIcons.Desktop,
+                        contentColor = palette.accent,
+                        height = 34.dp,
+                        enabled = !batchSendingToMac,
+                        onClick = {
+                            batchSendingToMac = true
+                            val targets = httpHumanTabs.map { it.url to it.title.ifBlank { it.url } }
+                            scope.launch {
+                                val res = runtime.macChromeHandoff.sendBatchToMacChrome(targets)
+                                batchSendingToMac = false
+                                val msg = when {
+                                    res.openedCount > 0 && res.queuedCount == 0 ->
+                                        "已推送 ${res.openedCount} 个标签到 ${res.peerName.ifBlank { "Mac" }} Chrome"
+                                    res.queuedCount > 0 && res.openedCount == 0 ->
+                                        "Mac 离线，已暂存 ${res.queuedCount} 个标签待同步"
+                                    res.succeededCount > 0 ->
+                                        "已打开 ${res.openedCount} 个，离线暂存 ${res.queuedCount} 个"
+                                    else -> "未能推送标签到 Mac Chrome"
+                                }
+                                val kind = when {
+                                    res.openedCount > 0 -> BrowserToastKind.SUCCESS
+                                    res.queuedCount > 0 -> BrowserToastKind.INFO
+                                    else -> BrowserToastKind.WARNING
+                                }
+                                BrowserFeedbackController.show(msg, kind)
+                                if (res.succeededCount > 0) {
+                                    onDismiss()
+                                }
+                            }
+                        }
+                    )
+                }
+            }
+        }
         if (list.isEmpty()) {
             BrowserSurfaceCard(modifier = Modifier.fillMaxWidth()) {
                 Text(
@@ -1288,16 +1463,50 @@ fun DualPlaneTabGridSheet(
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier
-                                    .size(22.dp)
-                                    .browserBounceClick(scaleDown = 0.85f, shape = CircleShape) {
-                                        pool.closeTab(tab.tabId)
-                                        runtime.persistTabsState()
-                                    }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp)
                             ) {
-                                Icon(BrowserIcons.Close, contentDescription = "关闭标签", tint = palette.textTertiary, modifier = Modifier.size(13.dp))
+                                if (tab.plane == TabPlane.HUMAN && MacChromeHandoffManager.isValidHttpUrl(tab.url)) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .size(22.dp)
+                                            .browserBounceClick(scaleDown = 0.85f, shape = CircleShape) {
+                                                scope.launch {
+                                                    val outcome = runtime.macChromeHandoff.sendUrlToMacChrome(
+                                                        url = tab.url,
+                                                        title = tab.title.ifBlank { tab.url }
+                                                    )
+                                                    val kind = when (outcome.status) {
+                                                        MacHandoffStatus.OPENED_ON_MAC,
+                                                        MacHandoffStatus.OPENED_ON_MAC_BACKGROUND -> BrowserToastKind.SUCCESS
+                                                        MacHandoffStatus.QUEUED_OFFLINE -> BrowserToastKind.INFO
+                                                        else -> BrowserToastKind.WARNING
+                                                    }
+                                                    BrowserFeedbackController.show(outcome.message, kind)
+                                                }
+                                            }
+                                    ) {
+                                        Icon(
+                                            BrowserIcons.Desktop,
+                                            contentDescription = "发送到 Mac Chrome",
+                                            tint = palette.accent,
+                                            modifier = Modifier.size(13.dp)
+                                        )
+                                    }
+                                }
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .size(22.dp)
+                                        .browserBounceClick(scaleDown = 0.85f, shape = CircleShape) {
+                                            pool.closeTab(tab.tabId)
+                                            runtime.persistTabsState()
+                                        }
+                                ) {
+                                    Icon(BrowserIcons.Close, contentDescription = "关闭标签", tint = palette.textTertiary, modifier = Modifier.size(13.dp))
+                                }
                             }
                         }
 

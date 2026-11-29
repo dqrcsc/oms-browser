@@ -82,6 +82,8 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.oms.browser.BrowserRuntimeHub
 import com.oms.browser.ai.AiSearchRouter
 import com.oms.browser.ai.SearchEngineTarget
+import com.oms.browser.ipc.MacChromeHandoffManager
+import com.oms.browser.ipc.MacHandoffStatus
 import com.oms.browser.ota.BrowserOtaUiState
 import com.oms.browser.page.LReadSnapshot
 import com.oms.browser.page.TextQuoteLocator
@@ -704,6 +706,21 @@ fun OmsBrowserScreen(
                     ContextMenuActionRow(BrowserIcons.ExternalLink, "立即在新标签页查看") {
                         activeTab.longPressTarget = null
                         pool.openHumanTab(link, switchToTab = true)
+                    }
+                    if (MacChromeHandoffManager.isValidHttpUrl(link)) {
+                        ContextMenuActionRow(BrowserIcons.Desktop, "发给 Mac Chrome 同步打开", tint = palette.accent) {
+                            activeTab.longPressTarget = null
+                            scope.launch {
+                                val outcome = runtime.macChromeHandoff.sendUrlToMacChrome(link, link)
+                                val kind = when (outcome.status) {
+                                    MacHandoffStatus.OPENED_ON_MAC,
+                                    MacHandoffStatus.OPENED_ON_MAC_BACKGROUND -> BrowserToastKind.SUCCESS
+                                    MacHandoffStatus.QUEUED_OFFLINE -> BrowserToastKind.INFO
+                                    else -> BrowserToastKind.WARNING
+                                }
+                                BrowserFeedbackController.show(outcome.message, kind)
+                            }
+                        }
                     }
                     ContextMenuActionRow(BrowserIcons.Sparkles, "交由「✦ 青简协作」后台静默预读", tint = palette.accent) {
                         activeTab.longPressTarget = null

@@ -116,6 +116,15 @@ class MainActivity : ComponentActivity() {
         runtime.tabPool.attachActivity(this)
         runtime.refreshDefaultBrowserState()
         runtime.otaManager.onActivityResumed()
+        runtime.scope.launch {
+            val flushed = runtime.macChromeHandoff.flushOfflineQueue()
+            if (flushed > 0) {
+                BrowserFeedbackController.show(
+                    "已同步 $flushed 条离线链接到 Mac 通知队列",
+                    BrowserToastKind.SUCCESS
+                )
+            }
+        }
     }
 
     override fun onPause() {

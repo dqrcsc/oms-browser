@@ -21,6 +21,8 @@ import com.oms.browser.ai.ResolvedSearchPlan
 import com.oms.browser.ai.SearchEngineTarget
 import com.oms.browser.ai.VoiceCaptureController
 import com.oms.browser.data.OmsBrowserDb
+import com.oms.browser.ipc.MacChromeHandoffManager
+import com.oms.browser.ipc.OmsHostBridgeClient
 import com.oms.browser.ota.BrowserOtaManager
 import com.oms.browser.page.AdAndSchemeGuard
 import com.oms.browser.page.LReadSnapshot
@@ -98,6 +100,8 @@ class BrowserRuntimeHub(private val appContext: Context) {
     private val prefs = appContext.getSharedPreferences("oms_browser_prefs", Context.MODE_PRIVATE)
     private val stateDir: File = File(appContext.filesDir, "state").apply { mkdirs() }
     val db = OmsBrowserDb(appContext)
+    val hostBridge = OmsHostBridgeClient(appContext)
+    val macChromeHandoff = MacChromeHandoffManager(appContext, db, hostBridge::call)
 
     val ruleEngine = StrictHostRuleEngine()
     val router = SmartRegionRouter(initialNodes = emptyList())
