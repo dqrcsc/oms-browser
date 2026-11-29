@@ -72,13 +72,15 @@ import com.oms.browser.ota.BrowserOtaUiState
 import com.oms.browser.page.ContentCompleteness
 import com.oms.browser.page.LReadSnapshot
 import com.oms.browser.page.PageBlock
-import com.oms.browser.protocol.CapabilityLevel
+import com.oms.browser.protocol.ClaimJudgment
 import com.oms.browser.protocol.ProcessingTarget
 import com.oms.browser.protocol.ScopePolicy
 import com.oms.browser.protocol.ShowSourceResult
 import com.oms.browser.protocol.TaskScenario
+import com.oms.browser.protocol.TaskState
 import com.oms.browser.proxy.RouteAction
 import com.oms.browser.tabs.BrowserTabItem
+import com.oms.browser.tabs.MobileTabComparison
 import com.oms.browser.tabs.TabPlane
 import com.oms.browser.vault.AmbientVaultManager
 import com.oms.browser.vault.VaultSourceKind
@@ -1629,12 +1631,13 @@ fun QingJianCompanionSheet(
     val palette = BrowserTheme.colors
     val scope = rememberCoroutineScope()
     val pendingReviewList = runtime.ambientVault.pendingItems
+    val comparison = runtime.tabComparison
     var modeTab by remember {
         mutableIntStateOf(
             when {
                 !initialQuestion.isNullOrBlank() || autoStartOnOpen || !activeTab?.selectedText.isNullOrBlank() -> 1
                 pendingReviewList.isNotEmpty() -> 0
-                focusedTaskId != null -> 2
+                comparison.busy || focusedTaskId != null -> 2
                 else -> 0
             }
         )
@@ -1643,8 +1646,6 @@ fun QingJianCompanionSheet(
     var questionInput by remember(initialQuestion) {
         mutableStateOf(initialQuestion?.takeIf { it.isNotBlank() } ?: "提炼核心论点、关键数据及未说明的前置限制")
     }
-    var urlAInput by remember(activeTab?.url) { mutableStateOf(activeTab?.url.orEmpty()) }
-    var urlBInput by remember { mutableStateOf("https://www.stats.gov.cn/sj/zxfb/202502/t20250228_1958817.html") }
     var qaResponseText by remember { mutableStateOf("") }
     var isModelRunning by remember { mutableStateOf(false) }
     var isCapturingCurrent by remember { mutableStateOf(false) }
@@ -1751,8 +1752,12 @@ fun QingJianCompanionSheet(
                     "待审 (${pendingReviewList.size})",
                     dotColor = if (pendingReviewList.isNotEmpty()) palette.accent else null
                 ),
-                BrowserSegmentItem(1, "问本页"),
-                BrowserSegmentItem(2, "双页查证"),
+                BrowserSegmentItem(1, "伴读对话"),
+                BrowserSegmentItem(
+                    2,
+                    "多标签查证",
+                    dotColor = if (comparison.busy) palette.accent else null
+                ),
                 BrowserSegmentItem(3, "已存 (${runtime.curatedVaultNotes.size})")
             ),
             selected = modeTab,
@@ -1760,7 +1765,6 @@ fun QingJianCompanionSheet(
             modifier = Modifier.fillMaxWidth()
         )
 
-        TextButton(onClick = onCompare) { Text("多标签查证") }
         when (modeTab) {
             0 -> {
                 Row(
@@ -1997,56 +2001,164 @@ fun QingJianCompanionSheet(
                 }
 
             2 -> {
-                OutlinedTextField(
-                    value = urlAInput,
-                    onValueChange = { urlAInput = it },
-                    label = { Text("页面 A（默认当前页）") },
-                    singleLine = true,
-                    shape = RoundedCornerShape(14.dp),
+                val latestComparison = comparison.task
+                val latestBusy = latestComparison != null && comparison.isTaskBusy(latestComparison.taskId)
+                val latestProgress = MobileTabComparison.formatProgressBadge(latestComparison, latestBusy)
+                val recentComparisons = comparison.historyTasks
+
+                BrowserSurfaceCard(
+                    cornerRadius = 16.dp,
+                    borderColor = palette.accent.copy(alpha = 0.4f),
                     modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = urlBInput,
-                    onValueChange = { urlBInput = it },
-                    label = { Text("对比页面 B") },
-                    singleLine = true,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth()
-                )
-                BrowserPrimaryButton(
-                    label = "在「✦ 青简协作」后台静默查证双页",
-                    icon = BrowserIcons.Sparkles,
-                    modifier = Modifier.fillMaxWidth(),
-                    onClick = {
-                        val hostA = runCatching { Uri.parse(urlAInput).host.orEmpty() }.getOrDefault("")
-                        val hostB = runCatching { Uri.parse(urlBInput).host.orEmpty() }.getOrDefault("")
-                        if (hostA.isNotEmpty() && hostB.isNotEmpty()) {
-                            val tid = "P4_${System.currentTimeMillis()}"
-                            val targets = linkedMapOf("A" to urlAInput, "B" to urlBInput)
-                            val scopePol = ScopePolicy(
-                                capabilityLevel = CapabilityLevel.L1_SCOPED_READ,
-                                allowedHosts = setOf(hostA, hostB),
-                                allowedProcessingTargets = setOf(targetChoice)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(7.dp)
+                        ) {
+                            Icon(BrowserIcons.Layers, contentDescription = null, tint = palette.accent, modifier = Modifier.size(17.dp))
+                            Text(
+                                "多标签查证工作台",
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.textPrimary
                             )
-                            runtime.localCoordinator.createMultiPageVerificationTask(
-                                taskId = tid,
-                                question = questionInput,
-                                pageTargets = targets,
-                                scopePolicy = scopePol,
-                                requestedTarget = targetChoice
+                        }
+                        if (latestProgress != null) {
+                            Text(
+                                "查证中 $latestProgress",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.accent
                             )
-                            runtime.localCoordinator.dispatchReadsToBrowser(tid)
-                            runtime.tabPool.openOrReuseAgentTab(tid, "A", urlAInput)
-                            runtime.tabPool.openOrReuseAgentTab(tid, "B", urlBInput)
-                            onSelectTask(tid)
-                            BrowserFeedbackController.show("已在后台协作标签发起双页对比", BrowserToastKind.INFO)
+                        } else if (latestComparison != null) {
+                            val statusText = when (latestComparison.state) {
+                                TaskState.COMPLETED -> "已完成"
+                                TaskState.CANCELLED -> "已取消"
+                                else -> "已就绪 ${latestComparison.adoptedSnapshots.size}/${latestComparison.pageTargets.size}"
+                            }
+                            Text(
+                                statusText,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = if (latestComparison.state == TaskState.COMPLETED) palette.success else palette.textSecondary
+                            )
                         }
                     }
-                )
+
+                    Spacer(Modifier.height(6.dp))
+                    if (latestComparison != null) {
+                        Text(
+                            text = latestComparison.question,
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = palette.textPrimary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        val ans = latestComparison.finalAnswer
+                        val detail = if (ans != null) {
+                            val supported = ans.claims.count { it.judgment == ClaimJudgment.SUPPORTED }
+                            val conflicts = ans.claims.count { it.judgment == ClaimJudgment.CONFLICT }
+                            val restricted = ans.claims.count { it.judgment == ClaimJudgment.RESTRICTED }
+                            "来源 ${latestComparison.pageTargets.size} 页 · 一致 $supported · 差异 $restricted · 冲突 $conflicts"
+                        } else {
+                            "来源 ${latestComparison.pageTargets.size} 页 · 已采入 ${latestComparison.adoptedSnapshots.size} 页"
+                        }
+                        Text(detail, fontSize = 12.sp, color = palette.textSecondary)
+                    } else {
+                        Text(
+                            "勾选 2–4 个已打开标签页或补充粘贴外部 URL，自动抽取正文与表格进行跨页对照，支持原文锚定高亮、Markdown 导出与知识库归档。",
+                            fontSize = 12.5.sp,
+                            color = palette.textSecondary,
+                            lineHeight = 18.5.sp
+                        )
+                    }
+
+                    Spacer(Modifier.height(10.dp))
+                    BrowserPrimaryButton(
+                        label = "打开多标签查证工作台",
+                        icon = BrowserIcons.Layers,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = onCompare
+                    )
+                }
+
+                if (recentComparisons.size > 1) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("最近查证记录", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = palette.textSecondary)
+                        recentComparisons.take(4).forEach { hist ->
+                            BrowserSurfaceCard(
+                                cornerRadius = 13.dp,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 9.dp),
+                                onClick = {
+                                    comparison.openResult(hist.taskId)
+                                    onCompare()
+                                }
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        hist.question,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = palette.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        "${hist.pageTargets.size} 页 ›",
+                                        fontSize = 11.5.sp,
+                                        color = palette.accent
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (allSavedTasks.size > 1) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        allSavedTasks.take(4).forEach { bgTask ->
+                            val selectedBg = bgTask.taskId == currentTask?.taskId
+                            val bgChipShape = RoundedCornerShape(12.dp)
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .height(28.dp)
+                                    .browserBounceClick(scaleDown = 0.94f, shape = bgChipShape) {
+                                        onSelectTask(bgTask.taskId)
+                                    }
+                                    .background(if (selectedBg) palette.accentSoft else palette.subtleSurface, bgChipShape)
+                                    .border(0.6.dp, if (selectedBg) palette.accent else palette.hairline, bgChipShape)
+                                    .padding(horizontal = 10.dp)
+                            ) {
+                                Text(
+                                    bgTask.taskId.take(14),
+                                    fontSize = 11.5.sp,
+                                    color = if (selectedBg) palette.accent else palette.textSecondary
+                                )
+                            }
+                        }
+                    }
+                }
 
                 currentTask?.let { task ->
                     BrowserSurfaceCard {
-                        Text("任务 ${task.taskId} · 状态：${task.state}", fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp, color = palette.accent)
+                        Text("后台预读任务 ${task.taskId} · 状态：${task.state}", fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp, color = palette.accent)
                         Spacer(Modifier.height(4.dp))
                         Text("已就绪页面：${task.adoptedSnapshots.keys.joinToString().ifEmpty { "后台采集中…" }}", fontSize = 12.sp, color = palette.textSecondary)
                         Spacer(Modifier.height(10.dp))

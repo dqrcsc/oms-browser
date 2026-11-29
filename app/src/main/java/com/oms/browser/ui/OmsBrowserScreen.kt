@@ -257,37 +257,187 @@ fun OmsBrowserScreen(
                 val visibleGrants = registry.grants.values.filter {
                     it.getLong("until") > now && registry.phase(it) in setOf("AWAITING_SELECTION", "TASK_AVAILABLE")
                 }
-                if (visibleGrants.isNotEmpty()) TextButton(onClick = { showGrants = true }) {
-                    Text("桌面查证 · 管理授权")
-                }
-                if (showGrants) AlertDialog(onDismissRequest = { showGrants = false }, title = { Text("桌面查证请求") },
-                    text = { Column(Modifier.verticalScroll(rememberScrollState())) {
-                        visibleGrants.forEach { g ->
-                            val id = g.getString("taskId")
-                            val pending = registry.phase(g) == "AWAITING_SELECTION"
-                            Text(g.getString("question"))
-                            if (pending) TextButton(onClick = {
-                                externalSelection = id
-                                chooseComparisonSources = true
-                                showGrants = false
-                                showTabComparison = true
-                            }) { Text("选择授权页面") }
-                            if (g.has("sourceRequest")) TextButton(onClick = {
-                                scope.launch { externalExcerpt = registry.openSource(id) }
-                                showGrants = false
-                            }) { Text("查看请求的原文") }
-                            if (!pending) Text("停止共享会取消正在进行的查证。已经发出的材料无法收回，已完成的结果保留在本机。")
-                            TextButton(onClick = { registry.stopSharing(id); showGrants = false }) {
-                                Text(if (pending) "拒绝请求" else "停止对外共享")
+                if (visibleGrants.isNotEmpty()) {
+                    val hasPendingSelection = visibleGrants.any { registry.phase(it) == "AWAITING_SELECTION" }
+                    BrowserSurfaceCard(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        cornerRadius = 14.dp,
+                        containerColor = if (hasPendingSelection) palette.accentSoft else palette.subtleSurface,
+                        borderColor = if (hasPendingSelection) palette.accent.copy(alpha = 0.55f) else palette.hairline,
+                        contentPadding = PaddingValues(horizontal = 13.dp, vertical = 9.dp),
+                        onClick = { showGrants = true }
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = BrowserIcons.Desktop,
+                                    contentDescription = null,
+                                    tint = palette.accent,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = "桌面查证 · 管理授权",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .background(palette.accent.copy(alpha = 0.16f), RoundedCornerShape(10.dp))
+                                        .padding(horizontal = 7.dp, vertical = 2.dp)
+                                ) {
+                                    Text(
+                                        text = "${visibleGrants.size} 项",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = palette.accent
+                                    )
+                                }
+                                Text("›", fontSize = 15.sp, color = palette.accent, fontWeight = FontWeight.SemiBold)
                             }
                         }
-                    } }, confirmButton = { TextButton(onClick = { showGrants = false }) { Text("关闭") } })
+                    }
+                }
+                if (showGrants) {
+                    AlertDialog(
+                        onDismissRequest = { showGrants = false },
+                        containerColor = palette.sheetSurface,
+                        titleContentColor = palette.textPrimary,
+                        textContentColor = palette.textSecondary,
+                        title = {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(BrowserIcons.Desktop, contentDescription = null, tint = palette.accent, modifier = Modifier.size(18.dp))
+                                Text("桌面查证请求", fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
+                            }
+                        },
+                        text = {
+                            Column(
+                                modifier = Modifier.verticalScroll(rememberScrollState()),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                visibleGrants.forEach { g ->
+                                    val id = g.getString("taskId")
+                                    val pending = registry.phase(g) == "AWAITING_SELECTION"
+                                    BrowserSurfaceCard(
+                                        cornerRadius = 14.dp,
+                                        containerColor = palette.cardSurface,
+                                        borderColor = if (pending) palette.accent.copy(alpha = 0.45f) else palette.hairline,
+                                        contentPadding = PaddingValues(12.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text(
+                                            text = if (pending) "等待选择授权页面" else "正在共享查证范围",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = if (pending) palette.accent else palette.success
+                                        )
+                                        Spacer(Modifier.height(4.dp))
+                                        Text(
+                                            text = g.getString("question"),
+                                            fontSize = 13.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = palette.textPrimary
+                                        )
+                                        if (!pending) {
+                                            Spacer(Modifier.height(4.dp))
+                                            Text(
+                                                text = "停止共享会取消正在进行的查证。已经发出的材料无法收回，已完成的结果保留在本机。",
+                                                fontSize = 11.5.sp,
+                                                color = palette.textTertiary,
+                                                lineHeight = 16.sp
+                                            )
+                                        }
+                                        Spacer(Modifier.height(8.dp))
+                                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            if (pending) {
+                                                BrowserPrimaryButton(
+                                                    label = "选择授权页面",
+                                                    icon = BrowserIcons.Layers,
+                                                    height = 34.dp,
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    onClick = {
+                                                        externalSelection = id
+                                                        chooseComparisonSources = true
+                                                        showGrants = false
+                                                        showTabComparison = true
+                                                    }
+                                                )
+                                            }
+                                            if (g.has("sourceRequest")) {
+                                                BrowserSecondaryButton(
+                                                    label = "查看请求的原文",
+                                                    icon = BrowserIcons.ExternalLink,
+                                                    height = 34.dp,
+                                                    contentColor = palette.accent,
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    onClick = {
+                                                        scope.launch { externalExcerpt = registry.openSource(id) }
+                                                        showGrants = false
+                                                    }
+                                                )
+                                            }
+                                            BrowserSecondaryButton(
+                                                label = if (pending) "拒绝请求" else "停止对外共享",
+                                                height = 34.dp,
+                                                contentColor = palette.danger,
+                                                modifier = Modifier.fillMaxWidth(),
+                                                onClick = {
+                                                    registry.stopSharing(id)
+                                                    showGrants = false
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        confirmButton = {
+                            TextButton(onClick = { showGrants = false }) {
+                                Text("关闭", color = palette.accent, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    )
+                }
                 externalExcerpt?.let { excerpt ->
-                    AlertDialog(onDismissRequest = { externalExcerpt = null }, title = { Text("原文历史摘录") },
-                        text = { Text(excerpt) }, confirmButton = { TextButton(onClick = { externalExcerpt = null }) { Text("关闭") } })
+                    AlertDialog(
+                        onDismissRequest = { externalExcerpt = null },
+                        containerColor = palette.sheetSurface,
+                        titleContentColor = palette.textPrimary,
+                        textContentColor = palette.textSecondary,
+                        title = { Text("原文历史摘录", fontWeight = FontWeight.SemiBold) },
+                        text = { Text(excerpt, fontSize = 13.sp, lineHeight = 20.sp) },
+                        confirmButton = {
+                            TextButton(onClick = { externalExcerpt = null }) {
+                                Text("关闭", color = palette.accent, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    )
                 }
                 // Handoff Banner when jumping from QingJian citation verification
                 activeTab?.returnToTaskBanner?.let { banner ->
+                    val resumePair = runtime.tabComparison.pendingResumeTarget
+                        ?.takeIf { it.first == activeTab.comparisonReturnTaskId }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -304,7 +454,27 @@ fun OmsBrowserScreen(
                             Icon(BrowserIcons.Sparkles, contentDescription = null, tint = palette.accent, modifier = Modifier.size(14.dp))
                             Text(banner, fontSize = 12.sp, color = palette.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            if (resumePair != null) {
+                                BrowserPrimaryButton(
+                                    label = "续读此页",
+                                    height = 28.dp,
+                                    onClick = {
+                                        activeTab.returnToTaskBanner = null
+                                        val (tid, pid) = resumePair
+                                        val rec = runtime.localCoordinator.getTask(tid)
+                                        val useCloud = rec?.requestedTarget == com.oms.browser.protocol.ProcessingTarget.CLOUD_PROVIDER
+                                        val cfg = if (useCloud) runtime.aiClient.loadConfig() else null
+                                        runtime.tabComparison.resumeSinglePage(tid, pid, cfg)
+                                        chooseComparisonSources = false
+                                        showTabComparison = true
+                                        activeTab.comparisonReturnTaskId = null
+                                    }
+                                )
+                            }
                             if (activeTab.plane == TabPlane.AGENT) {
                                 TextButton(onClick = {
                                     pool.promoteAgentTabToHuman(activeTab.tabId)
@@ -601,6 +771,7 @@ fun OmsBrowserScreen(
                     FloatingCapsuleBottomDock(
                         runtime = runtime,
                         activeTab = activeTab,
+                        visibleExternalGrants = visibleGrants.size,
                         onBack = {
                             if (activeTab?.webView?.canGoBack() == true) {
                                 activeTab.webView?.goBack()
@@ -1416,6 +1587,7 @@ private fun AiQuickSearchChip(
 private fun FloatingCapsuleBottomDock(
     runtime: BrowserRuntimeHub,
     activeTab: BrowserTabItem?,
+    visibleExternalGrants: Int = 0,
     onBack: () -> Unit,
     onTapShield: () -> Unit,
     onTapOmnibar: () -> Unit,
@@ -1539,7 +1711,13 @@ private fun FloatingCapsuleBottomDock(
                 }
             }
 
-            // QingJian AI Companion Button (`✦`) with subtle badge when ambient review items await curation!
+            // QingJian AI Companion Button (`✦`) with subtle badge when ambient review items, active comparisons, or desktop grants need attention!
+            val companionBadgeColor = when {
+                visibleExternalGrants > 0 -> palette.warning
+                runtime.tabComparison.busy -> palette.accent
+                runtime.ambientVault.pendingCount > 0 -> palette.accent
+                else -> null
+            }
             BrowserCircleIconButton(
                 icon = BrowserIcons.Sparkles,
                 contentDescription = "青简伴读与待审沉淀箱",
@@ -1547,7 +1725,7 @@ private fun FloatingCapsuleBottomDock(
                 iconSize = 18.5.dp,
                 containerColor = palette.accentSoft,
                 contentColor = palette.accent,
-                badgeColor = if (runtime.ambientVault.pendingCount > 0) palette.accent else null,
+                badgeColor = companionBadgeColor,
                 onClick = onOpenCompanion
             )
 
