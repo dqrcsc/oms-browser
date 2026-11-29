@@ -2211,7 +2211,6 @@ private fun ContextMenuActionRow(
     tint: Color = BrowserTheme.colors.textPrimary,
     onClick: () -> Unit
 ) {
-    val palette = BrowserTheme.colors
     BrowserSurfaceCard(
         cornerRadius = 14.dp,
         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),

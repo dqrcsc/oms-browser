@@ -69,14 +69,8 @@ import com.oms.browser.diagnostics.DeviceForensicsAndReporter
 import com.oms.browser.ipc.MacChromeHandoffManager
 import com.oms.browser.ipc.MacHandoffStatus
 import com.oms.browser.ota.BrowserOtaUiState
-import com.oms.browser.page.ContentCompleteness
-import com.oms.browser.page.LReadSnapshot
-import com.oms.browser.page.PageBlock
 import com.oms.browser.protocol.ClaimJudgment
-import com.oms.browser.protocol.ProcessingTarget
-import com.oms.browser.protocol.ScopePolicy
 import com.oms.browser.protocol.ShowSourceResult
-import com.oms.browser.protocol.TaskScenario
 import com.oms.browser.protocol.TaskState
 import com.oms.browser.proxy.RouteAction
 import com.oms.browser.tabs.BrowserTabItem
@@ -1642,11 +1636,6 @@ fun QingJianCompanionSheet(
             }
         )
     }
-    var targetChoice by remember { mutableStateOf(ProcessingTarget.ON_DEVICE) }
-    var questionInput by remember(initialQuestion) {
-        mutableStateOf(initialQuestion?.takeIf { it.isNotBlank() } ?: "提炼核心论点、关键数据及未说明的前置限制")
-    }
-    var qaResponseText by remember { mutableStateOf("") }
     var isModelRunning by remember { mutableStateOf(false) }
     var isCapturingCurrent by remember { mutableStateOf(false) }
 
@@ -1654,62 +1643,9 @@ fun QingJianCompanionSheet(
     val allSavedTasks = runtime.localCoordinator.allTasksSnapshot().filter { it.selectedTabs.isEmpty() }
     val currentTask = focusedTaskId?.let { runtime.localCoordinator.getTask(it) } ?: allSavedTasks.firstOrNull()
 
-    suspend fun runSinglePageOrSelectionQa() {
-        if (activeTab == null || isModelRunning) return
-        isModelRunning = true
-        try {
-            val snapId = "snap_qa_${System.currentTimeMillis()}"
-            val snap = if (activeTab.selectedText.isNotBlank()) {
-                LReadSnapshot(
-                    snapshotId = snapId,
-                    canonicalUrl = activeTab.url,
-                    title = activeTab.title,
-                    completeness = ContentCompleteness.SELECTION_ONLY,
-                    blocks = listOf(PageBlock("sel_1", "blockquote", activeTab.selectedText))
-                )
-            } else {
-                runtime.tabPool.captureLReadSnapshotFromTab(activeTab, snapId)
-            }
-            if (snap != null) {
-                runtime.persistSnapshotFile(snap)
-                val host = runCatching { Uri.parse(activeTab.url).host.orEmpty() }.getOrDefault("local")
-                val tid = "QA_${System.currentTimeMillis()}"
-                runtime.localCoordinator.startSelectionOrPageQA(
-                    taskId = tid,
-                    scenario = if (activeTab.selectedText.isNotBlank()) TaskScenario.SELECTION_QA else TaskScenario.PAGE_QA,
-                    question = questionInput,
-                    snapshot = snap,
-                    scopePolicy = ScopePolicy(
-                        allowedHosts = setOf(host),
-                        allowedProcessingTargets = setOf(targetChoice)
-                    ),
-                    requestedTarget = targetChoice
-                )
-                val taskRec = runtime.localCoordinator.getTask(tid)
-                if (taskRec != null) {
-                    val verified = withContext(Dispatchers.IO) {
-                        runtime.aiClient.generateVerifiedAnswerBlocking(
-                            task = taskRec,
-                            adopted = linkedMapOf("P1" to snap),
-                            missingPages = emptyList(),
-                            targetUsed = targetChoice
-                        )
-                    }
-                    runtime.localCoordinator.generateAndCommitAnswer(tid, onlyAvailableEvidence = false) { _, _, _ -> verified }
-                    qaResponseText = verified.markdownSummary
-                }
-            }
-        } catch (err: Throwable) {
-            qaResponseText = "模型调用异常：${err.message ?: "请检查代理节点或 API Key"}"
-        } finally {
-            isModelRunning = false
-        }
-    }
-
     LaunchedEffect(autoStartOnOpen, initialQuestion) {
         if (autoStartOnOpen && activeTab != null) {
             modeTab = 1
-            runSinglePageOrSelectionQa()
         }
     }
 
@@ -1938,67 +1874,15 @@ fun QingJianCompanionSheet(
             }
 
             1 -> {
-                BrowserSlidingSegmentedBar(
-                    items = listOf(
-                        BrowserSegmentItem(ProcessingTarget.ON_DEVICE, "内置代理直连"),
-                        BrowserSegmentItem(ProcessingTarget.MAC_OMSD, "Mac 重脑协同"),
-                        BrowserSegmentItem(ProcessingTarget.CLOUD_PROVIDER, "云端 API")
-                    ),
-                    selected = targetChoice,
-                    onSelect = { targetChoice = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    height = 32.dp
+                CompanionChatPanel(
+                    runtime = runtime,
+                    activeTab = activeTab,
+                    initialQuestion = initialQuestion,
+                    autoStartOnOpen = autoStartOnOpen,
+                    onOpenSettings = onOpenSettings,
+                    onDismiss = onDismiss
                 )
-                Spacer(Modifier.height(6.dp))
-                if (!activeTab?.selectedText.isNullOrBlank()) {
-                    BrowserSurfaceCard(containerColor = palette.accentSoft, borderColor = palette.accent.copy(alpha = 0.45f)) {
-                        Text(
-                            "选中原文：「${activeTab?.selectedText?.take(140)}」",
-                            fontSize = 12.5.sp,
-                            color = palette.textPrimary
-                        )
-                    }
-                }
-                OutlinedTextField(
-                    value = questionInput,
-                    onValueChange = { questionInput = it },
-                    placeholder = { Text("输入你想让青简核验或提炼的问题…", fontSize = 13.sp) },
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth()
-                )
-                if (isModelRunning) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = palette.accent)
-                        Text("正在提取块锚点并生成带引用结论…", fontSize = 12.sp, color = palette.accent)
-                    }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    BrowserPrimaryButton(
-                        label = "提取并提问",
-                        icon = BrowserIcons.Sparkles,
-                        enabled = !isModelRunning && activeTab != null,
-                        modifier = Modifier.weight(1f),
-                        onClick = {
-                            scope.launch { runSinglePageOrSelectionQa() }
-                        }
-                    )
-                    if (qaResponseText.isNotBlank() && activeTab != null) {
-                        BrowserSecondaryButton(
-                            label = "存知识库",
-                            icon = BrowserIcons.Layers,
-                            onClick = {
-                                runtime.saveNoteToVault(activeTab.title, activeTab.url, qaResponseText, handoffToQingJianApp = true)
-                                BrowserFeedbackController.show("已归档并同步青简知识库", BrowserToastKind.SUCCESS)
-                            }
-                        )
-                    }
-                }
-                    if (qaResponseText.isNotBlank()) {
-                        BrowserSurfaceCard {
-                            Text(qaResponseText, fontSize = 13.5.sp, lineHeight = 21.sp, color = palette.textPrimary)
-                        }
-                    }
-                }
+            }
 
             2 -> {
                 val latestComparison = comparison.task

@@ -1,5 +1,9 @@
 package com.oms.browser
 
+import com.oms.browser.ai.AiEndpointConfig
+import com.oms.browser.ai.AiProviderKind
+import com.oms.browser.ai.BrowserAiClient
+import com.oms.browser.ai.CompanionChatMessage
 import com.oms.browser.page.ContentCompleteness
 import com.oms.browser.page.LReadSnapshot
 import com.oms.browser.page.PageBlock
@@ -15,6 +19,7 @@ import com.oms.browser.protocol.TaskScenario
 import com.oms.browser.protocol.TaskState
 import com.oms.browser.protocol.VerifiedAnswer
 import com.oms.browser.tabs.MobileTabComparison
+import com.oms.browser.ui.extractBlockAnchors
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -189,5 +194,100 @@ class StreamingAndComparisonM1Test {
             pool.closeTab(tabA.tabId)
             pool.closeTab(tabB.tabId)
         }
+    }
+
+    @Test
+    fun parseSseGeminiDeltaSkipsThoughtPartsAndExtractsText() {
+        val thoughtOnly = """{"candidates":[{"content":{"parts":[{"thought":true,"text":"internal chain of thought"}]}}]}"""
+        assertEquals("", BrowserAiClient.parseSseGeminiDelta(thoughtOnly))
+
+        val mixed = """{"candidates":[{"content":{"parts":[{"thought":true,"text":"hidden"},{"text":"核心结论 "},{"text":"[#b001]"}]}}]}"""
+        assertEquals("核心结论 [#b001]", BrowserAiClient.parseSseGeminiDelta(mixed))
+
+        val withDataPrefix = """data: {"candidates":[{"content":{"parts":[{"text":"增量输出"}]}}]}"""
+        assertEquals("增量输出", BrowserAiClient.parseSseGeminiDelta(withDataPrefix))
+
+        assertEquals("", BrowserAiClient.parseSseGeminiDelta("[DONE]"))
+        assertEquals("", BrowserAiClient.parseSseGeminiDelta(""))
+        assertEquals("", BrowserAiClient.parseSseGeminiDelta("{not-valid-json"))
+    }
+
+    @Test
+    fun parseSseOpenAiDeltaHandlesChatCompletionsAndResponsesApi() {
+        val chatChunk = """{"choices":[{"delta":{"content":"KV Cache 压缩"}}]}"""
+        assertEquals("KV Cache 压缩", BrowserAiClient.parseSseOpenAiDelta(chatChunk))
+
+        val chatRoleOnly = """{"choices":[{"delta":{"role":"assistant"}}]}"""
+        assertEquals("", BrowserAiClient.parseSseOpenAiDelta(chatRoleOnly))
+
+        val responsesDelta = """{"type":"response.output_text.delta","delta":"[#b002] 内存降低 60%"}"""
+        assertEquals("[#b002] 内存降低 60%", BrowserAiClient.parseSseOpenAiDelta(responsesDelta))
+
+        val responsesOther = """{"type":"response.completed","response":{"id":"resp_1"}}"""
+        assertEquals("", BrowserAiClient.parseSseOpenAiDelta(responsesOther))
+
+        assertEquals("", BrowserAiClient.parseSseOpenAiDelta("[DONE]"))
+        assertEquals("", BrowserAiClient.parseSseOpenAiDelta("data: [DONE]"))
+        assertEquals("", BrowserAiClient.parseSseOpenAiDelta("   "))
+        assertEquals("", BrowserAiClient.parseSseOpenAiDelta("invalid-json"))
+    }
+
+    @Test
+    fun streamCompanionChatOnDeviceStaysStrictlyLocalEvenWithUnreachableCloudConfig() {
+        val app = RuntimeEnvironment.getApplication() as OmsBrowserApplication
+        val aiClient = app.runtime.aiClient
+        val previousCfg = aiClient.loadConfig()
+        try {
+            // Configure a live cloud provider pointing to an unreachable port to prove zero HTTP calls occur
+            aiClient.saveConfig(
+                AiEndpointConfig(
+                    provider = AiProviderKind.GEMINI,
+                    apiKey = "AIzaFakeKeyForIsolationTest123456",
+                    baseUrl = "http://127.0.0.1:1/v1beta",
+                    modelName = "gemini-4-hydrogen"
+                )
+            )
+            val snap = LReadSnapshot(
+                snapshotId = "snap_local_iso",
+                canonicalUrl = "https://arxiv.org/abs/2501.99999",
+                title = "KV Cache Pruning Study",
+                completeness = ContentCompleteness.FULL,
+                blocks = listOf(
+                    PageBlock("b001", "h1", "KV Cache Pruning Study"),
+                    PageBlock("b002", "p", "Our token pruning method reduces KV cache memory by 60% without accuracy loss."),
+                    PageBlock("b003", "p", "Limitations: evaluated only on English benchmarks up to 32k context.")
+                )
+            )
+            val deltas = mutableListOf<String>()
+            val result = aiClient.streamCompanionChatBlocking(
+                snapshot = snap,
+                history = listOf(CompanionChatMessage(role = "user", content = "Earlier turn")),
+                question = "KV cache memory pruning",
+                target = ProcessingTarget.ON_DEVICE,
+                onDelta = { deltas.add(it) }
+            )
+            assertTrue("Expected onDelta callback to fire", deltas.isNotEmpty())
+            assertEquals(deltas.joinToString(""), result)
+            assertTrue("Expected honest on-device label:\n$result", result.contains("本机检索与原文摘录 · 未外发云端"))
+            assertTrue("Expected matched block anchor [#b002] in local excerpt:\n$result", result.contains("[#b002]"))
+            assertTrue("Expected matched block text in local excerpt:\n$result", result.contains("60%"))
+        } finally {
+            aiClient.saveConfig(previousCfg)
+        }
+    }
+
+    @Test
+    fun extractBlockAnchorsReturnsUniqueOrderedAnchors() {
+        val md = """
+            ## 核心结论
+            - 内存降低 60% [#b002]，详见引言 [#b001]。
+            - 再次引用 [#b002] 与段落 [#p3] 以及选区 [#sel_1]。
+            - 忽略非法格式 [#abc] 或 [b004]。
+        """.trimIndent()
+        assertEquals(
+            listOf("b002", "b001", "p3", "sel_1"),
+            extractBlockAnchors(md)
+        )
+        assertEquals(emptyList<String>(), extractBlockAnchors("无锚点纯文本"))
     }
 }
