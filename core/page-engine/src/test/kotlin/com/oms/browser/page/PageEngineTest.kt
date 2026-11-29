@@ -264,4 +264,12 @@ class PageEngineTest {
         assertTrue("Clear script must remove oms-tr[data-oms-tr=\"1\"]", clearScript.contains("data-oms-tr=\"1\""))
         assertTrue("Clear script must remove __oms_tr_style", clearScript.contains("__oms_tr_style"))
     }
+
+    @Test
+    fun `M2-5 video telemetry script handles YouTube yt-navigate-finish SPA refresh and Bilibili metadata hooks`() {
+        val bootstrap = BrowserDocumentScripts.buildDocumentStartBootstrapScript()
+        assertTrue("Must listen to yt-navigate-finish for YouTube SPA video switches", bootstrap.contains("yt-navigate-finish"))
+        assertTrue("Must fallback to fetching current HTML captionTracks when ytInitialPlayerResponse is stale", bootstrap.contains("parseCaptionTracksFromHtml") && bootstrap.contains("fetch(location.href"))
+        assertTrue("Must extract Bilibili __INITIAL_STATE__ metadata and BV id", bootstrap.contains("__INITIAL_STATE__") && bootstrap.contains("BV[0-9A-Za-z]+"))
+    }
 }

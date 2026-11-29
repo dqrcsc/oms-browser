@@ -41,6 +41,7 @@ import com.oms.browser.tabs.BrowserTabItem
 import com.oms.browser.tabs.BrowserTabPool
 import com.oms.browser.tabs.TabPlane
 import com.oms.browser.vault.AmbientVaultManager
+import com.oms.browser.vault.VaultRelatedLookupManager
 import com.oms.core.proxy.SmartRegionRouter
 import com.oms.core.proxy.SubscriptionParser
 import kotlinx.coroutines.CompletableDeferred
@@ -120,8 +121,15 @@ class BrowserRuntimeHub(private val appContext: Context) {
         onRecordLocalCuratedNote = { title, url, summaryMd ->
             saveNoteToVault(title, url, summaryMd, handoffToQingJianApp = false)
         },
-        db = db
+        db = db,
+        bridgeCall = hostBridge::call
     )
+    val vaultRelatedLookup = VaultRelatedLookupManager(
+        scope = scope,
+        bridgeCall = hostBridge::call
+    )
+
+    var isAppInForeground by mutableStateOf(false)
 
     var isDefaultBrowser by mutableStateOf(false)
         private set

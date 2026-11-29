@@ -135,6 +135,8 @@ class BrowserTabItem(
     var aiSearchSummaryBadge by mutableStateOf<String?>(null)
     var resultDigestDismissed by mutableStateOf(false)
     var lastScrollY: Int = 0
+    var maxScrollDeltaPx by mutableIntStateOf(0)
+    var maxVideoWatchedSec by mutableIntStateOf(0)
     var pendingRestoreScrollY: Int = 0
 
     val observedPageHosts = LinkedHashSet<String>()
@@ -1011,13 +1013,15 @@ class BrowserTabPool(
                             }
                             "video_telemetry" -> {
                                 if (tab.plane == TabPlane.HUMAN && tab.comparisonDocument != tab.documentId) {
+                                    val watchedSec = obj.optInt("watchedSec", 0)
+                                    tab.maxVideoWatchedSec = maxOf(tab.maxVideoWatchedSec, watchedSec)
                                     runtime.ambientVault.onVideoTelemetryReceived(
                                         WebVideoTelemetry(
                                             url = obj.optString("url", tab.url),
                                             title = obj.optString("title", tab.title),
                                             channelName = obj.optString("channel"),
                                             durationSec = obj.optInt("durationSec", 0),
-                                            watchedSec = obj.optInt("watchedSec", 0),
+                                            watchedSec = watchedSec,
                                             description = obj.optString("description"),
                                             captionLang = obj.optString("captionLang"),
                                             captionTranscript = obj.optString("captionTranscript")
@@ -1119,6 +1123,8 @@ class BrowserTabPool(
                     tab.documentId = java.util.UUID.randomUUID().toString()
                     tab.isLoading = true
                     tab.selectedText = ""
+                    tab.maxScrollDeltaPx = 0
+                    tab.maxVideoWatchedSec = 0
                     tab.pdfState = null
                     tab.isPdfLoading = false
                     runtime.bilingualTranslator.cancelForTab(tab)
@@ -1138,6 +1144,8 @@ class BrowserTabPool(
                         tab.url = url
                         tab.documentId = java.util.UUID.randomUUID().toString()
                         tab.selectedText = ""
+                        tab.maxScrollDeltaPx = 0
+                        tab.maxVideoWatchedSec = 0
                         runtime.bilingualTranslator.clearForTab(tab)
                     }
                 }
@@ -1160,7 +1168,10 @@ class BrowserTabPool(
                     if (tab.pendingRestoreScrollY > 0 && view != null) {
                         val targetY = tab.pendingRestoreScrollY
                         tab.pendingRestoreScrollY = 0
-                        view.postDelayed({ view.scrollTo(0, targetY) }, 220L)
+                        view.postDelayed({
+                            view.scrollTo(0, targetY)
+                            tab.maxScrollDeltaPx = 0
+                        }, 220L)
                     }
                     if (tab.plane == TabPlane.HUMAN && !url.isNullOrBlank()) {
                         runtime.recordHistory(url, tab.title)
@@ -1238,9 +1249,13 @@ class BrowserTabPool(
                 }
             }
 
-            // Track scroll offset for cold-restart tab recovery
-            setOnScrollChangeListener { _, _, scrollY, _, _ ->
+            // Track scroll offset for cold-restart tab recovery & active reading engagement
+            setOnScrollChangeListener { _, _, scrollY, _, oldScrollY ->
                 tab.lastScrollY = scrollY
+                val delta = kotlin.math.abs(scrollY - oldScrollY)
+                if (delta > 0) {
+                    tab.maxScrollDeltaPx = (tab.maxScrollDeltaPx + delta).coerceAtMost(100_000)
+                }
             }
 
             // Native long-press menu on links & images (`HitTestResult`)

@@ -9,15 +9,20 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.core.content.FileProvider
 import com.oms.browser.ai.BrowserAiClient
 import com.oms.browser.data.OmsBrowserDb
+import com.oms.browser.ipc.OmsHostBridgeClient
 import com.oms.browser.page.LReadSnapshot
 import com.oms.browser.page.UaAndUrlSanitizer
 import com.oms.browser.settings.BrowserSettingsStore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.security.MessageDigest
@@ -103,12 +108,14 @@ class AmbientVaultManager(
     private val settings: BrowserSettingsStore,
     private val aiClient: BrowserAiClient,
     private val onRecordLocalCuratedNote: (title: String, url: String, summaryMd: String) -> Unit,
-    private val db: OmsBrowserDb = OmsBrowserDb(appContext)
+    private val db: OmsBrowserDb = OmsBrowserDb(appContext),
+    private val bridgeCall: (suspend (method: String, params: JSONObject) -> JSONObject)? = null
 ) {
     val items = mutableStateListOf<PendingVaultReviewItem>()
     private val dismissedCanonicalUrls = LinkedHashSet<String>()
     private val inFlightUrls = HashSet<String>()
     private val draftSaveJobs = ConcurrentHashMap<String, Job>()
+    private val flushMutex = Mutex()
 
     val pendingItems: List<PendingVaultReviewItem>
         get() = items.filter { it.status == VaultReviewStatus.PENDING_REVIEW }
@@ -119,11 +126,33 @@ class AmbientVaultManager(
     val approvedHistoryItems: List<PendingVaultReviewItem>
         get() = items.filter { it.status == VaultReviewStatus.APPROVED_DEPOSITED }
 
+    val queuedForMacCount: Int
+        get() = items.count {
+            it.status == VaultReviewStatus.APPROVED_DEPOSITED && it.deliveryState == DELIVERY_QUEUED_FOR_MAC
+        }
+
     init {
         reloadFromDb()
     }
 
     companion object {
+        const val METHOD_VAULT_DEPOSIT = "mac.vault.deposit"
+        const val DELIVERY_DEPOSITED = "DEPOSITED"
+        const val DELIVERY_QUEUED_FOR_MAC = "QUEUED_FOR_MAC"
+        const val DELIVERY_SHARE_FALLBACK = "SHARE_FALLBACK"
+        const val MIN_ENGAGEMENT_SCROLL_PX = 120
+
+        private val OFFLINE_QUEUE_CODES = setOf(
+            "MAC_OFFLINE",
+            "TIMEOUT",
+            "TRANSPORT_DISCONNECTED"
+        )
+        private val SHARE_FALLBACK_CODES = setOf(
+            "HOST_UNAVAILABLE",
+            "METHOD_NOT_ALLOWED",
+            "SCOPE_DENIED"
+        )
+
         private val NOISE_PATH_PREFIXES = listOf(
             "/search", "/login", "/signin", "/signup", "/auth", "/oauth", "/checkout", "/cart"
         )
@@ -133,6 +162,15 @@ class AmbientVaultManager(
         private val VIDEO_HOSTS = listOf(
             "youtube.com", "youtu.be", "bilibili.com"
         )
+
+        fun shouldTriggerAmbientDwell(
+            scrollDeltaPx: Int,
+            isAppInForeground: Boolean,
+            hasVideoProgress: Boolean
+        ): Boolean {
+            if (!isAppInForeground) return false
+            return scrollDeltaPx >= MIN_ENGAGEMENT_SCROLL_PX || hasVideoProgress
+        }
 
         fun normalizeCanonicalUrl(rawUrl: String): String {
             return UaAndUrlSanitizer.redactShareableUrl(rawUrl.trim()).trimEnd('/')
@@ -208,12 +246,20 @@ class AmbientVaultManager(
             return "https://arxiv.org/pdf/${m.groupValues[1]}"
         }
 
-        /**
-         * Builds the exact Vault-compliant Markdown files & `oms_browser_vault_v1.json` manifest
-         * inside [outDir] without mutating raw source text or mixing personal thoughts into raw evidence.
-         */
-        fun buildVaultPackageInDir(item: PendingVaultReviewItem, outDir: File): BuiltVaultPackage {
-            outDir.mkdirs()
+        private data class RenderedVaultArtifacts(
+            val dateIso: String,
+            val datePrefix: String,
+            val cleanSlug: String,
+            val rawFileName: String,
+            val rawContent: String,
+            val companionNoteFileName: String?,
+            val companionNoteMarkdown: String?,
+            val personalSeedFileName: String?,
+            val personalSeedMarkdown: String?,
+            val summaryMarkdown: String
+        )
+
+        private fun renderVaultArtifacts(item: PendingVaultReviewItem): RenderedVaultArtifacts {
             val zone = ZoneId.systemDefault()
             val instant = Instant.ofEpochMilli(item.capturedAtMs)
             val dateIso = DateTimeFormatter.ofPattern("yyyy-MM-dd").withZone(zone).format(instant)
@@ -224,7 +270,6 @@ class AmbientVaultManager(
                 .ifBlank { generateFallbackEnglishSlug(item.title, item.canonicalUrl, item.sourceKind) }
 
             val rawFileName = "${datePrefix}_${cleanSlug}.md"
-            val rawFile = File(outDir, rawFileName)
             val arxivPdf = if (item.sourceKind == VaultSourceKind.PAPER) deriveArxivPdfUrl(item.canonicalUrl) else null
 
             val rawContent = buildString {
@@ -261,55 +306,131 @@ class AmbientVaultManager(
                 appendLine()
                 appendLine(item.rawBodyMarkdown.trim())
             }
-            rawFile.writeText(rawContent, Charsets.UTF_8)
 
-            val companionNoteFile = if (item.triage != VaultTriageChoice.KEEP_RAW && item.takeaways.isNotEmpty()) {
-                val noteName = "${datePrefix}_${cleanSlug}_note.md"
-                File(outDir, noteName).also { nf ->
-                    val noteMd = buildString {
-                        appendLine("---")
-                        appendLine("type: source_note")
-                        appendLine("source_path: \"PLACEHOLDER\"")
-                        appendLine("source_url: \"${item.canonicalUrl.replace("\"", "\\\"")}\"")
-                        if (arxivPdf != null) appendLine("pdf_url: \"$arxivPdf\"")
-                        appendLine("created: $dateIso")
-                        appendLine("updated: $dateIso")
-                        appendLine("process_level: light")
-                        appendLine("triage: ${item.triage.wireValue}")
-                        appendLine("---")
-                        appendLine()
-                        appendLine("# ${item.title}（导读伴读）")
-                        appendLine()
-                        appendLine("## 核心要点提炼")
-                        appendLine()
-                        item.takeaways.forEach { b ->
-                            appendLine("- $b")
-                        }
+            val companionNoteFileName: String?
+            val companionNoteMarkdown: String?
+            if (item.triage != VaultTriageChoice.KEEP_RAW && item.takeaways.isNotEmpty()) {
+                companionNoteFileName = "${datePrefix}_${cleanSlug}_note.md"
+                companionNoteMarkdown = buildString {
+                    appendLine("---")
+                    appendLine("type: source_note")
+                    appendLine("source_path: \"PLACEHOLDER\"")
+                    appendLine("source_url: \"${item.canonicalUrl.replace("\"", "\\\"")}\"")
+                    if (arxivPdf != null) appendLine("pdf_url: \"$arxivPdf\"")
+                    appendLine("created: $dateIso")
+                    appendLine("updated: $dateIso")
+                    appendLine("process_level: light")
+                    appendLine("triage: ${item.triage.wireValue}")
+                    appendLine("---")
+                    appendLine()
+                    appendLine("# ${item.title}（导读伴读）")
+                    appendLine()
+                    appendLine("## 核心要点提炼")
+                    appendLine()
+                    item.takeaways.forEach { b ->
+                        appendLine("- $b")
                     }
-                    nf.writeText(noteMd, Charsets.UTF_8)
+                }
+            } else {
+                companionNoteFileName = null
+                companionNoteMarkdown = null
+            }
+
+            val personalSeedFileName: String?
+            val personalSeedMarkdown: String?
+            if (item.personalThought.isNotBlank()) {
+                personalSeedFileName = "${datePrefix}_${cleanSlug}_seed.md"
+                personalSeedMarkdown = buildString {
+                    appendLine("---")
+                    appendLine("type: idea")
+                    appendLine("status: seed")
+                    appendLine("source_path: \"PLACEHOLDER\"")
+                    appendLine("source_url: \"${item.canonicalUrl.replace("\"", "\\\"")}\"")
+                    appendLine("created: $dateIso")
+                    appendLine("---")
+                    appendLine()
+                    appendLine("# 关于《${item.title}》的想法种子")
+                    appendLine()
+                    appendLine(item.personalThought.trim())
+                    appendLine()
+                    appendLine("## 触发来源")
+                    appendLine("- [${item.title}](${item.canonicalUrl})")
+                }
+            } else {
+                personalSeedFileName = null
+                personalSeedMarkdown = null
+            }
+
+            val summaryMd = buildString {
+                item.takeaways.forEach { appendLine("• $it") }
+                if (item.personalThought.isNotBlank()) {
+                    appendLine("💭 我的想法：${item.personalThought}")
+                }
+            }.trim()
+
+            return RenderedVaultArtifacts(
+                dateIso = dateIso,
+                datePrefix = datePrefix,
+                cleanSlug = cleanSlug,
+                rawFileName = rawFileName,
+                rawContent = rawContent,
+                companionNoteFileName = companionNoteFileName,
+                companionNoteMarkdown = companionNoteMarkdown,
+                personalSeedFileName = personalSeedFileName,
+                personalSeedMarkdown = personalSeedMarkdown,
+                summaryMarkdown = summaryMd
+            )
+        }
+
+        /**
+         * Builds the JSON RPC payload for `mac.vault.deposit` matching `mac-host`'s
+         * `BrowserVaultRpcDepositPayload` contract (`depositBrowserVaultPayload`).
+         */
+        fun buildRpcDepositPayload(item: PendingVaultReviewItem): JSONObject {
+            val art = renderVaultArtifacts(item)
+            return JSONObject()
+                .put("approvedByUser", true)
+                .put("captureId", item.captureId)
+                .put("sourceKind", item.sourceKind.name)
+                .put("canonicalUrl", item.canonicalUrl)
+                .put("title", item.title)
+                .put("author", item.authorOrChannel)
+                .put("datePrefix", art.datePrefix)
+                .put("createdDateIso", art.dateIso)
+                .put("englishSlug", art.cleanSlug)
+                .put("triage", item.triage.wireValue)
+                .put("processLevel", if (art.companionNoteMarkdown != null) "light" else "raw")
+                .put("rawSourceMarkdown", art.rawContent)
+                .apply {
+                    if (art.companionNoteMarkdown != null) {
+                        put("companionNoteMarkdown", art.companionNoteMarkdown)
+                    }
+                    if (art.personalSeedMarkdown != null) {
+                        put("personalThoughtSeedMarkdown", art.personalSeedMarkdown)
+                    }
+                }
+        }
+
+        /**
+         * Builds the exact Vault-compliant Markdown files & `oms_browser_vault_v1.json` manifest
+         * inside [outDir] without mutating raw source text or mixing personal thoughts into raw evidence.
+         */
+        fun buildVaultPackageInDir(item: PendingVaultReviewItem, outDir: File): BuiltVaultPackage {
+            outDir.mkdirs()
+            val art = renderVaultArtifacts(item)
+
+            val rawFile = File(outDir, art.rawFileName)
+            rawFile.writeText(art.rawContent, Charsets.UTF_8)
+
+            val companionNoteFile = if (art.companionNoteFileName != null && art.companionNoteMarkdown != null) {
+                File(outDir, art.companionNoteFileName).also { nf ->
+                    nf.writeText(art.companionNoteMarkdown, Charsets.UTF_8)
                 }
             } else null
 
-            val personalSeedFile = if (item.personalThought.isNotBlank()) {
-                val seedName = "${datePrefix}_${cleanSlug}_seed.md"
-                File(outDir, seedName).also { sf ->
-                    val seedMd = buildString {
-                        appendLine("---")
-                        appendLine("type: idea")
-                        appendLine("status: seed")
-                        appendLine("source_path: \"PLACEHOLDER\"")
-                        appendLine("source_url: \"${item.canonicalUrl.replace("\"", "\\\"")}\"")
-                        appendLine("created: $dateIso")
-                        appendLine("---")
-                        appendLine()
-                        appendLine("# 关于《${item.title}》的想法种子")
-                        appendLine()
-                        appendLine(item.personalThought.trim())
-                        appendLine()
-                        appendLine("## 触发来源")
-                        appendLine("- [${item.title}](${item.canonicalUrl})")
-                    }
-                    sf.writeText(seedMd, Charsets.UTF_8)
+            val personalSeedFile = if (art.personalSeedFileName != null && art.personalSeedMarkdown != null) {
+                File(outDir, art.personalSeedFileName).also { sf ->
+                    sf.writeText(art.personalSeedMarkdown, Charsets.UTF_8)
                 }
             } else null
 
@@ -321,9 +442,9 @@ class AmbientVaultManager(
                 .put("canonicalUrl", item.canonicalUrl)
                 .put("title", item.title)
                 .put("author", item.authorOrChannel)
-                .put("datePrefix", datePrefix)
-                .put("createdDateIso", dateIso)
-                .put("englishSlug", cleanSlug)
+                .put("datePrefix", art.datePrefix)
+                .put("createdDateIso", art.dateIso)
+                .put("englishSlug", art.cleanSlug)
                 .put("triage", item.triage.wireValue)
                 .put("processLevel", if (companionNoteFile != null) "light" else "raw")
                 .put("rawSourceFileName", rawFile.name)
@@ -334,20 +455,13 @@ class AmbientVaultManager(
             val manifestFile = File(outDir, "oms_browser_vault_v1.json")
             manifestFile.writeText(manifestJson.toString(2), Charsets.UTF_8)
 
-            val summaryMd = buildString {
-                item.takeaways.forEach { appendLine("• $it") }
-                if (item.personalThought.isNotBlank()) {
-                    appendLine("💭 我的想法：${item.personalThought}")
-                }
-            }.trim()
-
             return BuiltVaultPackage(
                 dir = outDir,
                 manifestFile = manifestFile,
                 rawSourceFile = rawFile,
                 companionNoteFile = companionNoteFile,
                 personalSeedFile = personalSeedFile,
-                summaryMarkdown = summaryMd
+                summaryMarkdown = art.summaryMarkdown
             )
         }
     }
@@ -547,14 +661,56 @@ class AmbientVaultManager(
     }
 
     /**
-     * Packages the reviewed item and silently hands it off to `com.oms.client/.share.ShareReceiverActivity`
-     * (`oms_intent_tag = "pkb_vault"`), which streams it to Mac `omsd` for automatic Vault deposition!
+     * Deposits the reviewed item silently via `mac.vault.deposit` IPC bridge (recording real Mac Vault
+     * relative path receipts or queuing offline as `QUEUED_FOR_MAC`), falling back to
+     * `ShareReceiverActivity` ONLY when no host bridge is available or the method/scope is denied.
      */
     suspend fun approveAndDeposit(captureId: String): Boolean {
         val idx = items.indexOfFirst { it.captureId == captureId }
         if (idx < 0) return false
         val item = items[idx]
         draftSaveJobs.remove(captureId)?.cancel()
+
+        val art = renderVaultArtifacts(item)
+        var shouldFallbackToShare = bridgeCall == null
+
+        if (bridgeCall != null) {
+            val payload = buildRpcDepositPayload(item)
+            val resp = invokeBridgeSafe(METHOD_VAULT_DEPOSIT, payload)
+            val ok = resp.optBoolean("ok", false)
+            val deposited = resp.optBoolean("deposited", false)
+            val code = resp.optString("code", "").uppercase()
+
+            when {
+                ok && deposited -> {
+                    val paths = parseStringArray(resp.optJSONArray("depositedRelativePaths"))
+                    val updated = item.copy(
+                        status = VaultReviewStatus.APPROVED_DEPOSITED,
+                        deliveryState = DELIVERY_DEPOSITED,
+                        depositedPaths = paths
+                    )
+                    applyAndPersistApprovedItem(updated, art.summaryMarkdown)
+                    return true
+                }
+                code in OFFLINE_QUEUE_CODES -> {
+                    val updated = item.copy(
+                        status = VaultReviewStatus.APPROVED_DEPOSITED,
+                        deliveryState = DELIVERY_QUEUED_FOR_MAC,
+                        depositedPaths = emptyList()
+                    )
+                    applyAndPersistApprovedItem(updated, art.summaryMarkdown)
+                    return true
+                }
+                code in SHARE_FALLBACK_CODES -> {
+                    shouldFallbackToShare = true
+                }
+                else -> {
+                    return false
+                }
+            }
+        }
+
+        if (!shouldFallbackToShare) return false
 
         val pkg = withContext(Dispatchers.IO) {
             val outDir = File(File(appContext.cacheDir, "vault_packages"), item.captureId)
@@ -565,16 +721,88 @@ class AmbientVaultManager(
             dispatchSilentQingJianVaultShare(item, pkg)
         }
 
-        val updated = item.copy(status = VaultReviewStatus.APPROVED_DEPOSITED)
-        val curIdx = items.indexOfFirst { it.captureId == captureId }
+        val updated = item.copy(
+            status = VaultReviewStatus.APPROVED_DEPOSITED,
+            deliveryState = if (sentToQingJian) DELIVERY_SHARE_FALLBACK else ""
+        )
+        applyAndPersistApprovedItem(updated, pkg.summaryMarkdown)
+        return sentToQingJian
+    }
+
+    /**
+     * Silently flushes all approved items queued in `QUEUED_FOR_MAC` state once Mac reconnects,
+     * updating their `deliveryState` to `DEPOSITED` and recording exact Vault relative paths.
+     */
+    suspend fun flushPendingVaultDeposits(): Int = flushMutex.withLock {
+        val bridge = bridgeCall ?: return@withLock 0
+        val queued = items.filter {
+            it.status == VaultReviewStatus.APPROVED_DEPOSITED && it.deliveryState == DELIVERY_QUEUED_FOR_MAC
+        }
+        if (queued.isEmpty()) return@withLock 0
+
+        var flushed = 0
+        for (item in queued) {
+            val resp = invokeBridgeSafe(METHOD_VAULT_DEPOSIT, buildRpcDepositPayload(item), bridge)
+            if (resp.optBoolean("ok", false) && resp.optBoolean("deposited", false)) {
+                val paths = parseStringArray(resp.optJSONArray("depositedRelativePaths"))
+                val updated = item.copy(
+                    deliveryState = DELIVERY_DEPOSITED,
+                    depositedPaths = paths
+                )
+                val curIdx = items.indexOfFirst { it.captureId == item.captureId }
+                if (curIdx >= 0) {
+                    items[curIdx] = updated
+                }
+                withContext(Dispatchers.IO) {
+                    runCatching { db.upsertAmbientItem(updated) }
+                }
+                flushed++
+            } else {
+                val code = resp.optString("code", "").uppercase()
+                if (code in OFFLINE_QUEUE_CODES || code in SHARE_FALLBACK_CODES) {
+                    break
+                }
+            }
+        }
+        flushed
+    }
+
+    private suspend fun applyAndPersistApprovedItem(
+        updated: PendingVaultReviewItem,
+        summaryMarkdown: String
+    ) {
+        val curIdx = items.indexOfFirst { it.captureId == updated.captureId }
         if (curIdx >= 0) {
             items[curIdx] = updated
         }
         withContext(Dispatchers.IO) {
             runCatching { db.upsertAmbientItem(updated) }
         }
-        onRecordLocalCuratedNote(item.title, item.canonicalUrl, pkg.summaryMarkdown)
-        return sentToQingJian
+        onRecordLocalCuratedNote(updated.title, updated.canonicalUrl, summaryMarkdown)
+    }
+
+    private suspend fun invokeBridgeSafe(
+        method: String,
+        params: JSONObject,
+        bridge: suspend (String, JSONObject) -> JSONObject = bridgeCall!!
+    ): JSONObject {
+        return try {
+            bridge(method, params)
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (t: Throwable) {
+            OmsHostBridgeClient.errorJson("HOST_UNAVAILABLE", retryable = true, message = t.message)
+        }
+    }
+
+    private fun parseStringArray(arr: JSONArray?): List<String> {
+        if (arr == null || arr.length() == 0) return emptyList()
+        val out = ArrayList<String>(arr.length())
+        for (i in 0 until arr.length()) {
+            val s = arr.optString(i).trim()
+            if (s.isNotEmpty()) out.add(s)
+        }
+        return out
     }
 
     suspend fun approveAllPending(): Int {

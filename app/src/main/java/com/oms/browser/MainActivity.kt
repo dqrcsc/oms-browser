@@ -113,6 +113,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         val runtime = (application as OmsBrowserApplication).runtime
+        runtime.isAppInForeground = true
         runtime.tabPool.attachActivity(this)
         runtime.refreshDefaultBrowserState()
         runtime.otaManager.onActivityResumed()
@@ -124,12 +125,21 @@ class MainActivity : ComponentActivity() {
                     BrowserToastKind.SUCCESS
                 )
             }
+            val flushedVault = runtime.ambientVault.flushPendingVaultDeposits()
+            if (flushedVault > 0) {
+                BrowserFeedbackController.show(
+                    "✓ 已静默落盘 $flushedVault 条知识库待同步内容",
+                    BrowserToastKind.SUCCESS
+                )
+            }
         }
     }
 
     override fun onPause() {
         super.onPause()
-        (application as OmsBrowserApplication).runtime.persistTabsState()
+        val runtime = (application as OmsBrowserApplication).runtime
+        runtime.isAppInForeground = false
+        runtime.persistTabsState()
     }
 
     override fun onDestroy() {

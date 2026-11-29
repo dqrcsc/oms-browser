@@ -98,6 +98,7 @@ import com.oms.browser.protocol.ScopePolicy
 import com.oms.browser.proxy.RouteAction
 import com.oms.browser.tabs.BrowserTabItem
 import com.oms.browser.tabs.TabPlane
+import com.oms.browser.vault.AmbientVaultManager
 import com.oms.browser.ui.theme.BrowserCircleIconButton
 import com.oms.browser.ui.theme.BrowserFeedbackController
 import com.oms.browser.ui.theme.BrowserFloatingToastHost
@@ -192,20 +193,40 @@ fun OmsBrowserScreen(
         }
     }
 
-    // Zero-disruption Ambient Dwell Watcher: silently captures eligible articles/papers/videos after reading dwell!
+    // Zero-disruption Ambient Dwell Watcher: requires foreground + active scroll or video engagement!
+    val activeTabEngaged = activeTab != null && AmbientVaultManager.shouldTriggerAmbientDwell(
+        scrollDeltaPx = activeTab.maxScrollDeltaPx,
+        isAppInForeground = runtime.isAppInForeground,
+        hasVideoProgress = activeTab.maxVideoWatchedSec >= 10
+    )
     LaunchedEffect(
         activeTab?.tabId,
         activeTab?.url,
         activeTab?.isLoading,
+        activeTabEngaged,
+        runtime.isAppInForeground,
         runtime.settings.ambientCaptureEnabled,
         runtime.settings.ambientDwellSeconds
     ) {
         val tab = activeTab ?: return@LaunchedEffect
-        if (!runtime.settings.ambientCaptureEnabled) return@LaunchedEffect
+        if (!runtime.settings.ambientCaptureEnabled || !activeTabEngaged) return@LaunchedEffect
         if (tab.plane != TabPlane.HUMAN || tab.url.isBlank() || tab.isLoading || tab.loadError != null) return@LaunchedEffect
         delay(runtime.settings.ambientDwellSeconds * 1000L)
-        if (!tab.isLoading && tab.url.isNotBlank()) {
+        val stillEngaged = AmbientVaultManager.shouldTriggerAmbientDwell(
+            scrollDeltaPx = tab.maxScrollDeltaPx,
+            isAppInForeground = runtime.isAppInForeground,
+            hasVideoProgress = tab.maxVideoWatchedSec >= 10
+        )
+        if (!tab.isLoading && tab.url.isNotBlank() && stillEngaged) {
             runCatching { pool.captureTabForAmbientOrManualReview(tab, forceManual = false) }
+        }
+    }
+
+    // Passive Mac Vault related-notes background prefetch (zero popups; surfaced quietly in `✦ 记忆`)
+    LaunchedEffect(activeTab?.tabId, activeTab?.url, activeTab?.isLoading) {
+        val tab = activeTab ?: return@LaunchedEffect
+        if (tab.plane == TabPlane.HUMAN && !tab.isLoading && tab.loadError == null && tab.url.startsWith("http")) {
+            runtime.vaultRelatedLookup.prefetchForTab(tab.title, tab.url)
         }
     }
 

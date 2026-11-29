@@ -1748,6 +1748,11 @@ fun QingJianCompanionSheet(
             )
         }
 
+        val activeRelatedCount = activeTab?.url?.takeIf { it.startsWith("http") }?.let {
+            runtime.vaultRelatedLookup.getCachedHitsForUrl(it).size
+        } ?: 0
+        val hasMemoryDot = activeRelatedCount > 0 || runtime.ambientVault.queuedForMacCount > 0
+
         BrowserSlidingSegmentedBar(
             items = listOf(
                 BrowserSegmentItem(
@@ -1761,7 +1766,11 @@ fun QingJianCompanionSheet(
                     "多标签查证",
                     dotColor = if (comparison.busy) palette.accent else null
                 ),
-                BrowserSegmentItem(3, "已存 (${runtime.curatedVaultNotes.size})")
+                BrowserSegmentItem(
+                    3,
+                    "记忆 (${runtime.curatedVaultNotes.size})",
+                    dotColor = if (hasMemoryDot) palette.accent else null
+                )
             ),
             selected = modeTab,
             onSelect = { modeTab = it },
@@ -1917,11 +1926,28 @@ fun QingJianCompanionSheet(
                                     onClick = {
                                         scope.launch {
                                             val delivered = runtime.ambientVault.approveAndDeposit(item.captureId)
-                                            BrowserFeedbackController.show(
-                                                if (delivered) "✓ 已经青简通道自动沉淀至个人知识库"
-                                                else "已归档至本机知识库记录（未检测到手机端青简 App）",
-                                                BrowserToastKind.SUCCESS
-                                            )
+                                            val updated = runtime.ambientVault.items.firstOrNull { it.captureId == item.captureId }
+                                            val (msg, kind) = when (updated?.deliveryState) {
+                                                AmbientVaultManager.DELIVERY_DEPOSITED -> {
+                                                    val firstPath = updated.depositedPaths.firstOrNull().orEmpty()
+                                                    val suffix = if (firstPath.isNotBlank()) "：$firstPath" else ""
+                                                    "✓ 已静默落盘 Mac Vault$suffix" to BrowserToastKind.SUCCESS
+                                                }
+                                                AmbientVaultManager.DELIVERY_QUEUED_FOR_MAC -> {
+                                                    "⏳ Mac 当前离线，已排入静默入库队列" to BrowserToastKind.INFO
+                                                }
+                                                AmbientVaultManager.DELIVERY_SHARE_FALLBACK -> {
+                                                    "✓ 已经青简通道自动沉淀至个人知识库" to BrowserToastKind.SUCCESS
+                                                }
+                                                else -> {
+                                                    if (delivered) {
+                                                        "✓ 已经青简通道自动沉淀至个人知识库" to BrowserToastKind.SUCCESS
+                                                    } else {
+                                                        "已归档至本机知识库记录（未检测到手机端青简 App）" to BrowserToastKind.INFO
+                                                    }
+                                                }
+                                            }
+                                            BrowserFeedbackController.show(msg, kind)
                                         }
                                     }
                                 )
@@ -2182,19 +2208,18 @@ fun QingJianCompanionSheet(
             }
 
             3 -> {
-                if (runtime.curatedVaultNotes.isEmpty()) {
-                    BrowserSurfaceCard(modifier = Modifier.fillMaxWidth()) {
-                        Text("暂无已归档笔记，选中网页段落即可一键沉淀至知识库。", fontSize = 13.sp, color = palette.textSecondary)
-                    }
-                } else {
-                    runtime.curatedVaultNotes.forEach { n ->
-                        BrowserSurfaceCard {
-                            Text(n.title, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = palette.textPrimary)
-                            Spacer(Modifier.height(4.dp))
-                            Text(n.summaryMarkdown.take(200), fontSize = 12.5.sp, color = palette.textSecondary)
+                MemoryAndVaultPanel(
+                    runtime = runtime,
+                    activeTab = activeTab,
+                    onOpenUrl = { targetUrl ->
+                        if (activeTab != null && activeTab.plane == TabPlane.HUMAN) {
+                            runtime.tabPool.navigateTab(activeTab, targetUrl)
+                        } else {
+                            runtime.tabPool.openHumanTab(targetUrl, switchToTab = true)
                         }
-                    }
-                }
+                    },
+                    onDismiss = onDismiss
+                )
             }
         }
         Spacer(Modifier.height(14.dp))
