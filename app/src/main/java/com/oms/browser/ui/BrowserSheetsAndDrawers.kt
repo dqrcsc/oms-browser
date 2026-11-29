@@ -1198,6 +1198,7 @@ private fun QuickActionTile(
 @Composable
 fun DualPlaneTabGridSheet(
     runtime: BrowserRuntimeHub,
+    onCompare: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val palette = BrowserTheme.colors
@@ -1228,6 +1229,7 @@ fun DualPlaneTabGridSheet(
             modifier = Modifier.fillMaxWidth()
         )
 
+        if (selectedPlane == TabPlane.HUMAN) TextButton(onClick = onCompare) { Text("多标签查证") }
         if (list.isEmpty()) {
             BrowserSurfaceCard(modifier = Modifier.fillMaxWidth()) {
                 Text(
@@ -1412,6 +1414,7 @@ fun BookmarksAndHistorySheet(
 @Composable
 fun QingJianCompanionSheet(
     runtime: BrowserRuntimeHub,
+    onCompare: () -> Unit,
     activeTab: BrowserTabItem?,
     focusedTaskId: String?,
     initialQuestion: String? = null,
@@ -1444,7 +1447,7 @@ fun QingJianCompanionSheet(
     var isCapturingCurrent by remember { mutableStateOf(false) }
 
     val aiCfg = remember { runtime.aiClient.loadConfig() }
-    val allSavedTasks = runtime.localCoordinator.allTasksSnapshot()
+    val allSavedTasks = runtime.localCoordinator.allTasksSnapshot().filter { it.selectedTabs.isEmpty() }
     val currentTask = focusedTaskId?.let { runtime.localCoordinator.getTask(it) } ?: allSavedTasks.firstOrNull()
 
     suspend fun runSinglePageOrSelectionQa() {
@@ -1554,6 +1557,7 @@ fun QingJianCompanionSheet(
             modifier = Modifier.fillMaxWidth()
         )
 
+        TextButton(onClick = onCompare) { Text("多标签查证") }
         when (modeTab) {
             0 -> {
                 Row(

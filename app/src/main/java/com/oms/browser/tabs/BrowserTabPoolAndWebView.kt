@@ -99,6 +99,10 @@ class BrowserTabItem(
     val boundTaskId: String? = null,
     val boundPageId: String? = null
 ) {
+    var documentId by mutableStateOf(java.util.UUID.randomUUID().toString())
+        internal set
+    var comparisonDocument: String? = null
+    var comparisonReturnTaskId: String? = null
     var url by mutableStateOf(initialUrl)
     var title by mutableStateOf(initialUrl)
     var progress by mutableIntStateOf(0)
@@ -220,6 +224,7 @@ class BrowserTabPool(
 
     fun focusTabForHandoff(tabId: String, bannerText: String? = null) {
         tabs.firstOrNull { it.tabId == tabId }?.let {
+            it.comparisonReturnTaskId = null
             if (bannerText != null) it.returnToTaskBanner = bannerText
             activeTabId = it.tabId
         }
@@ -423,13 +428,14 @@ class BrowserTabPool(
 
     suspend fun captureLReadSnapshotFromTab(
         tab: BrowserTabItem,
-        snapshotId: String = "snap_${System.currentTimeMillis()}"
+        snapshotId: String = "snap_${System.currentTimeMillis()}",
+        expectedUrl: String? = null
     ): LReadSnapshot? {
         val rawJson = evaluateJs(tab, BrowserDocumentScripts.buildExtractLReadSnapshotScript())
         if (rawJson.isBlank()) return null
         return runCatching {
             val root = JSONObject(rawJson)
-            if (root.has("error")) return null
+            if (root.has("error") || (expectedUrl != null && root.optString("rawUrl") != expectedUrl)) return null
             val isLogin = root.optBoolean("isLoginWall", false)
             val blocksArr = root.optJSONArray("blocks")
             val blocks = ArrayList<PageBlock>()
@@ -461,7 +467,14 @@ class BrowserTabPool(
                             rows.add(rowCells)
                         }
                     }
-                    tables.add(ExtractedTable(o.optString("anchorId"), o.optString("caption"), hdrs, rows))
+                    val headerColumns = o.optJSONArray("rowHeaderColumns")?.let { labels ->
+                        List(labels.length()) { r ->
+                            val columns = labels.getJSONArray(r)
+                            List(columns.length()) { c -> columns.getInt(c) }
+                        }
+                    }.orEmpty()
+                    tables.add(ExtractedTable(o.optString("anchorId"), o.optString("caption"), hdrs, rows,
+                        rowHeaderColumns = headerColumns))
                 }
             }
             val linksArr = root.optJSONArray("links")
@@ -477,7 +490,12 @@ class BrowserTabPool(
                 canonicalUrl = root.optString("url", tab.url),
                 title = root.optString("title", tab.title),
                 author = root.optString("author", ""),
-                completeness = if (isLogin) ContentCompleteness.LOGIN_REQUIRED else ContentCompleteness.FULL,
+                completeness = when {
+                    isLogin -> ContentCompleteness.LOGIN_REQUIRED
+                    root.optString("coverageNote").isNotBlank() -> ContentCompleteness.PARTIAL_PREVIEW
+                    else -> ContentCompleteness.FULL
+                },
+                completenessNote = root.optString("coverageNote"),
                 blocks = blocks,
                 tables = tables,
                 links = links
@@ -511,11 +529,12 @@ class BrowserTabPool(
         lastToastMessage = "本次已按原样重新加载（强制代理规则保持不变）"
     }
 
-    suspend fun highlightQuoteInTab(tab: BrowserTabItem, exactQuote: String, blockAnchor: String): String {
+    suspend fun highlightQuoteInTab(tab: BrowserTabItem, exactQuote: String, blockAnchor: String, expectedUrl: String? = null): String {
         tab.readerModeActive = false
         val js = BrowserDocumentScripts.buildHighlightQuoteScript(
             escapedExact = JSONObject.quote(exactQuote),
-            escapedBlockAnchor = JSONObject.quote(blockAnchor)
+            escapedBlockAnchor = JSONObject.quote(blockAnchor),
+            escapedUrl = expectedUrl?.let(JSONObject::quote) ?: "null"
         )
         val raw = evaluateJs(tab, js)
         return runCatching { JSONObject(raw).optString("status", "NOT_FOUND") }.getOrDefault("NOT_FOUND")
@@ -525,8 +544,9 @@ class BrowserTabPool(
      * Captures either active `<video>` + CC captions or `L-Read` article/paper blocks into `AmbientVaultManager`.
      */
     suspend fun captureTabForAmbientOrManualReview(tab: BrowserTabItem, forceManual: Boolean = false) {
-        if (tab.url.isBlank()) return
+        if (tab.url.isBlank() || tab.comparisonDocument == tab.documentId) return
         val rawVideoJson = evaluateJs(tab, BrowserDocumentScripts.buildExtractVideoTelemetryScript())
+        if (tab.comparisonDocument == tab.documentId) return
         if (rawVideoJson.isNotBlank() && rawVideoJson != "null") {
             val vo = runCatching { JSONObject(rawVideoJson) }.getOrNull()
             if (vo != null && vo.optString("type") == "video_telemetry") {
@@ -547,6 +567,7 @@ class BrowserTabPool(
             }
         }
         val snap = captureLReadSnapshotFromTab(tab, "snap_amb_${System.currentTimeMillis()}") ?: return
+        if (tab.comparisonDocument == tab.documentId) return
         if (snap.completeness == ContentCompleteness.LOGIN_REQUIRED && !forceManual) return
         runtime.ambientVault.captureArticleOrPaperSnapshot(snap, tab.url, forceManual = forceManual)
     }
@@ -613,7 +634,7 @@ class BrowserTabPool(
                                 tab.selectedBlockAnchor = obj.optString("blockAnchor")
                             }
                             "video_telemetry" -> {
-                                if (tab.plane == TabPlane.HUMAN) {
+                                if (tab.plane == TabPlane.HUMAN && tab.comparisonDocument != tab.documentId) {
                                     runtime.ambientVault.onVideoTelemetryReceived(
                                         WebVideoTelemetry(
                                             url = obj.optString("url", tab.url),
@@ -712,6 +733,7 @@ class BrowserTabPool(
                 }
 
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                    tab.documentId = java.util.UUID.randomUUID().toString()
                     tab.isLoading = true
                     tab.selectedText = ""
                     if (!url.isNullOrBlank()) {

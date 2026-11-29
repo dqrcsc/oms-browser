@@ -28,8 +28,12 @@ data class ExtractedTable(
     val caption: String,
     val headers: List<String>,
     val rows: List<List<String>>,
-    val footnote: String = ""
+    val footnote: String = "",
+    val rowHeaderColumns: List<List<Int>> = emptyList()
 ) {
+    fun labelColumns(row: Int): List<Int> = rowHeaderColumns.getOrNull(row)?.takeIf { it.isNotEmpty() } ?: listOf(0)
+    fun rowLabel(row: Int): String = labelColumns(row).map { rows[row].getOrNull(it).orEmpty() }.distinct().joinToString(" / ")
+
     fun toMarkdownTable(): String = buildString {
         if (caption.isNotBlank()) appendLine("**$caption**")
         val cols = maxOf(headers.size, rows.maxOfOrNull { it.size } ?: 0)

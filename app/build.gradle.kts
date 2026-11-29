@@ -9,6 +9,7 @@ android {
 
     defaultConfig {
         applicationId = "com.oms.browser"
+        testInstrumentationRunner = "android.test.InstrumentationTestRunner"
         minSdk = 30
         targetSdk = 34
         versionCode = 6
@@ -106,6 +107,10 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("androidx.webkit:webkit:1.11.0")
+
+    // The platform test runner is available on every supported emulator image.
+    val platformOptional = android.sdkDirectory.resolve("platforms/android-${android.compileSdk}/optional")
+    androidTestCompileOnly(files(platformOptional.resolve("android.test.base.jar"), platformOptional.resolve("android.test.runner.jar")))
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.robolectric:robolectric:4.14.1")

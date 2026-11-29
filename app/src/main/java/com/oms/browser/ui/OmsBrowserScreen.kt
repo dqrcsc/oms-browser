@@ -49,6 +49,8 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.material3.AlertDialog
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -145,6 +147,11 @@ fun OmsBrowserScreen(
     var showCompanionSheet by remember { mutableStateOf(false) }
     var companionInitialQuestion by remember { mutableStateOf<String?>(null) }
     var companionAutoStart by remember { mutableStateOf(false) }
+    var chooseComparisonSources by remember { mutableStateOf(false) }
+    var externalSelection by remember { mutableStateOf<String?>(null) }
+    var externalExcerpt by remember { mutableStateOf<String?>(null) }
+    var showGrants by remember { mutableStateOf(false) }
+    var showTabComparison by remember { mutableStateOf(false) }
     var showTabsSheet by remember { mutableStateOf(false) }
     var showQuickMenuSheet by remember { mutableStateOf(false) }
     var showSettingsSheet by remember { mutableStateOf(false) }
@@ -153,7 +160,7 @@ fun OmsBrowserScreen(
     var showFindBar by remember { mutableStateOf(false) }
     var findQuery by remember { mutableStateOf("") }
     var activeTaskIdForPanel by remember {
-        mutableStateOf(runtime.localCoordinator.allTasksSnapshot().firstOrNull()?.taskId)
+        mutableStateOf(runtime.localCoordinator.allTasksSnapshot().firstOrNull { it.selectedTabs.isEmpty() }?.taskId)
     }
 
     val openVoiceSearchWithEngine: (SearchEngineTarget) -> Unit = { engine ->
@@ -235,6 +242,48 @@ fun OmsBrowserScreen(
             color = palette.canvas
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
+                val registry = runtime.externalVerification
+                var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+                LaunchedEffect(registry.grants.values.toList()) {
+                    now = System.currentTimeMillis()
+                    for (expiry in registry.grants.values.map { it.getLong("until") }.distinct().sorted()) {
+                        if (expiry <= now) continue
+                        kotlinx.coroutines.delay((expiry - System.currentTimeMillis()).coerceAtLeast(0) + 1)
+                        now = System.currentTimeMillis()
+                    }
+                }
+                val visibleGrants = registry.grants.values.filter {
+                    it.getLong("until") > now && registry.phase(it) in setOf("AWAITING_SELECTION", "TASK_AVAILABLE")
+                }
+                if (visibleGrants.isNotEmpty()) TextButton(onClick = { showGrants = true }) {
+                    Text("桌面查证 · 管理授权")
+                }
+                if (showGrants) AlertDialog(onDismissRequest = { showGrants = false }, title = { Text("桌面查证请求") },
+                    text = { Column(Modifier.verticalScroll(rememberScrollState())) {
+                        visibleGrants.forEach { g ->
+                            val id = g.getString("taskId")
+                            val pending = registry.phase(g) == "AWAITING_SELECTION"
+                            Text(g.getString("question"))
+                            if (pending) TextButton(onClick = {
+                                externalSelection = id
+                                chooseComparisonSources = true
+                                showGrants = false
+                                showTabComparison = true
+                            }) { Text("选择授权页面") }
+                            if (g.has("sourceRequest")) TextButton(onClick = {
+                                scope.launch { externalExcerpt = registry.openSource(id) }
+                                showGrants = false
+                            }) { Text("查看请求的原文") }
+                            if (!pending) Text("停止共享会取消正在进行的查证。已经发出的材料无法收回，已完成的结果保留在本机。")
+                            TextButton(onClick = { registry.stopSharing(id); showGrants = false }) {
+                                Text(if (pending) "拒绝请求" else "停止对外共享")
+                            }
+                        }
+                    } }, confirmButton = { TextButton(onClick = { showGrants = false }) { Text("关闭") } })
+                externalExcerpt?.let { excerpt ->
+                    AlertDialog(onDismissRequest = { externalExcerpt = null }, title = { Text("原文历史摘录") },
+                        text = { Text(excerpt) }, confirmButton = { TextButton(onClick = { externalExcerpt = null }) { Text("关闭") } })
+                }
                 // Handoff Banner when jumping from QingJian citation verification
                 activeTab?.returnToTaskBanner?.let { banner ->
                     Row(
@@ -264,7 +313,13 @@ fun OmsBrowserScreen(
                             }
                             TextButton(onClick = {
                                 activeTab.returnToTaskBanner = null
-                                showCompanionSheet = true
+                                val comparisonId = activeTab.comparisonReturnTaskId
+                                if (comparisonId != null) {
+                                    runtime.tabComparison.openResult(comparisonId)
+                                    chooseComparisonSources = false
+                                    showTabComparison = true
+                                    activeTab.comparisonReturnTaskId = null
+                                } else showCompanionSheet = true
                             }) {
                                 Text("返回结论", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
                             }
@@ -780,6 +835,7 @@ fun OmsBrowserScreen(
             contentColor = palette.textPrimary
         ) {
             QingJianCompanionSheet(
+                onCompare = { chooseComparisonSources = false; showCompanionSheet = false; showTabComparison = true },
                 runtime = runtime,
                 activeTab = activeTab,
                 focusedTaskId = activeTaskIdForPanel,
@@ -799,6 +855,13 @@ fun OmsBrowserScreen(
         }
     }
 
+    if (showTabComparison) {
+        ModalBottomSheet(onDismissRequest = { showTabComparison = false; externalSelection = null },
+            sheetState = androidx.compose.material3.rememberModalBottomSheetState(skipPartiallyExpanded = externalSelection != null), containerColor = palette.sheetSurface) {
+            TabComparisonSheet(runtime, chooseComparisonSources, externalSelection) { showTabComparison = false; externalSelection = null }
+        }
+    }
+
     if (showTabsSheet) {
         ModalBottomSheet(
             onDismissRequest = { showTabsSheet = false },
@@ -806,6 +869,7 @@ fun OmsBrowserScreen(
             contentColor = palette.textPrimary
         ) {
             DualPlaneTabGridSheet(
+                onCompare = { chooseComparisonSources = true; showTabsSheet = false; showTabComparison = true },
                 runtime = runtime,
                 onDismiss = { showTabsSheet = false }
             )

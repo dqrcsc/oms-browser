@@ -89,7 +89,9 @@ enum class ClaimJudgment {
 data class CitationItem(
     val pageId: String,
     val snapshotId: String,
-    val selector: TextQuoteSelector
+    val selector: TextQuoteSelector,
+    val tableRow: Int? = null,
+    val tableColumn: Int? = null
 )
 
 data class ClaimItem(
@@ -124,6 +126,8 @@ data class PageReadRecord(
     val updatedAtMs: Long = System.currentTimeMillis()
 )
 
+data class SelectedTabSource(val tabId: String, val documentId: String)
+
 data class TaskRecord(
     val taskId: String,
     val conversationId: String = "",
@@ -141,6 +145,7 @@ data class TaskRecord(
     val modelInvocationCount: Int = 0,
     val answerPublishCount: Int = 0,
     val finalAnswer: VerifiedAnswer? = null,
+    val selectedTabs: Map<String, SelectedTabSource> = emptyMap(),
     val updatedAtMs: Long = System.currentTimeMillis()
 )
 
