@@ -87,6 +87,7 @@ import com.oms.browser.ipc.MacHandoffStatus
 import com.oms.browser.ota.BrowserOtaUiState
 import com.oms.browser.page.LReadSnapshot
 import com.oms.browser.page.TextQuoteLocator
+import com.oms.browser.pdf.PdfDocumentEngine
 import com.oms.browser.protocol.CapabilityLevel
 import com.oms.browser.protocol.ScopePolicy
 import com.oms.browser.proxy.RouteAction
@@ -206,6 +207,9 @@ fun OmsBrowserScreen(
                 showFindBar = false
             }
             activeTab?.readerModeActive == true -> activeTab.readerModeActive = false
+            activeTab != null && (activeTab.pdfState != null || activeTab.isPdfLoading) -> {
+                pool.exitPdfInTab(activeTab)
+            }
             activeTab?.webView?.canGoBack() == true -> activeTab.webView?.goBack()
             activeTab != null && activeTab.url.isNotBlank() -> {
                 // Return cleanly to Start Home if opened from Start Home
@@ -537,6 +541,50 @@ fun OmsBrowserScreen(
                                 }
                             )
                         }
+                        activeTab.isPdfLoading -> {
+                            PdfLoadingViewport(
+                                url = activeTab.url,
+                                onCancel = { pool.exitPdfInTab(activeTab) }
+                            )
+                        }
+                        activeTab.pdfState != null -> {
+                            val pdf = activeTab.pdfState!!
+                            PdfReaderViewport(
+                                pdfState = pdf,
+                                onAskCompanion = {
+                                    companionInitialQuestion = null
+                                    companionAutoStart = false
+                                    showCompanionSheet = true
+                                },
+                                onSaveToAmbient = {
+                                    runtime.ambientVault.captureArticleOrPaperSnapshot(
+                                        snapshot = pdf.snapshot,
+                                        rawTabUrl = pdf.sourceUrl,
+                                        forceManual = true
+                                    )
+                                    BrowserFeedbackController.show(
+                                        "已将 PDF 加入待审沉淀箱",
+                                        BrowserToastKind.SUCCESS
+                                    )
+                                },
+                                onSendToMac = {
+                                    scope.launch {
+                                        val outcome = runtime.macChromeHandoff.sendUrlToMacChrome(
+                                            url = pdf.sourceUrl,
+                                            title = pdf.title
+                                        )
+                                        val kind = when (outcome.status) {
+                                            MacHandoffStatus.OPENED_ON_MAC,
+                                            MacHandoffStatus.OPENED_ON_MAC_BACKGROUND -> BrowserToastKind.SUCCESS
+                                            MacHandoffStatus.QUEUED_OFFLINE -> BrowserToastKind.INFO
+                                            else -> BrowserToastKind.WARNING
+                                        }
+                                        BrowserFeedbackController.show(outcome.message, kind)
+                                    }
+                                },
+                                onExitPdf = { pool.exitPdfInTab(activeTab) }
+                            )
+                        }
                         activeTab.readerModeActive && activeTab.readerSnapshot != null -> {
                             ReaderModeViewport(
                                 snapshot = activeTab.readerSnapshot!!,
@@ -552,12 +600,20 @@ fun OmsBrowserScreen(
                                 tab = activeTab,
                                 onRetry = {
                                     activeTab.loadError = null
-                                    activeTab.webView?.reload()
+                                    if (PdfDocumentEngine.isLikelyPdfUrl(activeTab.url)) {
+                                        pool.openPdfInTab(activeTab, activeTab.url)
+                                    } else {
+                                        activeTab.webView?.reload()
+                                    }
                                 },
                                 onAddStrictProxyAndRetry = { host ->
                                     runtime.addStrictProxyRuleAndEvict(host, includeSubdomains = true)
                                     activeTab.loadError = null
-                                    activeTab.webView?.reload()
+                                    if (PdfDocumentEngine.isLikelyPdfUrl(activeTab.url)) {
+                                        pool.openPdfInTab(activeTab, activeTab.url)
+                                    } else {
+                                        activeTab.webView?.reload()
+                                    }
                                 },
                                 onOpenProxyNodes = {
                                     proxySheetInitialTab = 1
@@ -831,7 +887,9 @@ fun OmsBrowserScreen(
                         activeTab = activeTab,
                         visibleExternalGrants = visibleGrants.size,
                         onBack = {
-                            if (activeTab?.webView?.canGoBack() == true) {
+                            if (activeTab != null && (activeTab.pdfState != null || activeTab.isPdfLoading)) {
+                                pool.exitPdfInTab(activeTab)
+                            } else if (activeTab?.webView?.canGoBack() == true) {
                                 activeTab.webView?.goBack()
                             } else if (activeTab != null && activeTab.url.isNotBlank()) {
                                 activeTab.url = ""
@@ -849,8 +907,15 @@ fun OmsBrowserScreen(
                         },
                         onTapVoiceMic = { openVoiceSearchWithEngine(SearchEngineTarget.AUTO_AI) },
                         onReloadOrStop = {
-                            if (activeTab?.isLoading == true) activeTab.webView?.stopLoading()
-                            else activeTab?.webView?.reload()
+                            if (activeTab?.isPdfLoading == true) {
+                                pool.exitPdfInTab(activeTab)
+                            } else if (activeTab != null && (activeTab.pdfState != null || PdfDocumentEngine.isLikelyPdfUrl(activeTab.url))) {
+                                pool.openPdfInTab(activeTab, activeTab.pdfState?.sourceUrl ?: activeTab.url)
+                            } else if (activeTab?.isLoading == true) {
+                                activeTab.webView?.stopLoading()
+                            } else {
+                                activeTab?.webView?.reload()
+                            }
                         },
                         onOpenCompanion = {
                             companionInitialQuestion = null

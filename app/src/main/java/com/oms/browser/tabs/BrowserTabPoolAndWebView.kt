@@ -43,16 +43,22 @@ import com.oms.browser.page.PageBlock
 import com.oms.browser.page.RequestFilterVerdict
 import com.oms.browser.page.TextQuoteLocator
 import com.oms.browser.page.UaAndUrlSanitizer
+import com.oms.browser.pdf.PdfDocumentEngine
+import com.oms.browser.pdf.PdfTabState
 import com.oms.browser.proxy.ConnectionStage
 import com.oms.browser.proxy.RouteAction
 import com.oms.browser.vault.WebVideoTelemetry
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
+import java.io.File
+import java.security.MessageDigest
 import kotlin.coroutines.resume
 
 enum class TabPlane {
@@ -115,6 +121,9 @@ class BrowserTabItem(
     var selectedText by mutableStateOf("")
     var selectedBlockAnchor by mutableStateOf("")
     var readerSnapshot by mutableStateOf<LReadSnapshot?>(null)
+    var pdfState by mutableStateOf<PdfTabState?>(null)
+    var isPdfLoading by mutableStateOf(false)
+    var pdfLoadJob: Job? = null
     var blockedAppHijack by mutableStateOf<BlockedHijackPrompt?>(null)
     var longPressTarget by mutableStateOf<LongPressHitTarget?>(null)
     var loadError by mutableStateOf<TabLoadErrorInfo?>(null)
@@ -194,7 +203,11 @@ class BrowserTabPool(
             activeTabId = tab.tabId
         }
         if (clean.isNotBlank()) {
-            loadTabUrlWhenGateReady(tab, clean)
+            if (PdfDocumentEngine.isLikelyPdfUrl(clean)) {
+                openPdfInTab(tab, clean)
+            } else {
+                loadTabUrlWhenGateReady(tab, clean)
+            }
         }
         runtime.persistTabsState()
         return tab
@@ -242,6 +255,10 @@ class BrowserTabPool(
         val idx = tabs.indexOfFirst { it.tabId == tabId }
         if (idx < 0) return
         val removed = tabs.removeAt(idx)
+        removed.pdfLoadJob?.cancel()
+        removed.pdfLoadJob = null
+        removed.pdfState = null
+        removed.isPdfLoading = false
         runtime.bilingualTranslator.cancelForTab(removed)
         removed.webView?.let { wv ->
             runCatching {
@@ -325,13 +342,191 @@ class BrowserTabPool(
             tab.pendingRestoreScrollY = 0
         }
         tab.readerModeActive = false
+        tab.pdfLoadJob?.cancel()
+        tab.pdfLoadJob = null
+        tab.pdfState = null
+        tab.isPdfLoading = false
         runtime.bilingualTranslator.cancelForTab(tab)
         tab.loadError = null
         tab.blockedAppHijack = null
         tab.aiSearchSummaryBadge = badge
         tab.resultDigestDismissed = false
-        loadTabUrlWhenGateReady(tab, url)
+        if (PdfDocumentEngine.isLikelyPdfUrl(url)) {
+            openPdfInTab(tab, url)
+        } else {
+            loadTabUrlWhenGateReady(tab, url)
+        }
         runtime.persistTabsState()
+    }
+
+    fun openPdfInTab(
+        tab: BrowserTabItem,
+        pdfUrl: String,
+        isBackgroundAgentRead: Boolean = false
+    ) {
+        val cleanUrl = pdfUrl.trim()
+        if (cleanUrl.isBlank()) return
+        tab.pdfLoadJob?.cancel()
+        tab.documentId = java.util.UUID.randomUUID().toString()
+        tab.url = cleanUrl
+        tab.title = PdfDocumentEngine.deriveTitleFromUrl(cleanUrl)
+        tab.readerModeActive = false
+        tab.loadError = null
+        tab.blockedAppHijack = null
+        tab.selectedText = ""
+        tab.pdfState = null
+        tab.isPdfLoading = true
+        tab.isLoading = true
+        tab.progress = 20
+        runtime.bilingualTranslator.cancelForTab(tab)
+
+        tab.pdfLoadJob = runtime.scope.launch {
+            val gateOk = runtime.awaitProxyGateReady()
+            if (!gateOk) {
+                val host = runCatching { Uri.parse(cleanUrl).host.orEmpty() }.getOrDefault("")
+                tab.isPdfLoading = false
+                tab.isLoading = false
+                tab.progress = 0
+                tab.loadError = TabLoadErrorInfo(
+                    failedHost = host,
+                    errorCode = -1,
+                    description = "当前设备 WebView 缺少按站代理能力，已阻断受保护请求",
+                    routeAction = RouteAction.STRICT_PROXY,
+                    gatewayStage = ConnectionStage.BLOCKED_BY_POLICY,
+                    gatewayDetail = runtime.proxyReadyStatus
+                )
+                return@launch
+            }
+
+            try {
+                val downloadResult = withContext(Dispatchers.IO) {
+                    runtime.proxyGateway.executeControlledDownload(
+                        initialUrl = cleanUrl,
+                        maxBytes = 60 * 1024 * 1024
+                    )
+                }
+
+                // Fallback cleanly to WebView when an auth/captcha HTML interstitial was returned instead of PDF bytes.
+                if (downloadResult.contentType.contains("text/html", ignoreCase = true) &&
+                    !PdfDocumentEngine.hasPdfMagicHeader(downloadResult.bytes)
+                ) {
+                    tab.isPdfLoading = false
+                    tab.isLoading = false
+                    loadUrlInWebViewDirect(tab, downloadResult.finalUrl, isBackgroundAgentRead)
+                    return@launch
+                }
+
+                tab.progress = 75
+                val parsedState = withContext(Dispatchers.IO) {
+                    val safeName = buildSafePdfFileName(downloadResult.finalUrl)
+                    val destFile = File(runtime.downloadsDir, safeName)
+                    destFile.writeBytes(downloadResult.bytes)
+                    val pagesText = PdfDocumentEngine.extractPagesTextFromBytes(downloadResult.bytes)
+                    val pageCount = PdfDocumentEngine.openPdfPageCount(destFile)
+                    val derivedTitle = PdfDocumentEngine.deriveTitleFromUrl(downloadResult.finalUrl)
+                    val snapshot = PdfDocumentEngine.buildLReadSnapshotFromPdf(
+                        url = downloadResult.finalUrl,
+                        title = derivedTitle,
+                        pagesText = pagesText
+                    )
+                    PdfTabState(
+                        file = destFile,
+                        title = derivedTitle,
+                        sourceUrl = downloadResult.finalUrl,
+                        pageCount = pageCount,
+                        pagesText = pagesText,
+                        snapshot = snapshot
+                    )
+                }
+
+                tab.url = parsedState.sourceUrl
+                tab.title = parsedState.title
+                tab.pdfState = parsedState
+                tab.isPdfLoading = false
+                tab.isLoading = false
+                tab.progress = 100
+                if (tab.plane == TabPlane.HUMAN) {
+                    runtime.recordHistory(parsedState.sourceUrl, parsedState.title)
+                }
+                runtime.persistTabsState()
+
+                if (isBackgroundAgentRead && tab.boundTaskId != null && tab.boundPageId != null) {
+                    val snap = parsedState.snapshot.copy(
+                        snapshotId = "snap_${tab.boundTaskId}_${tab.boundPageId}_${System.currentTimeMillis()}"
+                    )
+                    tab.awaitingHumanLogin = false
+                    runtime.persistSnapshotFile(snap)
+                    val defaultQuote = snap.blocks.firstOrNull()?.let { blk ->
+                        listOf(TextQuoteLocator.createSelectorFromBlock("Q_${tab.boundPageId}_1", blk, blk.plainText.take(48)))
+                    }.orEmpty()
+                    runtime.agentEngine.sealPageSnapshot(
+                        taskId = tab.boundTaskId,
+                        pageId = tab.boundPageId,
+                        finalUrl = parsedState.sourceUrl,
+                        snapshot = snap,
+                        quotes = defaultQuote,
+                        coordinatorHook = runtime.localCoordinator::onPageEvidenceDelivered
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                val failedHost = runCatching { Uri.parse(cleanUrl).host.orEmpty() }.getOrDefault("")
+                val decision = runtime.ruleEngine.decide(failedHost)
+                val latestDiag = runtime.proxyGateway.diagnostics.latestForHost(failedHost)
+                tab.isPdfLoading = false
+                tab.isLoading = false
+                tab.progress = 0
+                tab.loadError = TabLoadErrorInfo(
+                    failedHost = failedHost,
+                    errorCode = -2,
+                    description = err.message ?: "PDF 下载或解析失败",
+                    routeAction = decision.action,
+                    gatewayStage = latestDiag?.stage,
+                    gatewayDetail = latestDiag?.errorSummary.orEmpty()
+                )
+                lastToastMessage = "PDF 加载失败: ${err.message}"
+                if (isBackgroundAgentRead && tab.boundTaskId != null && tab.boundPageId != null) {
+                    runtime.agentEngine.markPageRetryableProxyError(
+                        tab.boundTaskId,
+                        tab.boundPageId,
+                        tab.loadError?.gatewayDetail?.ifBlank { tab.loadError?.description.orEmpty() }.orEmpty()
+                    )
+                }
+            }
+        }
+    }
+
+    fun exitPdfInTab(tab: BrowserTabItem) {
+        tab.pdfLoadJob?.cancel()
+        tab.pdfLoadJob = null
+        tab.pdfState = null
+        tab.isPdfLoading = false
+        tab.isLoading = false
+        tab.loadError = null
+        val prevWebUrl = tab.webView?.url?.trim().orEmpty()
+        if (prevWebUrl.startsWith("http") && !PdfDocumentEngine.isLikelyPdfUrl(prevWebUrl)) {
+            tab.url = prevWebUrl
+            tab.title = tab.webView?.title?.trim().orEmpty().ifBlank { prevWebUrl }
+        } else {
+            tab.url = ""
+            tab.title = "新标签页"
+        }
+        runtime.persistTabsState()
+    }
+
+    private fun buildSafePdfFileName(finalUrl: String): String {
+        val rawSeg = runCatching { Uri.parse(finalUrl).lastPathSegment.orEmpty() }.getOrDefault("")
+        val sanitizedBase = rawSeg.removeSuffix(".pdf").removeSuffix(".PDF")
+            .replace(Regex("""[^a-zA-Z0-9._-]"""), "_")
+            .trim('_')
+            .take(48)
+            .ifBlank { "document" }
+        val shortHash = MessageDigest.getInstance("SHA-256")
+            .digest(finalUrl.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+            .take(8)
+        return "${sanitizedBase}_$shortHash.pdf"
     }
 
     fun downloadUrlControlled(rawUrl: String) {
@@ -358,6 +553,10 @@ class BrowserTabPool(
         url: String,
         isBackgroundAgentRead: Boolean = false
     ) {
+        if (PdfDocumentEngine.isLikelyPdfUrl(url)) {
+            openPdfInTab(tab, url, isBackgroundAgentRead = isBackgroundAgentRead)
+            return
+        }
         runtime.scope.launch {
             val gateOk = runtime.awaitProxyGateReady()
             if (!gateOk) {
@@ -372,19 +571,27 @@ class BrowserTabPool(
                 )
                 return@launch
             }
-            val wv = ensureWebViewCreated(tab)
-            if (tab.plane == TabPlane.AGENT && wv.parent == null) {
-                // Offscreen standard mobile viewport (1080x2340) so responsive layout & lazy-load compute cleanly!
-                wv.measure(
-                    View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
-                    View.MeasureSpec.makeMeasureSpec(2340, View.MeasureSpec.EXACTLY)
-                )
-                wv.layout(0, 0, 1080, 2340)
-            }
-            wv.loadUrl(url)
-            if (isBackgroundAgentRead && tab.boundTaskId != null && tab.boundPageId != null) {
-                awaitSpaReadinessAndSealAgentSnapshot(tab)
-            }
+            loadUrlInWebViewDirect(tab, url, isBackgroundAgentRead)
+        }
+    }
+
+    private fun loadUrlInWebViewDirect(
+        tab: BrowserTabItem,
+        url: String,
+        isBackgroundAgentRead: Boolean
+    ) {
+        val wv = ensureWebViewCreated(tab)
+        if (tab.plane == TabPlane.AGENT && wv.parent == null) {
+            // Offscreen standard mobile viewport (1080x2340) so responsive layout & lazy-load compute cleanly!
+            wv.measure(
+                View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(2340, View.MeasureSpec.EXACTLY)
+            )
+            wv.layout(0, 0, 1080, 2340)
+        }
+        wv.loadUrl(url)
+        if (isBackgroundAgentRead && tab.boundTaskId != null && tab.boundPageId != null) {
+            awaitSpaReadinessAndSealAgentSnapshot(tab)
         }
     }
 
@@ -441,6 +648,10 @@ class BrowserTabPool(
         snapshotId: String = "snap_${System.currentTimeMillis()}",
         expectedUrl: String? = null
     ): LReadSnapshot? {
+        tab.pdfState?.let { pdf ->
+            if (expectedUrl != null && pdf.sourceUrl != expectedUrl && tab.url != expectedUrl) return null
+            return pdf.snapshot.copy(snapshotId = snapshotId)
+        }
         val rawJson = evaluateJs(tab, BrowserDocumentScripts.buildExtractLReadSnapshotScript())
         if (rawJson.isBlank()) return null
         return runCatching {
@@ -611,6 +822,7 @@ class BrowserTabPool(
     }
 
     suspend fun wakeTabForCapture(tab: BrowserTabItem, timeoutMs: Long = 10_000L): Boolean {
+        if (tab.pdfState != null) return true
         if (tab.webView == null) {
             if (!tab.url.startsWith("http")) return false
             val started = runCatching {
@@ -772,7 +984,14 @@ class BrowserTabPool(
                 override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                     val rawTarget = request?.url?.toString().orEmpty()
                     return when (val v = runtime.adAndSchemeGuard.evaluateNavigationScheme(rawTarget)) {
-                        is NavigationSchemeVerdict.AllowInBrowser -> false
+                        is NavigationSchemeVerdict.AllowInBrowser -> {
+                            if (request?.isForMainFrame != false && PdfDocumentEngine.isLikelyPdfUrl(rawTarget)) {
+                                openPdfInTab(tab, rawTarget)
+                                true
+                            } else {
+                                false
+                            }
+                        }
                         is NavigationSchemeVerdict.BlockAppHijack -> {
                             tab.blockedAppHijack = BlockedHijackPrompt(v.scheme, v.appDisplayName, v.rawUrl)
                             true
@@ -793,6 +1012,8 @@ class BrowserTabPool(
                     tab.documentId = java.util.UUID.randomUUID().toString()
                     tab.isLoading = true
                     tab.selectedText = ""
+                    tab.pdfState = null
+                    tab.isPdfLoading = false
                     runtime.bilingualTranslator.cancelForTab(tab)
                     if (!url.isNullOrBlank()) {
                         tab.url = url
@@ -937,9 +1158,15 @@ class BrowserTabPool(
                 }
             }
 
-            // P1-5 & B0: Self-governed proxy-aware downloader
-            setDownloadListener { dlUrl, _, _, _, _ ->
-                downloadUrlControlled(dlUrl)
+            // P1-5 & B0: Self-governed proxy-aware downloader & native PDF interception
+            setDownloadListener { dlUrl, _, _, mimeType, _ ->
+                if (mimeType.equals("application/pdf", ignoreCase = true) ||
+                    PdfDocumentEngine.isLikelyPdfUrl(dlUrl)
+                ) {
+                    openPdfInTab(tab, dlUrl)
+                } else {
+                    downloadUrlControlled(dlUrl)
+                }
             }
         }
 
