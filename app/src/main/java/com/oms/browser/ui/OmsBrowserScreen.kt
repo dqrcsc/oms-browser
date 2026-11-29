@@ -540,6 +540,9 @@ fun OmsBrowserScreen(
                         activeTab.readerModeActive && activeTab.readerSnapshot != null -> {
                             ReaderModeViewport(
                                 snapshot = activeTab.readerSnapshot!!,
+                                bilingualActive = activeTab.bilingualActive,
+                                bilingualTranslations = activeTab.bilingualTranslations,
+                                onToggleBilingual = { runtime.bilingualTranslator.toggleForTab(activeTab) },
                                 onExitReader = { activeTab.readerModeActive = false }
                             )
                         }
@@ -736,6 +739,61 @@ fun OmsBrowserScreen(
                                 contentColor = palette.textTertiary,
                                 onClick = { activeTab.resultDigestDismissed = true }
                             )
+                        }
+                    }
+                }
+
+                // Subtle Immersive Bilingual Translation Status Pill / Toggle
+                if (activeTab != null &&
+                    activeTab.url.isNotBlank() &&
+                    (activeTab.bilingualActive || activeTab.bilingualStatusText.isNotBlank()) &&
+                    activeTab.selectedText.isBlank() &&
+                    !showFindBar
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(palette.accentSoft)
+                            .border(0.5.dp, palette.accent.copy(alpha = 0.35f))
+                            .padding(horizontal = 12.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                BrowserIcons.Translate,
+                                contentDescription = null,
+                                tint = palette.accent,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = activeTab.bilingualStatusText.ifBlank { "双语对照已开启" },
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = palette.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            TextButton(
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                onClick = { runtime.bilingualTranslator.clearForTab(activeTab) }
+                            ) {
+                                Text(
+                                    text = "切回原文",
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.accent
+                                )
+                            }
                         }
                     }
                 }
@@ -2057,7 +2115,13 @@ private fun FindInPageBar(
 }
 
 @Composable
-private fun ReaderModeViewport(snapshot: LReadSnapshot, onExitReader: () -> Unit) {
+private fun ReaderModeViewport(
+    snapshot: LReadSnapshot,
+    bilingualActive: Boolean = false,
+    bilingualTranslations: Map<String, String> = emptyMap(),
+    onToggleBilingual: () -> Unit = {},
+    onExitReader: () -> Unit
+) {
     val palette = BrowserTheme.colors
     var fontScale by remember { mutableFloatStateOf(1.0f) }
     val tablesByAnchor = remember(snapshot) { snapshot.tables.associateBy { it.anchorId } }
@@ -2081,6 +2145,13 @@ private fun ReaderModeViewport(snapshot: LReadSnapshot, onExitReader: () -> Unit
                     Text("素笺清爽阅读", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = palette.accent)
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    BrowserSecondaryButton(
+                        label = if (bilingualActive) "原文" else "双语",
+                        icon = BrowserIcons.Translate,
+                        contentColor = if (bilingualActive) palette.accent else palette.textPrimary,
+                        height = 30.dp,
+                        onClick = onToggleBilingual
+                    )
                     BrowserSecondaryButton(label = "A-", height = 30.dp, onClick = { fontScale = (fontScale - 0.1f).coerceAtLeast(0.85f) })
                     BrowserSecondaryButton(label = "A+", height = 30.dp, onClick = { fontScale = (fontScale + 0.1f).coerceAtMost(1.4f) })
                     BrowserSecondaryButton(label = "退出阅读", height = 30.dp, onClick = onExitReader)
@@ -2119,14 +2190,39 @@ private fun ReaderModeViewport(snapshot: LReadSnapshot, onExitReader: () -> Unit
                     "h3" -> 16f
                     else -> 15.5f
                 } * fontScale
-                Text(
-                    text = blk.plainText,
-                    fontSize = baseSp.sp,
-                    lineHeight = (baseSp * 1.68f).sp,
-                    fontWeight = if (blk.tag.startsWith("h")) FontWeight.SemiBold else FontWeight.Normal,
-                    fontFamily = if (blk.tag == "pre") FontFamily.Monospace else FontFamily.Default,
-                    color = palette.textPrimary
-                )
+                val translated = if (bilingualActive) bilingualTranslations[blk.anchorId] else null
+                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Text(
+                        text = blk.plainText,
+                        fontSize = baseSp.sp,
+                        lineHeight = (baseSp * 1.68f).sp,
+                        fontWeight = if (blk.tag.startsWith("h")) FontWeight.SemiBold else FontWeight.Normal,
+                        fontFamily = if (blk.tag == "pre") FontFamily.Monospace else FontFamily.Default,
+                        color = palette.textPrimary
+                    )
+                    if (!translated.isNullOrBlank()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 2.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .width(2.5.dp)
+                                    .height(18.dp)
+                                    .padding(top = 3.dp)
+                                    .background(Color(0xFF0F766E), RoundedCornerShape(2.dp))
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = translated,
+                                fontSize = (baseSp * 0.94f).sp,
+                                lineHeight = (baseSp * 1.6f).sp,
+                                color = palette.textSecondary
+                            )
+                        }
+                    }
+                }
             }
         }
     }

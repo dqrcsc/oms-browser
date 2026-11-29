@@ -237,4 +237,31 @@ class PageEngineTest {
         assertFalse("Table cell highlight must not call window.getSelection()", cellHighlight.contains("window.getSelection"))
         assertFalse("Table cell highlight must not call addRange", cellHighlight.contains("addRange"))
     }
+
+    @Test
+    fun `M2-2 bilingual translation scripts use data-oms-tr and L-Read snapshot excludes injected translations`() {
+        val lReadScript = BrowserDocumentScripts.buildExtractLReadSnapshotScript()
+        assertTrue(
+            "L-Read snapshot script must skip [data-oms-tr=\"1\"] elements",
+            lReadScript.contains("[data-oms-tr=\"1\"]")
+        )
+        assertTrue(
+            "L-Read snapshot script must strip [data-oms-tr=\"1\"] children when reading text",
+            lReadScript.contains("cloneNode") && lReadScript.contains("querySelectorAll('[data-oms-tr=\"1\"]')")
+        )
+
+        val collectScript = BrowserDocumentScripts.buildCollectTranslatableBlocksScript()
+        assertTrue("Collect script must tag/read data-oms-block-id", collectScript.contains("data-oms-block-id"))
+        assertTrue("Collect script must exclude [data-oms-tr=\"1\"]", collectScript.contains("data-oms-tr=\"1\""))
+        assertTrue("Collect script must prioritize elements near/below viewport", collectScript.contains("-200"))
+
+        val applyScript = BrowserDocumentScripts.buildApplyBlockTranslationsScript("[]")
+        assertTrue("Apply script must inject __oms_tr_style", applyScript.contains("__oms_tr_style"))
+        assertTrue("Apply script must create oms-tr with data-oms-tr=\"1\"", applyScript.contains("oms-tr") && applyScript.contains("data-oms-tr"))
+        assertTrue("Apply script must target data-oms-block-id", applyScript.contains("data-oms-block-id"))
+
+        val clearScript = BrowserDocumentScripts.buildClearBlockTranslationsScript()
+        assertTrue("Clear script must remove oms-tr[data-oms-tr=\"1\"]", clearScript.contains("data-oms-tr=\"1\""))
+        assertTrue("Clear script must remove __oms_tr_style", clearScript.contains("__oms_tr_style"))
+    }
 }

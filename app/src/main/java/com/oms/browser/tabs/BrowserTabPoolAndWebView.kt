@@ -108,6 +108,9 @@ class BrowserTabItem(
     var progress by mutableIntStateOf(0)
     var isLoading by mutableStateOf(false)
     var readerModeActive by mutableStateOf(false)
+    var bilingualActive by mutableStateOf(false)
+    var bilingualStatusText by mutableStateOf("")
+    var bilingualTranslations by mutableStateOf<Map<String, String>>(emptyMap())
     var desktopMode by mutableStateOf(false)
     var selectedText by mutableStateOf("")
     var selectedBlockAnchor by mutableStateOf("")
@@ -239,6 +242,7 @@ class BrowserTabPool(
         val idx = tabs.indexOfFirst { it.tabId == tabId }
         if (idx < 0) return
         val removed = tabs.removeAt(idx)
+        runtime.bilingualTranslator.cancelForTab(removed)
         removed.webView?.let { wv ->
             runCatching {
                 wv.stopLoading()
@@ -321,6 +325,7 @@ class BrowserTabPool(
             tab.pendingRestoreScrollY = 0
         }
         tab.readerModeActive = false
+        runtime.bilingualTranslator.cancelForTab(tab)
         tab.loadError = null
         tab.blockedAppHijack = null
         tab.aiSearchSummaryBadge = badge
@@ -788,6 +793,7 @@ class BrowserTabPool(
                     tab.documentId = java.util.UUID.randomUUID().toString()
                     tab.isLoading = true
                     tab.selectedText = ""
+                    runtime.bilingualTranslator.cancelForTab(tab)
                     if (!url.isNullOrBlank()) {
                         tab.url = url
                         tab.observedPageHosts.clear()
@@ -804,6 +810,7 @@ class BrowserTabPool(
                         tab.url = url
                         tab.documentId = java.util.UUID.randomUUID().toString()
                         tab.selectedText = ""
+                        runtime.bilingualTranslator.clearForTab(tab)
                     }
                 }
 

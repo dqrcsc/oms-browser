@@ -334,7 +334,19 @@ object BrowserDocumentScripts {
     // Both snapshot coordinates and live highlights use this logical grid. Its slots retain
     // DOM cell references so a span resolves to the original element, including on later rows.
     private val tableGridScript = """
-        function cellText(cell) { return cell ? (cell.innerText || '').replace(/\s+/g, ' ').trim() : ''; }
+        function cellText(cell) {
+          if (!cell) return '';
+          var src = cell;
+          if (cell.querySelector && cell.querySelector('[data-oms-tr="1"]')) {
+            var clone = cell.cloneNode(true);
+            var trs = clone.querySelectorAll('[data-oms-tr="1"]');
+            for (var t = 0; t < trs.length; t++) {
+              if (trs[t].parentNode) trs[t].parentNode.removeChild(trs[t]);
+            }
+            src = clone;
+          }
+          return (src.innerText || src.textContent || '').replace(/\s+/g, ' ').trim();
+        }
         function tableGrid(table) {
           var rows = [], paths = [], labels = [], ends = [], owners = [];
           var group = null, startedBody = false, rowLimited = false, columnLimited = false;
@@ -387,9 +399,24 @@ object BrowserDocumentScripts {
           var root = document.querySelector('article, main, [role="main"], #js_content, .post-content, .article-content') || document.body;
           if (!root) return JSON.stringify({ error: 'NO_BODY' });
 
+          function extractCleanText(node, preserveLines) {
+            if (!node) return '';
+            var src = node;
+            if (node.querySelector && node.querySelector('[data-oms-tr="1"]')) {
+              var clone = node.cloneNode(true);
+              var trNodes = clone.querySelectorAll('[data-oms-tr="1"]');
+              for (var t = 0; t < trNodes.length; t++) {
+                if (trNodes[t].parentNode) trNodes[t].parentNode.removeChild(trNodes[t]);
+              }
+              src = clone;
+            }
+            var raw = (src.innerText || src.textContent || '');
+            return preserveLines ? raw.trim() : raw.replace(/\s+/g, ' ').trim();
+          }
+
           // Detect obvious login wall
           var pwInputs = document.querySelectorAll('input[type="password"]');
-          var bodyText = (document.body.innerText || '').replace(/\s+/g, ' ').trim();
+          var bodyText = extractCleanText(document.body, false);
           var isLoginWall = pwInputs.length > 0 && bodyText.length < 1200;
 
           $tableGridScript
@@ -401,11 +428,11 @@ object BrowserDocumentScripts {
 
           for (var i = 0; i < blockEls.length && blocks.length < 600; i++) {
             var el = blockEls[i];
-            if (el.closest('[data-oms-hidden="1"], nav, footer, header, aside')) continue;
+            if (el.closest('[data-oms-hidden="1"], [data-oms-tr="1"], nav, footer, header, aside')) continue;
             var tag = el.tagName.toLowerCase();
             if (tag !== 'table' && el.closest('table')) continue;
 
-            var rawText = (el.innerText || '').replace(/\s+/g, ' ').trim();
+            var rawText = extractCleanText(el, false);
             if (!rawText && tag !== 'table') continue;
 
             seq++;
@@ -420,7 +447,7 @@ object BrowserDocumentScripts {
               rowLimited = rowLimited || layout.rowLimited;
               columnLimited = columnLimited || layout.columnLimited;
               var capEl = el.querySelector('caption');
-              var cap = capEl ? (capEl.innerText || '').trim() : '';
+              var cap = capEl ? extractCleanText(capEl, false) : '';
               tables.push({ anchorId: anchor, caption: cap, headers: layout.headers, rowHeaderColumns: layout.labels,
                 rows: layout.rows.map(function(row) { return row.map(cellText); }) });
               blocks.push({ anchorId: anchor, tag: 'table', plainText: rawText, markdown: '[表格 ' + anchor + '] ' + cap + ' ' + rawText.slice(0, 240) });
@@ -431,7 +458,7 @@ object BrowserDocumentScripts {
               else if (tag === 'h3' || tag === 'h4') md = '### ' + rawText;
               else if (tag === 'li') md = '- ' + rawText;
               else if (tag === 'blockquote') md = '> ' + rawText;
-              else if (tag === 'pre') md = '```\n' + (el.innerText || '').trim() + '\n```';
+              else if (tag === 'pre') md = '```\n' + extractCleanText(el, true) + '\n```';
               blocks.push({ anchorId: anchor, tag: tag, plainText: rawText, markdown: md });
             }
           }
@@ -444,8 +471,9 @@ object BrowserDocumentScripts {
           var aTags = root.querySelectorAll('a[href]');
           for (var k = 0; k < aTags.length && links.length < 120; k++) {
             var a = aTags[k];
+            if (a.closest('[data-oms-hidden="1"], [data-oms-tr="1"]')) continue;
             var href = a.href || '';
-            var lt = (a.innerText || '').replace(/\s+/g, ' ').trim();
+            var lt = extractCleanText(a, false);
             if (!href.startsWith('http') || !lt) continue;
             var blk = a.closest('[data-oms-block-id]');
             links.push({ text: lt.slice(0, 80), href: href, blockAnchor: blk ? blk.getAttribute('data-oms-block-id') : '' });
@@ -465,6 +493,153 @@ object BrowserDocumentScripts {
             tables: tables,
             links: links
           });
+        })();
+    """.trimIndent()
+
+    /**
+     * Collects eligible visible prose blocks (`h1..h4, p, li, blockquote, figcaption`) for
+     * immersive bilingual translation, tagging missing `data-oms-block-id` anchors and
+     * prioritizing blocks near/below the current viewport (`rect.bottom >= -200`).
+     */
+    fun buildCollectTranslatableBlocksScript(maxBlocks: Int = 60): String = """
+        (function() {
+          var root = document.querySelector('article, main, [role="main"], #js_content, .post-content, .article-content') || document.body;
+          if (!root) return '[]';
+
+          var maxSeq = window.__omsBlockSeq || 0;
+          var tagged = document.querySelectorAll('[data-oms-block-id]');
+          for (var e = 0; e < tagged.length; e++) {
+            var existingId = tagged[e].getAttribute('data-oms-block-id') || '';
+            var m = /^b(\d+)$/.exec(existingId);
+            if (m) {
+              var n = parseInt(m[1], 10);
+              if (n > maxSeq) maxSeq = n;
+            }
+          }
+
+          function cleanBlockText(el) {
+            var src = el;
+            if (el.querySelector && el.querySelector('[data-oms-tr="1"]')) {
+              var clone = el.cloneNode(true);
+              var trs = clone.querySelectorAll('[data-oms-tr="1"]');
+              for (var t = 0; t < trs.length; t++) {
+                if (trs[t].parentNode) trs[t].parentNode.removeChild(trs[t]);
+              }
+              src = clone;
+            }
+            return (src.innerText || src.textContent || '').replace(/\s+/g, ' ').trim();
+          }
+
+          var candidates = root.querySelectorAll('h1, h2, h3, h4, p, li, blockquote, figcaption');
+          var nearOrBelow = [];
+          var above = [];
+          var seenAnchors = Object.create(null);
+
+          for (var i = 0; i < candidates.length; i++) {
+            var el = candidates[i];
+            if (el.closest('pre, code, nav, header, footer, [data-oms-hidden="1"], [data-oms-tr="1"]')) continue;
+            var tag = el.tagName.toLowerCase();
+            if ((tag === 'li' || tag === 'blockquote') && el.querySelector('p')) continue;
+            var style = window.getComputedStyle ? window.getComputedStyle(el) : null;
+            if (style && (style.display === 'none' || style.visibility === 'hidden')) continue;
+            var rect = el.getBoundingClientRect ? el.getBoundingClientRect() : { width: 1, height: 1, bottom: 0 };
+            if (rect.width < 10 || rect.height < 8) continue;
+
+            var text = cleanBlockText(el);
+            if (!text || text.length < 12) continue;
+
+            var anchor = el.getAttribute('data-oms-block-id');
+            if (!anchor) {
+              maxSeq++;
+              anchor = 'b' + String(maxSeq).padStart(3, '0');
+              el.setAttribute('data-oms-block-id', anchor);
+            }
+            if (seenAnchors[anchor]) continue;
+            seenAnchors[anchor] = true;
+
+            var item = { anchorId: anchor, text: text.slice(0, 2000) };
+            if (rect.bottom >= -200) {
+              nearOrBelow.push(item);
+            } else {
+              above.push(item);
+            }
+          }
+
+          window.__omsBlockSeq = maxSeq;
+          var limit = ${maxBlocks.coerceIn(1, 200)};
+          return JSON.stringify(nearOrBelow.concat(above).slice(0, limit));
+        })();
+    """.trimIndent()
+
+    /**
+     * Non-destructively injects or updates `<oms-tr data-oms-tr="1">` nodes inside matching
+     * `[data-oms-block-id="..."]` elements without mutating original page text nodes.
+     */
+    fun buildApplyBlockTranslationsScript(entriesJson: String): String = """
+        (function() {
+          var entries = $entriesJson;
+          if (!Array.isArray(entries) || entries.length === 0) return '0';
+
+          if (!document.getElementById('__oms_tr_style')) {
+            var st = document.createElement('style');
+            st.id = '__oms_tr_style';
+            st.textContent = 'oms-tr[data-oms-tr="1"] {' +
+              ' display: block !important;' +
+              ' margin-top: 4px !important;' +
+              ' margin-bottom: 2px !important;' +
+              ' padding: 2px 0 2px 9px !important;' +
+              ' border-left: 2.5px solid #0F766E !important;' +
+              ' color: inherit !important;' +
+              ' opacity: 0.84 !important;' +
+              ' font-size: 0.94em !important;' +
+              ' font-weight: 400 !important;' +
+              ' line-height: 1.6 !important;' +
+              ' word-break: break-word !important;' +
+              '}';
+            (document.head || document.documentElement).appendChild(st);
+          }
+
+          var applied = 0;
+          for (var i = 0; i < entries.length; i++) {
+            var item = entries[i];
+            if (!item || !item.anchorId || !item.text) continue;
+            var safeId = String(item.anchorId).replace(/["\\]/g, '');
+            var host = document.querySelector('[data-oms-block-id="' + safeId + '"]');
+            if (!host) continue;
+
+            var tr = null;
+            for (var c = 0; c < host.children.length; c++) {
+              var ch = host.children[c];
+              if (ch.tagName && ch.tagName.toLowerCase() === 'oms-tr' && ch.getAttribute('data-oms-tr') === '1') {
+                tr = ch;
+                break;
+              }
+            }
+            if (!tr) {
+              tr = document.createElement('oms-tr');
+              tr.setAttribute('data-oms-tr', '1');
+              tr.setAttribute('translate', 'no');
+              host.appendChild(tr);
+            }
+            tr.textContent = String(item.text);
+            applied++;
+          }
+          return String(applied);
+        })();
+    """.trimIndent()
+
+    /**
+     * Cleanly removes all injected `<oms-tr data-oms-tr="1">` translation nodes and stylesheet.
+     */
+    fun buildClearBlockTranslationsScript(): String = """
+        (function() {
+          var nodes = document.querySelectorAll('oms-tr[data-oms-tr="1"]');
+          for (var i = 0; i < nodes.length; i++) {
+            if (nodes[i].parentNode) nodes[i].parentNode.removeChild(nodes[i]);
+          }
+          var st = document.getElementById('__oms_tr_style');
+          if (st && st.parentNode) st.parentNode.removeChild(st);
+          return String(nodes.length);
         })();
     """.trimIndent()
 

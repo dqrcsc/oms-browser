@@ -1036,6 +1036,73 @@ fun QuickMenuAndThemeSheet(
             }
         }
 
+        // 1-Tap Immersive Block-Level Bilingual Translation Bar
+        if (activeTab != null && activeTab.url.isNotBlank()) {
+            val isBilingualOn = activeTab.bilingualActive
+            BrowserSurfaceCard(
+                cornerRadius = 15.dp,
+                containerColor = if (isBilingualOn) palette.accentSoft else palette.cardSurface,
+                borderColor = if (isBilingualOn) palette.accent.copy(alpha = 0.6f) else palette.hairline,
+                contentPadding = PaddingValues(horizontal = 13.dp, vertical = 11.dp),
+                onClick = {
+                    runtime.bilingualTranslator.toggleForTab(activeTab)
+                    onDismiss()
+                }
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            BrowserIcons.Translate,
+                            contentDescription = "双语对照",
+                            tint = if (isBilingualOn) palette.accent else palette.textPrimary,
+                            modifier = Modifier.size(19.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "双语对照",
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (isBilingualOn) palette.accent else palette.textPrimary
+                            )
+                            Text(
+                                text = when {
+                                    activeTab.bilingualStatusText.isNotBlank() -> activeTab.bilingualStatusText
+                                    isBilingualOn -> "沉浸式段落双语已开启 · 点击切回原文"
+                                    else -> "保留原文逐段对照 · 本地 SQLite 缓存秒开"
+                                },
+                                fontSize = 11.5.sp,
+                                color = palette.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (isBilingualOn) palette.accent else palette.subtleSurface)
+                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            text = if (isBilingualOn) "已开启" else "一键翻译",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (isBilingualOn) Color.White else palette.accent
+                        )
+                    }
+                }
+            }
+        }
+
         // 2x4 Tactile Action Grid
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {

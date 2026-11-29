@@ -616,4 +616,19 @@ object BrowserIcons {
             }
         }
     }
+
+    val Translate: ImageVector by lazy {
+        strokeIcon("Translate") {
+            linePath {
+                // Left Chinese-style character stroke (`文`)
+                moveTo(3.5f, 6.2f); horizontalLineTo(12.5f)
+                moveTo(8f, 3.8f); verticalLineTo(6.2f)
+                moveTo(10.8f, 6.2f); curveTo(9.8f, 10.2f, 7.4f, 13.2f, 4.2f, 15.2f)
+                moveTo(5.8f, 8.8f); curveTo(7.2f, 11.2f, 9.2f, 13.2f, 11.6f, 14.8f)
+                // Right Latin `A`
+                moveTo(13.2f, 19.8f); lineTo(16.8f, 10.5f); lineTo(20.4f, 19.8f)
+                moveTo(14.5f, 16.8f); horizontalLineTo(19.1f)
+            }
+        }
+    }
 }
