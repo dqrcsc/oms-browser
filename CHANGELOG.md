@@ -1,5 +1,32 @@
 # Changelog
 
+## [1.0.0] - 2026-11-29
+
+### 里程碑 M3：L2/L3 可执行 Web Agent、快照重访 Diff 与 1.0 主力浏览器闭环
+- **真实 WebView L2/L3 执行引擎与单次域名授权控制面 (`BrowserExploreController` + `BrowserAgentService`)**：
+  - 升级 `L-Interact` 提取脚本穿透开放 Shadow DOM 与同源 `iframe`，新增 React/Vue 受控组件兼容的 `CLICK` / `FILL` / `SELECT` / `SCROLL` 执行脚本，并新增 CAPTCHA / 登录墙自动检测与暂停护栏（绝不绕过人机校验）；
+  - 遵循「按任务单次授权域名范围」（步数上限 ≤ 15、时长 ≤ 15 分钟），桌面或手机发起探索后在后台「✦ 青简协作」离屏标签静默运行；命中 L3 敏感操作时自动暂停，在原页高亮目标字段并弹出底部「本人拍板确认条」；
+  - 统一收口 `BrowserSnapshotProvider` 的 `openFile` / `query` 任务与撤回授权校验，杜绝越权读取已撤回快照。
+- **双仓桌面 MCP 工具族扩展 (`one_more_step`)**：保留 `--browser-verify-only` 严格隔离 `phone_browser_verify`，完整模式下新增 `phone_browser_explore`、`phone_browser_handoff`（Mac 推送链接到手机打开）与 `phone_browser_download_to_mac`（手机按站代理下载直推 Mac Inbox），配套新增 `mac.inbox.push_file` 安全接收器。
+- **结构化快照重访 Diff (`SnapshotDiffEngine` + `SnapshotMonitorManager`)**：支持在 SQLite (`saved_snapshots`) 保存页面 `L-Read` 基线快照，随时重访对比正文增删与表格行列数值变动，高亮展示并一键存入 Vault。
+- **1.0 日常主力浏览器完整拼图**：新增**无痕/隐私标签组**（不落历史/状态/无感采集）、**下载管理器**（本地打开 PDF / 分享 / 一键推往 Mac Inbox）、首页快捷站点自由增删、书签搜索/重命名/删除与历史清空、关闭标签 5 秒撤销条、底栏地址胶囊左右横滑快切标签，以及按域名精准清除 Cookie 与站点存储。
+
+## [0.8.0] - 2026-11-29
+
+### 里程碑 M2：页内原生 AI 阅读、多模态感知与静默 Vault 双向记忆
+- **沉浸式块级双语对照翻译 (`BilingualTranslationManager`)**：复用 `data-oms-block-id` 预打块与 SQLite `translation_cache`，视口优先分批流式回填 `<oms-tr>` 译文，支持原页与阅读模式一键切换，且严格不污染 `L-Read` 快照。
+- **受按站代理保护的原生 PDF 阅读器 (`PdfDocumentEngine` + `PdfReaderViewport`)**：拦截 `.pdf` 与 `arxiv.org/pdf/*` 链接经 `STRICT_PER_HOST` 网关拉取，结合平台 `PdfRenderer` 高清缩放渲染与纯 Kotlin 流/`FlateDecode` 文本提取（`p001..pNNN` 锚点），无缝打通伴读对话、多标签查证与入库 Vault。
+- **长按网页图片多模态识图 / 提表**：按站代理下载并压缩至 ≤ 1280px WebP，调用 Gemini 4 / OpenAI Vision 输出结构化图表解读与 Markdown 数据表，支持追问、复制与存入知识库。
+- **无感沉淀 v2 + 静默 IPC 入库回执 + FTS5 浏览器记忆与 Vault 双向感知**：升级停留采集为「前台活跃 + 滚动/视频互动」双门禁，修复 YouTube SPA 切集字幕并补齐 B 站元数据/字幕；过审优先经 `OmsHostBridgeClient → mac.vault.deposit` 静默落盘并显示真实 Vault 路径回执（离线排队重连静默补传）；`✦` 记忆页开放 SQLite FTS5 全文搜索与被动「Vault 相关记忆」（`mac.vault.search_related`）浮现。
+
+## [0.6.0] - 2026-11-29
+
+### 里程碑 M1：双仓宿主桥、Mac Chrome 同步打开、SQLite 底座与流式多轮伴读
+- **手机链接投递至 Mac Chrome 同步打开 (`OmsHostBridgeService` + `MacChromeHandoffManager` + `MacChromeHandoffController`)**：通过同签名后台 `Messenger` 零抢屏连通 Mac `omsd`，支持在线立即在 Mac Chrome 新标签打开（置前 / 后台静默标签切换），Mac 离线或休眠时自动写入 SQLite 队列并在重连后触发 macOS 通知由用户一键打开；覆盖 `⋯` 菜单、长按链接与标签网格单页/批量投递。
+- **本地 SQLite + FTS5 统一数据库 (`OmsBrowserDb`)**：替代主线程 `SharedPreferences` 与 MB 级单文件 JSON，无损迁移存量数据，全面离主线程异步读写。
+- **统一「素笺」多标签查证工作台与页面引擎修复**：合并旧双页查证与新多标签查证，解除全局单任务 `busy` 锁实现多任务并发与历史回看，补齐冷启动标签唤醒、缺页登录增量续读与 Markdown/Vault 一键导出；表格回跳改用 `CSS.highlights` + 轮廓脉冲杜绝误触底部选字条；`MutationObserver` 增加 150ms 节流；新增 `doUpdateVisitedHistory` 同步 SPA `documentId` 与真实系统/桌面 UA 持久化。
+- **流式多轮伴读对话 (`CompanionChatPanel` + `MarkdownAndCitationsView`)**：接入 Gemini / OpenAI SSE 实时流式输出与可点击 `[#b003]` 原文引文胶囊回跳，严格落实 `ON_DEVICE` 零云端外发隔离。
+
 ## [0.5.1] - 2026-11-28
 
 ### 模型升级与改进 (Enhancements)
