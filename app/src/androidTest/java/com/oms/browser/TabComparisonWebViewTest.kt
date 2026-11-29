@@ -98,7 +98,8 @@ class TabComparisonWebViewTest : ActivityInstrumentationTestCase2<MainActivity>(
                 clickLabel("B · 13　查看原文")
                 withTimeout(5000) { while (pool.activeTabId != b.tabId) delay(50) }
                 assertEquals(b.tabId, pool.activeTabId)
-                assertEquals("13", pool.evaluateJs(b, "window.getSelection().toString()"))
+                assertEquals("13", pool.evaluateJs(b, "window.__omsLastHighlightedCellText || ''"))
+                assertEquals("", pool.evaluateJs(b, "window.getSelection().toString()"))
                 clickLabel("返回结论")
                 assertEquals(task.finalAnswer!!.answerId, compare.task?.finalAnswer?.answerId)
                 pool.evaluateJs(b, "document.getElementById('value').textContent='14'")

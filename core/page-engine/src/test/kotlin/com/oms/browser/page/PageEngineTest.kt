@@ -219,4 +219,22 @@ class PageEngineTest {
         assertTrue(submitBtn.isSensitiveL3Action)
         assertTrue(payBtn.isSensitiveL3Action)
     }
+
+    @Test
+    fun `bootstrap script throttles cosmetic MutationObserver and table cell highlight uses CSS highlights without mutating selection`() {
+        val bootstrap = BrowserDocumentScripts.buildDocumentStartBootstrapScript()
+        assertTrue("Expected MutationObserver cosmetic clean throttle timer", bootstrap.contains("cleanTimer"))
+        assertTrue("Expected 150ms throttle window for cosmetic clean", bootstrap.contains("150"))
+        assertFalse(
+            "MutationObserver should not invoke applyCosmeticClean() synchronously on every mutation",
+            bootstrap.contains("if (window.__omsCosmeticEnabled) applyCosmeticClean();")
+        )
+
+        val cellHighlight = BrowserDocumentScripts.buildHighlightTableCellScript("{}")
+        assertTrue("Table cell highlight should use CSS.highlights", cellHighlight.contains("CSS.highlights"))
+        assertTrue("Table cell highlight should mark cell with data-oms-cell-hl", cellHighlight.contains("data-oms-cell-hl"))
+        assertTrue("Table cell highlight should record __omsLastHighlightedCellText", cellHighlight.contains("__omsLastHighlightedCellText"))
+        assertFalse("Table cell highlight must not call window.getSelection()", cellHighlight.contains("window.getSelection"))
+        assertFalse("Table cell highlight must not call addRange", cellHighlight.contains("addRange"))
+    }
 }

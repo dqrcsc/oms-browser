@@ -139,6 +139,11 @@ class BrowserTabPool(
     private val appContext: Context,
     private val runtime: BrowserRuntimeHub
 ) {
+    companion object {
+        const val DESKTOP_CHROME_USER_AGENT =
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    }
+
     val tabs = mutableStateListOf<BrowserTabItem>()
     var activeTabId by mutableStateOf<String?>(null)
     var fullscreenCustomView by mutableStateOf<View?>(null)
@@ -587,6 +592,56 @@ class BrowserTabPool(
         }
     }
 
+    fun applyUserAgentMode(tab: BrowserTabItem) {
+        val settings = tab.webView?.settings ?: return
+        settings.useWideViewPort = true
+        settings.loadWithOverviewMode = true
+        settings.userAgentString = if (tab.desktopMode) {
+            DESKTOP_CHROME_USER_AGENT
+        } else {
+            UaAndUrlSanitizer.sanitizeStandardChromeUserAgent(
+                WebSettings.getDefaultUserAgent(appContext)
+            )
+        }
+    }
+
+    suspend fun wakeTabForCapture(tab: BrowserTabItem, timeoutMs: Long = 10_000L): Boolean {
+        if (tab.webView == null) {
+            if (!tab.url.startsWith("http")) return false
+            val started = runCatching {
+                withContext(Dispatchers.Main) {
+                    val wv = ensureWebViewCreated(tab)
+                    if (wv.parent == null) {
+                        wv.measure(
+                            View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
+                            View.MeasureSpec.makeMeasureSpec(2340, View.MeasureSpec.EXACTLY)
+                        )
+                        wv.layout(0, 0, 1080, 2340)
+                    }
+                    tab.loadError = null
+                    tab.isLoading = true
+                    tab.progress = 0
+                    loadTabUrlWhenGateReady(tab, tab.url)
+                }
+                true
+            }.getOrDefault(false)
+            if (!started) return false
+        } else if (!tab.isLoading) {
+            return tab.loadError == null
+        }
+
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (tab.loadError != null) return false
+            if (!tab.isLoading && tab.progress >= 90) {
+                delay(200L)
+                return tab.loadError == null
+            }
+            delay(150L)
+        }
+        return !tab.isLoading && tab.progress >= 90 && tab.loadError == null
+    }
+
     @SuppressLint("SetJavaScriptEnabled", "RequiresFeature")
     fun ensureWebViewCreated(tab: BrowserTabItem): TouchUnimpededWebView {
         tab.webView?.let { return it }
@@ -609,9 +664,6 @@ class BrowserTabPool(
                 javaScriptCanOpenWindowsAutomatically = true
                 allowFileAccess = false
                 allowContentAccess = true
-                userAgentString = UaAndUrlSanitizer.sanitizeStandardChromeUserAgent(
-                    WebSettings.getDefaultUserAgent(appContext)
-                )
             }
 
             val cm = CookieManager.getInstance()
@@ -740,6 +792,18 @@ class BrowserTabPool(
                         tab.url = url
                         tab.observedPageHosts.clear()
                         Uri.parse(url).host?.let { tab.observedPageHosts.add(it.lowercase()) }
+                    }
+                }
+
+                override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                    super.doUpdateVisitedHistory(view, url, isReload)
+                    if (!url.isNullOrBlank() &&
+                        (url.startsWith("http://") || url.startsWith("https://")) &&
+                        url.substringBefore('#') != tab.url.substringBefore('#')
+                    ) {
+                        tab.url = url
+                        tab.documentId = java.util.UUID.randomUUID().toString()
+                        tab.selectedText = ""
                     }
                 }
 
@@ -873,6 +937,7 @@ class BrowserTabPool(
         }
 
         tab.webView = wv
+        applyUserAgentMode(tab)
         return wv
     }
 }

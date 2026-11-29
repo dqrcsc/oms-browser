@@ -1083,14 +1083,8 @@ fun QuickMenuAndThemeSheet(
                     onClick = {
                         activeTab?.let { tab ->
                             tab.desktopMode = !tab.desktopMode
-                            tab.webView?.settings?.useWideViewPort = true
-                            tab.webView?.settings?.loadWithOverviewMode = true
-                            val ua = if (tab.desktopMode) {
-                                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-                            } else {
-                                "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
-                            }
-                            tab.webView?.settings?.userAgentString = ua
+                            runtime.tabPool.applyUserAgentMode(tab)
+                            runtime.persistTabsState()
                             tab.webView?.reload()
                             BrowserFeedbackController.show(if (tab.desktopMode) "已切换为桌面版网页" else "已切回移动版网页")
                         }
