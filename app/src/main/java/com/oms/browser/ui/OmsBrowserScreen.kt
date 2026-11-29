@@ -163,6 +163,7 @@ fun OmsBrowserScreen(
     var externalSelection by remember { mutableStateOf<String?>(null) }
     var externalExcerpt by remember { mutableStateOf<String?>(null) }
     var showGrants by remember { mutableStateOf(false) }
+    var showExploreGrants by remember { mutableStateOf(false) }
     var showTabComparison by remember { mutableStateOf(false) }
     var showTabsSheet by remember { mutableStateOf(false) }
     var showQuickMenuSheet by remember { mutableStateOf(false) }
@@ -470,6 +471,242 @@ fun OmsBrowserScreen(
                         }
                     )
                 }
+
+                // SuJian Top Banner Card for Pending / Active L2 Explore Grants
+                val exploreCtrl = runtime.exploreController
+                var exploreNow by remember { mutableLongStateOf(System.currentTimeMillis()) }
+                LaunchedEffect(exploreCtrl.grants.values.toList()) {
+                    exploreNow = System.currentTimeMillis()
+                    for (expiry in exploreCtrl.grants.values.map { it.optLong("until", 0L) }.distinct().sorted()) {
+                        if (expiry <= exploreNow) continue
+                        kotlinx.coroutines.delay((expiry - System.currentTimeMillis()).coerceAtLeast(0) + 1)
+                        exploreNow = System.currentTimeMillis()
+                    }
+                }
+                val visibleExploreGrants = exploreCtrl.grants.values.filter {
+                    it.optLong("until", 0L) > exploreNow && exploreCtrl.phase(it) in setOf("AWAITING_APPROVAL", "ACTIVE")
+                }
+                if (visibleExploreGrants.isNotEmpty()) {
+                    val primaryExplore = visibleExploreGrants.firstOrNull { exploreCtrl.phase(it) == "AWAITING_APPROVAL" }
+                        ?: visibleExploreGrants.first()
+                    val primaryId = primaryExplore.getString("taskId")
+                    val primaryPending = exploreCtrl.phase(primaryExplore) == "AWAITING_APPROVAL"
+                    val primaryHosts = exploreCtrl.allowedHostsOf(primaryExplore).joinToString(" · ")
+                    BrowserSurfaceCard(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 5.dp),
+                        cornerRadius = 14.dp,
+                        containerColor = if (primaryPending) palette.accentSoft else palette.subtleSurface,
+                        borderColor = if (primaryPending) palette.accent.copy(alpha = 0.55f) else palette.hairline,
+                        contentPadding = PaddingValues(horizontal = 13.dp, vertical = 9.dp),
+                        onClick = { showExploreGrants = true }
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(
+                                        imageVector = BrowserIcons.Compass,
+                                        contentDescription = null,
+                                        tint = palette.accent,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Text(
+                                        text = "桌面 L2 探索 · 管理授权",
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = palette.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .background(palette.accent.copy(alpha = 0.16f), RoundedCornerShape(10.dp))
+                                        .padding(horizontal = 7.dp, vertical = 2.dp)
+                                ) {
+                                    Text(
+                                        text = if (primaryPending) {
+                                            "待确认 (${visibleExploreGrants.size})"
+                                        } else {
+                                            "${primaryExplore.optInt("stepCount", 0)}/${primaryExplore.optInt("maxSteps", 15)} 步"
+                                        },
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = palette.accent
+                                    )
+                                }
+                            }
+                            Text(
+                                text = "单次授权域名：$primaryHosts",
+                                fontSize = 11.5.sp,
+                                color = palette.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                if (primaryPending) {
+                                    BrowserPrimaryButton(
+                                        label = "批准本次域名范围",
+                                        icon = BrowserIcons.Check,
+                                        height = 32.dp,
+                                        modifier = Modifier.weight(1f),
+                                        onClick = {
+                                            val ok = exploreCtrl.approveExplore(primaryId)
+                                            BrowserFeedbackController.show(
+                                                if (ok) "已批准本次域名范围，后台探索已启动" else "授权已过期或无法启动",
+                                                if (ok) BrowserToastKind.SUCCESS else BrowserToastKind.WARNING
+                                            )
+                                        }
+                                    )
+                                    BrowserSecondaryButton(
+                                        label = "拒绝",
+                                        height = 32.dp,
+                                        contentColor = palette.danger,
+                                        onClick = {
+                                            exploreCtrl.rejectExplore(primaryId)
+                                            BrowserFeedbackController.show("已拒绝本次探索请求", BrowserToastKind.INFO)
+                                        }
+                                    )
+                                } else {
+                                    BrowserSecondaryButton(
+                                        label = "管理 (${visibleExploreGrants.size})",
+                                        height = 30.dp,
+                                        modifier = Modifier.weight(1f),
+                                        onClick = { showExploreGrants = true }
+                                    )
+                                    BrowserSecondaryButton(
+                                        label = "停止探索",
+                                        height = 30.dp,
+                                        contentColor = palette.danger,
+                                        onClick = {
+                                            exploreCtrl.stopExplore(primaryId)
+                                            BrowserFeedbackController.show("已立即停止并撤回探索授权", BrowserToastKind.INFO)
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                if (showExploreGrants) {
+                    AlertDialog(
+                        onDismissRequest = { showExploreGrants = false },
+                        containerColor = palette.sheetSurface,
+                        titleContentColor = palette.textPrimary,
+                        textContentColor = palette.textSecondary,
+                        title = {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(BrowserIcons.Compass, contentDescription = null, tint = palette.accent, modifier = Modifier.size(18.dp))
+                                Text("桌面 L2 探索 · 管理授权", fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
+                            }
+                        },
+                        text = {
+                            Column(
+                                modifier = Modifier.verticalScroll(rememberScrollState()),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                visibleExploreGrants.forEach { g ->
+                                    val id = g.getString("taskId")
+                                    val pending = exploreCtrl.phase(g) == "AWAITING_APPROVAL"
+                                    val hostsLabel = exploreCtrl.allowedHostsOf(g).joinToString(" · ")
+                                    val stepText = "${g.optInt("stepCount", 0)}/${g.optInt("maxSteps", 15)} 步 · 上限 ${(g.optLong("ttlMs", 900_000L) / 60_000L)} 分钟"
+                                    BrowserSurfaceCard(
+                                        cornerRadius = 14.dp,
+                                        containerColor = palette.cardSurface,
+                                        borderColor = if (pending) palette.accent.copy(alpha = 0.45f) else palette.hairline,
+                                        contentPadding = PaddingValues(12.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text(
+                                            text = if (pending) "等待单次域名范围批准" else "L2 后台探索运行中 ($stepText)",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = if (pending) palette.accent else palette.success
+                                        )
+                                        Spacer(Modifier.height(4.dp))
+                                        Text(
+                                            text = g.optString("question"),
+                                            fontSize = 13.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = palette.textPrimary
+                                        )
+                                        Spacer(Modifier.height(4.dp))
+                                        Text(
+                                            text = "授权域名：$hostsLabel",
+                                            fontSize = 11.5.sp,
+                                            color = palette.textSecondary
+                                        )
+                                        if (g.optString("pauseReason").isNotBlank()) {
+                                            Spacer(Modifier.height(3.dp))
+                                            Text(
+                                                text = g.optString("pauseReason"),
+                                                fontSize = 11.5.sp,
+                                                color = palette.warning
+                                            )
+                                        }
+                                        Spacer(Modifier.height(8.dp))
+                                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            if (pending) {
+                                                BrowserPrimaryButton(
+                                                    label = "批准本次域名范围",
+                                                    icon = BrowserIcons.Check,
+                                                    height = 34.dp,
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    onClick = {
+                                                        exploreCtrl.approveExplore(id)
+                                                        showExploreGrants = false
+                                                    }
+                                                )
+                                                BrowserSecondaryButton(
+                                                    label = "拒绝",
+                                                    height = 34.dp,
+                                                    contentColor = palette.danger,
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    onClick = {
+                                                        exploreCtrl.rejectExplore(id)
+                                                        showExploreGrants = false
+                                                    }
+                                                )
+                                            } else {
+                                                BrowserSecondaryButton(
+                                                    label = "停止探索",
+                                                    height = 34.dp,
+                                                    contentColor = palette.danger,
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    onClick = {
+                                                        exploreCtrl.stopExplore(id)
+                                                        showExploreGrants = false
+                                                    }
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        confirmButton = {
+                            TextButton(onClick = { showExploreGrants = false }) {
+                                Text("关闭", color = palette.accent, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    )
+                }
                 // Handoff Banner when jumping from QingJian citation verification
                 activeTab?.returnToTaskBanner?.let { banner ->
                     val resumePair = runtime.tabComparison.pendingResumeTarget
@@ -670,8 +907,79 @@ fun OmsBrowserScreen(
                     }
                 }
 
+                // Bottom L3 Sensitive Action Human Confirmation Bar
+                val pendingL3 = runtime.exploreController.pendingL3ForTab(activeTab)
+                if (pendingL3 != null) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(palette.warningSoft)
+                            .border(1.dp, palette.warning.copy(alpha = 0.65f))
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = BrowserIcons.ShieldAlert,
+                                contentDescription = null,
+                                tint = palette.warning,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "敏感操作待本人拍板：${pendingL3.label}",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.textPrimary,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "目标控件 ${pendingL3.elementId} 已在页面高亮标出，Agent 已暂停自动点击",
+                                    fontSize = 11.5.sp,
+                                    color = palette.textSecondary
+                                )
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            BrowserPrimaryButton(
+                                label = "确认执行",
+                                icon = BrowserIcons.Check,
+                                height = 34.dp,
+                                modifier = Modifier.weight(1f),
+                                onClick = {
+                                    scope.launch {
+                                        val res = runtime.exploreController.confirmL3ActionAsync(pendingL3.taskId)
+                                        val ok = res.optBoolean("ok", false)
+                                        BrowserFeedbackController.show(
+                                            if (ok) "已按本人确认执行：${pendingL3.label}" else "执行失败：${res.optString("code")}",
+                                            if (ok) BrowserToastKind.SUCCESS else BrowserToastKind.WARNING
+                                        )
+                                    }
+                                }
+                            )
+                            BrowserSecondaryButton(
+                                label = "拦截取消",
+                                height = 34.dp,
+                                contentColor = palette.danger,
+                                modifier = Modifier.weight(1f),
+                                onClick = {
+                                    runtime.exploreController.dismissL3Action(pendingL3.taskId)
+                                    BrowserFeedbackController.show("已拦截并取消该敏感操作", BrowserToastKind.INFO)
+                                }
+                            )
+                        }
+                    }
+                }
+
                 // Agent Login / Resume Handoff Bar (`P4-1`)
-                if (activeTab?.plane == TabPlane.AGENT && activeTab.boundTaskId != null && activeTab.boundPageId != null) {
+                if (pendingL3 == null && activeTab?.plane == TabPlane.AGENT && activeTab.boundTaskId != null && activeTab.boundPageId != null) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -917,7 +1225,7 @@ fun OmsBrowserScreen(
                     FloatingCapsuleBottomDock(
                         runtime = runtime,
                         activeTab = activeTab,
-                        visibleExternalGrants = visibleGrants.size,
+                        visibleExternalGrants = visibleGrants.size + visibleExploreGrants.size,
                         onBack = {
                             if (activeTab != null && (activeTab.pdfState != null || activeTab.isPdfLoading)) {
                                 pool.exitPdfInTab(activeTab)

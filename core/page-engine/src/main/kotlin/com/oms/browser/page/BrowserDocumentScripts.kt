@@ -839,48 +839,327 @@ object BrowserDocumentScripts {
         })();
     """.trimIndent()
 
+    private fun ensureJsStringLiteral(raw: String): String {
+        if (raw.length >= 2 && raw.startsWith("\"") && raw.endsWith("\"")) {
+            return raw
+        }
+        return buildString(raw.length + 2) {
+            append('"')
+            for (ch in raw) {
+                when (ch) {
+                    '\\' -> append("\\\\")
+                    '"' -> append("\\\"")
+                    '\n' -> append("\\n")
+                    '\r' -> append("\\r")
+                    '\t' -> append("\\t")
+                    '<' -> append("\\u003c")
+                    '>' -> append("\\u003e")
+                    else -> append(ch)
+                }
+            }
+            append('"')
+        }
+    }
+
+    private val crossRootDomHelperJs = """
+        function __omsFindByEid(root, targetEid) {
+          if (!root || !targetEid) return null;
+          var safe = String(targetEid).replace(/["\\]/g, '');
+          try {
+            if (root.querySelector) {
+              var direct = root.querySelector('[data-oms-eid="' + safe + '"]');
+              if (direct) return direct;
+            }
+          } catch (_) {}
+          var all = [];
+          try {
+            all = root.querySelectorAll ? root.querySelectorAll('*') : [];
+          } catch (_) { all = []; }
+          for (var i = 0; i < all.length; i++) {
+            var node = all[i];
+            if (node.shadowRoot) {
+              var inShadow = __omsFindByEid(node.shadowRoot, targetEid);
+              if (inShadow) return inShadow;
+            }
+            if (node.tagName && node.tagName.toLowerCase() === 'iframe') {
+              try {
+                var doc = node.contentDocument;
+                if (doc) {
+                  var inFrame = __omsFindByEid(doc, targetEid);
+                  if (inFrame) return inFrame;
+                }
+              } catch (_) {}
+            }
+          }
+          return null;
+        }
+    """.trimIndent()
+
     /**
-     * Extracts `L-Interact` semantic controls (`@e1..@eN`) bound to `snapshotRevision` for L2/L3.
+     * Extracts `L-Interact` semantic controls (`@e1..@e80`) bound to `snapshotRevision` for L2/L3,
+     * traversing document + open `shadowRoot` + same-origin `iframe.contentDocument` while skipping
+     * hidden elements (`[data-oms-hidden="1"]`) and injected translation overlays (`[data-oms-tr="1"]`).
      */
     fun buildExtractLInteractObservationScript(): String = """
         (function() {
           var rev = window.__omsSnapshotRevision || 1;
-          var candidates = document.querySelectorAll('a[href], button, input, textarea, select, [role="button"], [role="tab"]');
+          var selector = 'a[href], button, input, textarea, select, [role="button"], [role="tab"], [role="link"], [role="menuitem"], [role="checkbox"], [role="radio"]';
           var out = [];
           var seq = 0;
-          for (var i = 0; i < candidates.length && out.length < 80; i++) {
-            var el = candidates[i];
-            if (el.closest('[data-oms-hidden="1"]')) continue;
-            var rect = el.getBoundingClientRect();
-            if (rect.width < 6 || rect.height < 6) continue;
-            var tag = el.tagName.toLowerCase();
-            var role = el.getAttribute('role') || tag;
-            var label = (el.innerText || el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.name || '').replace(/\s+/g, ' ').trim().slice(0, 80);
-            if (!label && tag !== 'input' && tag !== 'textarea' && tag !== 'select') continue;
-            seq++;
-            var eid = '@e' + seq;
-            el.setAttribute('data-oms-eid', eid);
-            var inVp = rect.bottom >= 0 && rect.top <= (window.innerHeight || 844);
-            var val = (tag === 'input' && el.type === 'password') ? '<REDACTED_PASSWORD>' : (el.value || '').slice(0, 80);
-            out.push({
-              elementId: eid,
-              tag: tag,
-              role: role,
-              label: label,
-              href: el.href || '',
-              currentValue: val,
-              inViewport: inVp
-            });
+          var hasWall = false;
+          var visitedRoots = [];
+
+          function isSkipped(el) {
+            try {
+              if (!el || !el.tagName) return true;
+              if (el.getAttribute && (el.getAttribute('data-oms-hidden') === '1' || el.getAttribute('data-oms-tr') === '1')) return true;
+              if (el.closest && el.closest('[data-oms-hidden="1"], [data-oms-tr="1"]')) return true;
+              var win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+              var style = win && win.getComputedStyle ? win.getComputedStyle(el) : null;
+              if (style && (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0')) return true;
+            } catch (_) {}
+            return false;
           }
+
+          function detectWallInRoot(root) {
+            if (!root || !root.querySelector) return;
+            try {
+              if (root.querySelector('input[type="password"]')) hasWall = true;
+              if (root.querySelector('iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="turnstile"], iframe[src*="captcha"], .g-recaptcha, .h-captcha, .cf-turnstile, [data-sitekey]')) {
+                hasWall = true;
+              }
+            } catch (_) {}
+          }
+
+          function collectFromRoot(root, depth) {
+            if (!root || depth > 5 || visitedRoots.indexOf(root) >= 0) return;
+            visitedRoots.push(root);
+            detectWallInRoot(root);
+
+            var candidates = [];
+            try {
+              candidates = root.querySelectorAll ? root.querySelectorAll(selector) : [];
+            } catch (_) { candidates = []; }
+
+            for (var i = 0; i < candidates.length && out.length < 80; i++) {
+              var el = candidates[i];
+              if (isSkipped(el)) continue;
+              var rect = el.getBoundingClientRect ? el.getBoundingClientRect() : { width: 0, height: 0, top: 0, bottom: 0 };
+              if (rect.width < 6 || rect.height < 6) continue;
+              var tag = el.tagName.toLowerCase();
+              var role = el.getAttribute('role') || tag;
+              var label = (el.innerText || el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('title') || el.name || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+              if (!label && tag !== 'input' && tag !== 'textarea' && tag !== 'select') continue;
+              seq++;
+              var eid = '@e' + seq;
+              try { el.setAttribute('data-oms-eid', eid); } catch (_) {}
+              var inVp = rect.bottom >= 0 && rect.top <= (window.innerHeight || 844);
+              var val = (tag === 'input' && el.type === 'password') ? '<REDACTED_PASSWORD>' : String(el.value || '').slice(0, 80);
+              out.push({
+                elementId: eid,
+                tag: tag,
+                role: role,
+                label: label,
+                href: el.href || '',
+                currentValue: val,
+                inViewport: inVp
+              });
+            }
+
+            if (out.length >= 80 && hasWall) return;
+            var allNodes = [];
+            try {
+              allNodes = root.querySelectorAll ? root.querySelectorAll('*') : [];
+            } catch (_) { allNodes = []; }
+            for (var j = 0; j < allNodes.length; j++) {
+              var n = allNodes[j];
+              if (n.getAttribute && (n.getAttribute('data-oms-hidden') === '1' || n.getAttribute('data-oms-tr') === '1')) continue;
+              if (n.shadowRoot) {
+                collectFromRoot(n.shadowRoot, depth + 1);
+              }
+              if (n.tagName && n.tagName.toLowerCase() === 'iframe') {
+                var src = String(n.getAttribute('src') || '').toLowerCase();
+                if (src.indexOf('recaptcha') >= 0 || src.indexOf('hcaptcha') >= 0 || src.indexOf('turnstile') >= 0) {
+                  hasWall = true;
+                }
+                try {
+                  var doc = n.contentDocument;
+                  if (doc) collectFromRoot(doc, depth + 1);
+                } catch (_) {}
+              }
+            }
+          }
+
+          collectFromRoot(document, 0);
           return JSON.stringify({
             pageUrl: location.href,
             title: document.title || '',
             snapshotRevision: rev,
-            isLoginOrCaptchaWall: document.querySelectorAll('input[type="password"]').length > 0,
+            isLoginOrCaptchaWall: hasWall,
             nodes: out
           });
         })();
     """.trimIndent()
+
+    /**
+     * Executes a validated L2/L3 DOM action (`CLICK`, React/Vue-safe `FILL`, `SELECT`, `SCROLL`)
+     * locating `[data-oms-eid]` across document, open Shadow DOM, and same-origin iframes.
+     */
+    fun buildExecutePageActionScript(actionJson: String): String = """
+        (function() {
+          var cmd = $actionJson;
+          if (!cmd || typeof cmd !== 'object') {
+            return JSON.stringify({ ok: false, status: 'INVALID_COMMAND', currentUrl: location.href, snapshotRevision: window.__omsSnapshotRevision || 1 });
+          }
+          $crossRootDomHelperJs
+          var actionType = String(cmd.actionType || '').toUpperCase();
+          var eid = String(cmd.elementId || '');
+          var inputValue = cmd.inputValue !== undefined && cmd.inputValue !== null ? String(cmd.inputValue) : '';
+
+          if (actionType === 'SCROLL') {
+            var lowerVal = inputValue.trim().toLowerCase();
+            if (lowerVal === 'top') {
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            } else if (lowerVal === 'bottom') {
+              window.scrollTo({ top: (document.documentElement.scrollHeight || document.body.scrollHeight || 2000), behavior: 'smooth' });
+            } else {
+              var dy = 520;
+              if (lowerVal === 'up') dy = -520;
+              else if (lowerVal === 'down') dy = 520;
+              else if (lowerVal !== '' && !isNaN(Number(lowerVal))) dy = Number(lowerVal);
+              window.scrollBy({ top: dy, behavior: 'smooth' });
+            }
+            window.__omsSnapshotRevision = (window.__omsSnapshotRevision || 1) + 1;
+            window.__omsLastMutationMs = Date.now();
+            return JSON.stringify({ ok: true, status: 'EXECUTED', currentUrl: location.href, snapshotRevision: window.__omsSnapshotRevision });
+          }
+
+          var el = __omsFindByEid(document, eid);
+          if (!el) {
+            return JSON.stringify({ ok: false, status: 'ELEMENT_NOT_FOUND', currentUrl: location.href, snapshotRevision: window.__omsSnapshotRevision || 1 });
+          }
+
+          if (el.scrollIntoView) {
+            try { el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'nearest' }); } catch (_) { el.scrollIntoView(); }
+          }
+
+          var tag = el.tagName ? el.tagName.toLowerCase() : '';
+          if (actionType === 'CLICK') {
+            try {
+              if (typeof PointerEvent === 'function') {
+                el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, pointerType: 'touch' }));
+              }
+            } catch (_) {}
+            try { el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true })); } catch (_) {}
+            try { el.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true })); } catch (_) {}
+            try { if (typeof el.focus === 'function') el.focus(); } catch (_) {}
+            try { el.click(); } catch (_) {
+              el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+            }
+          } else if (actionType === 'FILL') {
+            try { if (typeof el.focus === 'function') el.focus(); } catch (_) {}
+            var win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+            var proto = tag === 'textarea'
+              ? (win.HTMLTextAreaElement && win.HTMLTextAreaElement.prototype)
+              : (win.HTMLInputElement && win.HTMLInputElement.prototype);
+            var nativeSetter = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : null;
+            if (nativeSetter && typeof nativeSetter.set === 'function' && (tag === 'input' || tag === 'textarea')) {
+              nativeSetter.set.call(el, inputValue);
+            } else if (el.isContentEditable) {
+              el.textContent = inputValue;
+            } else {
+              el.value = inputValue;
+            }
+            el.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true, cancelable: true }));
+          } else if (actionType === 'SELECT') {
+            if (tag !== 'select') {
+              return JSON.stringify({ ok: false, status: 'NOT_A_SELECT', currentUrl: location.href, snapshotRevision: window.__omsSnapshotRevision || 1 });
+            }
+            var matched = null;
+            var targetLower = inputValue.trim().toLowerCase();
+            var opts = el.options || [];
+            for (var k = 0; k < opts.length; k++) {
+              var opt = opts[k];
+              var txt = (opt.textContent || opt.text || '').trim();
+              if (opt.value === inputValue || txt === inputValue) { matched = opt; break; }
+            }
+            if (!matched) {
+              for (var m = 0; m < opts.length; m++) {
+                var o2 = opts[m];
+                var t2 = (o2.textContent || o2.text || '').trim().toLowerCase();
+                if (String(o2.value || '').toLowerCase() === targetLower || t2 === targetLower || t2.indexOf(targetLower) >= 0) {
+                  matched = o2; break;
+                }
+              }
+            }
+            if (!matched) {
+              return JSON.stringify({ ok: false, status: 'OPTION_NOT_FOUND', currentUrl: location.href, snapshotRevision: window.__omsSnapshotRevision || 1 });
+            }
+            el.value = matched.value;
+            matched.selected = true;
+            el.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true, cancelable: true }));
+          } else {
+            return JSON.stringify({ ok: false, status: 'UNSUPPORTED_ACTION', currentUrl: location.href, snapshotRevision: window.__omsSnapshotRevision || 1 });
+          }
+
+          window.__omsSnapshotRevision = (window.__omsSnapshotRevision || 1) + 1;
+          window.__omsLastMutationMs = Date.now();
+          return JSON.stringify({
+            ok: true,
+            status: 'EXECUTED',
+            currentUrl: location.href,
+            snapshotRevision: window.__omsSnapshotRevision
+          });
+        })();
+    """.trimIndent()
+
+    /**
+     * Highlights an L3 sensitive target element (`[data-oms-l3-target="1"]`) with a SuJian amber
+     * ring and scrolls it into view for human inspection — NEVER clicks or submits the element!
+     */
+    fun buildHighlightL3PrefillScript(escapedEid: String, escapedLabel: String): String {
+        val eidLiteral = ensureJsStringLiteral(escapedEid)
+        val labelLiteral = ensureJsStringLiteral(escapedLabel)
+        return """
+            (function() {
+              $crossRootDomHelperJs
+              var targetEid = $eidLiteral;
+              var targetLabel = $labelLiteral;
+              var prev = document.querySelectorAll('[data-oms-l3-target="1"]');
+              for (var i = 0; i < prev.length; i++) {
+                prev[i].removeAttribute('data-oms-l3-target');
+                prev[i].removeAttribute('data-oms-l3-label');
+              }
+              var el = __omsFindByEid(document, targetEid);
+              if (!el) {
+                return JSON.stringify({ ok: false, status: 'ELEMENT_NOT_FOUND', elementId: targetEid });
+              }
+              var rootNode = (el.getRootNode && el.getRootNode()) || document;
+              var styleContainer = rootNode.host ? rootNode : ((el.ownerDocument && (el.ownerDocument.head || el.ownerDocument.documentElement)) || document.head || document.documentElement);
+              if (styleContainer && !styleContainer.querySelector('#__oms_l3_target_style')) {
+                var st = (el.ownerDocument || document).createElement('style');
+                st.id = '__oms_l3_target_style';
+                st.textContent = '[data-oms-l3-target="1"] {' +
+                  ' outline: 3px solid #D97706 !important;' +
+                  ' outline-offset: 2px !important;' +
+                  ' box-shadow: 0 0 0 6px rgba(217, 119, 6, 0.28) !important;' +
+                  ' background-color: rgba(251, 191, 36, 0.18) !important;' +
+                  ' border-radius: 6px !important;' +
+                  ' transition: all 0.2s ease !important;' +
+                  '}';
+                styleContainer.appendChild(st);
+              }
+              el.setAttribute('data-oms-l3-target', '1');
+              el.setAttribute('data-oms-l3-label', targetLabel);
+              if (el.scrollIntoView) {
+                try { el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' }); } catch (_) { el.scrollIntoView(); }
+              }
+              return JSON.stringify({ ok: true, status: 'HIGHLIGHTED', elementId: targetEid, label: targetLabel });
+            })();
+        """.trimIndent()
+    }
 
     /**
      * Cross-inline-tag (`<code>`, `<a>`, `<strong>`) non-destructive highlighter using `TreeWalker(SHOW_TEXT)`

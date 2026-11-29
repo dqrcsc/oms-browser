@@ -39,6 +39,8 @@ import com.oms.browser.page.BrowserDocumentScripts
 import com.oms.browser.page.ContentCompleteness
 import com.oms.browser.page.ExtractedLink
 import com.oms.browser.page.ExtractedTable
+import com.oms.browser.page.InteractiveNode
+import com.oms.browser.page.InteractivePageObservation
 import com.oms.browser.page.LReadSnapshot
 import com.oms.browser.page.NavigationSchemeVerdict
 import com.oms.browser.page.PageBlock
@@ -47,6 +49,7 @@ import com.oms.browser.page.TextQuoteLocator
 import com.oms.browser.page.UaAndUrlSanitizer
 import com.oms.browser.pdf.PdfDocumentEngine
 import com.oms.browser.pdf.PdfTabState
+import com.oms.browser.protocol.PageActionCommand
 import com.oms.browser.proxy.ConnectionStage
 import com.oms.browser.proxy.RouteAction
 import com.oms.browser.vault.WebVideoTelemetry
@@ -181,7 +184,9 @@ class BrowserTabPool(
         get() = tabs.filter { it.plane == TabPlane.AGENT }
 
     val agentAttentionCount: Int
-        get() = tabs.count { it.plane == TabPlane.AGENT && (it.awaitingHumanLogin || it.loadError != null) }
+        get() = tabs.count {
+            it.plane == TabPlane.AGENT && (it.awaitingHumanLogin || it.loadError != null || runtime.exploreController.hasPendingL3ForTab(it))
+        }
 
     fun attachActivity(activity: Activity) {
         currentActivity = activity
@@ -868,6 +873,58 @@ class BrowserTabPool(
         )
         val raw = evaluateJs(tab, js)
         return runCatching { JSONObject(raw).optString("status", "NOT_FOUND") }.getOrDefault("NOT_FOUND")
+    }
+
+    suspend fun observeLInteractFromTab(tab: BrowserTabItem): InteractivePageObservation? {
+        if (tab.webView == null) return null
+        val rawJson = evaluateJs(tab, BrowserDocumentScripts.buildExtractLInteractObservationScript())
+        if (rawJson.isBlank()) return null
+        return runCatching {
+            val root = JSONObject(rawJson)
+            val nodesArr = root.optJSONArray("nodes")
+            val nodes = ArrayList<InteractiveNode>()
+            if (nodesArr != null) {
+                for (i in 0 until nodesArr.length()) {
+                    val o = nodesArr.getJSONObject(i)
+                    nodes.add(
+                        InteractiveNode(
+                            elementId = o.optString("elementId"),
+                            tag = o.optString("tag"),
+                            role = o.optString("role"),
+                            label = o.optString("label"),
+                            href = o.optString("href"),
+                            currentValue = o.optString("currentValue"),
+                            inViewport = o.optBoolean("inViewport", true)
+                        )
+                    )
+                }
+            }
+            InteractivePageObservation(
+                pageUrl = root.optString("pageUrl", tab.url),
+                title = root.optString("title", tab.title),
+                snapshotRevision = root.optLong("snapshotRevision", 1L),
+                nodes = nodes,
+                isLoginOrCaptchaWall = root.optBoolean("isLoginOrCaptchaWall", false)
+            )
+        }.getOrNull()
+    }
+
+    suspend fun executePageActionOnTab(tab: BrowserTabItem, command: PageActionCommand): JSONObject? {
+        if (tab.webView == null) return null
+        val actionObj = JSONObject()
+            .put("actionType", command.actionType.name)
+            .put("elementId", command.elementId)
+            .put("inputValue", command.inputValue)
+        val raw = evaluateJs(tab, BrowserDocumentScripts.buildExecutePageActionScript(actionObj.toString()))
+        if (raw.isBlank()) return null
+        return runCatching { JSONObject(raw) }.getOrNull()
+    }
+
+    suspend fun highlightL3PrefillOnTab(tab: BrowserTabItem, elementId: String, label: String): Boolean {
+        if (tab.webView == null) return false
+        val js = BrowserDocumentScripts.buildHighlightL3PrefillScript(elementId, label)
+        val raw = evaluateJs(tab, js)
+        return runCatching { JSONObject(raw).optBoolean("ok", false) }.getOrDefault(false)
     }
 
     /**

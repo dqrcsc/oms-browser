@@ -272,4 +272,45 @@ class PageEngineTest {
         assertTrue("Must fallback to fetching current HTML captionTracks when ytInitialPlayerResponse is stale", bootstrap.contains("parseCaptionTracksFromHtml") && bootstrap.contains("fetch(location.href"))
         assertTrue("Must extract Bilibili __INITIAL_STATE__ metadata and BV id", bootstrap.contains("__INITIAL_STATE__") && bootstrap.contains("BV[0-9A-Za-z]+"))
     }
+
+    @Test
+    fun `M3-2 L-Interact observation traverses shadowRoot and same-origin iframe while skipping hidden and translation nodes`() {
+        val observeScript = BrowserDocumentScripts.buildExtractLInteractObservationScript()
+        assertTrue("L-Interact must traverse open shadowRoot", observeScript.contains("shadowRoot"))
+        assertTrue("L-Interact must traverse same-origin iframe contentDocument", observeScript.contains("contentDocument"))
+        assertTrue("L-Interact must skip [data-oms-hidden=\"1\"]", observeScript.contains("[data-oms-hidden=\"1\"]"))
+        assertTrue("L-Interact must skip [data-oms-tr=\"1\"]", observeScript.contains("[data-oms-tr=\"1\"]"))
+        assertTrue("L-Interact must tag elements with data-oms-eid", observeScript.contains("data-oms-eid"))
+        assertTrue(
+            "L-Interact must detect CAPTCHA widgets/iframes in isLoginOrCaptchaWall",
+            observeScript.contains("recaptcha") && observeScript.contains("hcaptcha") && observeScript.contains("turnstile")
+        )
+    }
+
+    @Test
+    fun `M3-2 page action execution script supports CLICK, React-Vue safe FILL, SELECT, SCROLL and L3 prefill highlight without clicking`() {
+        val actionScript = BrowserDocumentScripts.buildExecutePageActionScript("{}")
+        assertTrue("Action script must support CLICK", actionScript.contains("'CLICK'") || actionScript.contains("\"CLICK\""))
+        assertTrue("Action script must support FILL", actionScript.contains("'FILL'") || actionScript.contains("\"FILL\""))
+        assertTrue("Action script must support SELECT", actionScript.contains("'SELECT'") || actionScript.contains("\"SELECT\""))
+        assertTrue("Action script must support SCROLL", actionScript.contains("'SCROLL'") || actionScript.contains("\"SCROLL\""))
+        assertTrue(
+            "FILL must use native HTMLInputElement.prototype value setter for React/Vue controlled inputs",
+            actionScript.contains("HTMLInputElement.prototype") && actionScript.contains("getOwnPropertyDescriptor")
+        )
+        assertTrue(
+            "FILL must dispatch input and change events",
+            actionScript.contains("'input'") && actionScript.contains("'change'")
+        )
+        assertTrue(
+            "Action script must traverse shadowRoot and same-origin iframe contentDocument",
+            actionScript.contains("shadowRoot") && actionScript.contains("contentDocument")
+        )
+
+        val l3HighlightScript = BrowserDocumentScripts.buildHighlightL3PrefillScript("@e1", "提交")
+        assertTrue("L3 prefill highlight must mark data-oms-l3-target=\"1\"", l3HighlightScript.contains("data-oms-l3-target"))
+        assertTrue("L3 prefill highlight must scroll element into view", l3HighlightScript.contains("scrollIntoView"))
+        assertTrue("L3 prefill highlight must include target eid and label", l3HighlightScript.contains("@e1") && l3HighlightScript.contains("提交"))
+        assertFalse("L3 prefill highlight must NEVER invoke .click()", l3HighlightScript.contains(".click()"))
+    }
 }
