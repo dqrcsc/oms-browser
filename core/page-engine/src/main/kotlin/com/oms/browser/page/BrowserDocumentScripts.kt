@@ -325,6 +325,53 @@ object BrowserDocumentScripts {
         })();
     """.trimIndent()
 
+    // Both snapshot coordinates and live highlights use this logical grid. Its slots retain
+    // DOM cell references so a span resolves to the original element, including on later rows.
+    private val tableGridScript = """
+        function cellText(cell) { return cell ? (cell.innerText || '').replace(/\s+/g, ' ').trim() : ''; }
+        function tableGrid(table) {
+          var rows = [], paths = [], labels = [], ends = [], owners = [];
+          var group = null, startedBody = false, rowLimited = false, columnLimited = false;
+          for (var r = 0; r < table.rows.length; r++) {
+            var tr = table.rows[r], cells = tr.cells;
+            if (tr.parentElement !== group) { ends = []; owners = []; group = tr.parentElement; }
+            var grid = [], col = 0;
+            for (var i = 0; i < cells.length; i++) {
+              while (ends[col] > r) col++;
+              var cell = cells[i], stop = Math.min(col + cell.colSpan, 256);
+              if (stop < col + cell.colSpan) columnLimited = true;
+              while (col < stop) {
+                owners[col] = cell;
+                ends[col] = cell.rowSpan === 0 ? Infinity : r + cell.rowSpan;
+                col++;
+              }
+              if (col >= 256 && i + 1 < cells.length) { columnLimited = true; break; }
+            }
+            for (var c = 0; c < ends.length; c++) grid[c] = ends[c] > r ? owners[c] : null;
+            var head = group.tagName === 'THEAD' || (!table.tHead && !startedBody && grid.length &&
+              grid.every(function(h) { return h && h.tagName === 'TH' && !/^row(group)?$/.test(h.scope); }));
+            if (head) {
+              grid.forEach(function(h, c) {
+                var path = paths[c] || (paths[c] = []);
+                if (h && path[path.length - 1] !== h) path.push(h);
+              });
+              continue;
+            }
+            startedBody = true;
+            if (!grid.some(function(x) { return x && x.tagName === 'TD'; })) continue;
+            if (rows.length === 120) { rowLimited = true; break; }
+            var rowHeaders = [];
+            grid.forEach(function(h, c) {
+              if (h && h.tagName === 'TH' && !/^col(group)?$/.test(h.scope)) rowHeaders.push(c);
+            });
+            labels.push(rowHeaders.length ? rowHeaders : [0]);
+            rows.push(grid);
+          }
+          return { rows: rows, labels: labels, rowLimited: rowLimited, columnLimited: columnLimited,
+            headers: paths.map(function(path) { return path.map(cellText).filter(Boolean).join(' / '); }) };
+        }
+    """.trimIndent()
+
     /**
      * Pre-tags semantic blocks (`data-oms-block-id="b001"`) and extracts `L-Read` structured JSON
      * (blocks, wide tables, captions, links, login-wall heuristic) without mutating visible layout.
@@ -339,10 +386,12 @@ object BrowserDocumentScripts {
           var bodyText = (document.body.innerText || '').replace(/\s+/g, ' ').trim();
           var isLoginWall = pwInputs.length > 0 && bodyText.length < 1200;
 
+          $tableGridScript
           var blockEls = root.querySelectorAll('h1, h2, h3, h4, p, li, pre, blockquote, table, figcaption');
           var blocks = [];
           var tables = [];
           var seq = 0;
+          var rowLimited = false, columnLimited = false;
 
           for (var i = 0; i < blockEls.length && blocks.length < 600; i++) {
             var el = blockEls[i];
@@ -361,21 +410,13 @@ object BrowserDocumentScripts {
             }
 
             if (tag === 'table') {
-              var headers = [];
-              var ths = el.querySelectorAll('thead th, tr:first-child th');
-              for (var h = 0; h < ths.length; h++) headers.push((ths[h].innerText || '').replace(/\s+/g, ' ').trim());
-              var rows = [];
-              var trs = el.querySelectorAll('tbody tr, tr');
-              for (var r = 0; r < trs.length && rows.length < 120; r++) {
-                var tds = trs[r].querySelectorAll('td');
-                if (tds.length === 0) continue;
-                var row = [];
-                for (var c = 0; c < tds.length; c++) row.push((tds[c].innerText || '').replace(/\s+/g, ' ').trim());
-                rows.push(row);
-              }
+              var layout = tableGrid(el);
+              rowLimited = rowLimited || layout.rowLimited;
+              columnLimited = columnLimited || layout.columnLimited;
               var capEl = el.querySelector('caption');
               var cap = capEl ? (capEl.innerText || '').trim() : '';
-              tables.push({ anchorId: anchor, caption: cap, headers: headers, rows: rows });
+              tables.push({ anchorId: anchor, caption: cap, headers: layout.headers, rowHeaderColumns: layout.labels,
+                rows: layout.rows.map(function(row) { return row.map(cellText); }) });
               blocks.push({ anchorId: anchor, tag: 'table', plainText: rawText, markdown: '[表格 ' + anchor + '] ' + cap + ' ' + rawText.slice(0, 240) });
             } else {
               var md = rawText;
@@ -412,6 +453,7 @@ object BrowserDocumentScripts {
             title: document.title || location.hostname,
             author: authorEl ? (authorEl.content || authorEl.innerText || '').trim().slice(0, 80) : '',
             isLoginWall: isLoginWall,
+            coverageNote: [rowLimited ? "ROW_LIMIT" : "", columnLimited ? "COLUMN_LIMIT" : "", i < blockEls.length ? "BLOCK_LIMIT" : "", k < aTags.length ? "LINK_LIMIT" : ""].filter(Boolean).join(", "),
             snapshotRevision: window.__omsSnapshotRevision || 1,
             blocks: blocks,
             tables: tables,
@@ -467,8 +509,9 @@ object BrowserDocumentScripts {
      * Cross-inline-tag (`<code>`, `<a>`, `<strong>`) non-destructive highlighter using `TreeWalker(SHOW_TEXT)`
      * and modern `CSS.highlights` API so React/Vue virtual DOMs are NEVER mutated!
      */
-    fun buildHighlightQuoteScript(escapedExact: String, escapedBlockAnchor: String): String = """
+    fun buildHighlightQuoteScript(escapedExact: String, escapedBlockAnchor: String, escapedUrl: String = "null"): String = """
         (function() {
+          if ($escapedUrl !== null && location.href !== $escapedUrl) return JSON.stringify({ status: 'STALE' });
           var targetExact = $escapedExact.replace(/\s+/g, ' ').trim();
           var hintAnchor = $escapedBlockAnchor;
           if (!targetExact) return JSON.stringify({ status: 'NOT_FOUND' });
@@ -536,14 +579,37 @@ object BrowserDocumentScripts {
               (document.head || document.documentElement).appendChild(st);
             }
             CSS.highlights.set('oms-source-quote', new Highlight(r));
+          } else {
+            var sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(r);
           }
           return JSON.stringify({ status: 'LOCATED_UNIQUE' });
         })();
     """.trimIndent()
 
-    /**
-     * Reads current video metadata, playback progress, and cached CC captions on demand.
-     */
+    /** Locate a cell only when the document, row label, column header and value still match. */
+    fun buildHighlightTableCellScript(quotedArgs: String): String = """
+        (function(a) {
+          if (location.href !== a.url) return 'STALE';
+          var tables = Array.from(document.querySelectorAll('table[data-oms-block-id]'))
+            .filter(function(t) { return t.getAttribute('data-oms-block-id') === a.anchor; });
+          if (tables.length !== 1) return 'NOT_FOUND';
+          var table = tables[0];
+          // Earlier snapshots indexed physical cells. Their indices are ambiguous in a merged table.
+          if (a.legacyGrid && ((table.tHead && table.tHead.rows.length > 1) ||
+              table.querySelector('[rowspan]:not([rowspan="1"]),[colspan]:not([colspan="1"])'))) return 'STALE';
+          $tableGridScript
+          var layout = tableGrid(table), row = layout.rows[a.row], cell = row && row[a.column];
+          var label = row && Array.from(new Set(layout.labels[a.row].map(function(c) { return cellText(row[c]); }))).join(' / ');
+          if (!cell || cellText(cell) !== a.exact || label !== a.label ||
+              (layout.headers[a.column] || '') !== a.header || cellText(table.caption) !== a.caption) return 'STALE';
+          cell.scrollIntoView({block:'center',inline:'nearest'});
+          var range = document.createRange(); range.selectNodeContents(cell);
+          var selection = window.getSelection();
+          selection.removeAllRanges(); selection.addRange(range);
+          return 'LOCATED_UNIQUE';
+        })($quotedArgs)
+    """.trimIndent()
+
     fun buildExtractVideoTelemetryScript(): String = """
         (function() {
           if (typeof window.__omsCollectVideoTelemetry === 'function') {

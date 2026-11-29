@@ -54,7 +54,7 @@ class BrowserAgentService : Service() {
         override fun handleMessage(msg: Message) {
             val replyTo = msg.replyTo
             val reqJsonStr = msg.data?.getString("payload").orEmpty()
-            val respObj = dispatchRpc(msg.what, reqJsonStr)
+            val respObj = dispatchRpc(msg.what, reqJsonStr, msg.sendingUid)
             if (replyTo != null) {
                 val reply = Message.obtain(null, MSG_RPC_REPLY)
                 reply.data = Bundle().apply { putString("payload", respObj.toString()) }
@@ -65,11 +65,20 @@ class BrowserAgentService : Service() {
 
     override fun onBind(intent: Intent?): IBinder = incomingMessenger.binder
 
-    private fun dispatchRpc(code: Int, rawJson: String): JSONObject {
+    private fun dispatchRpc(code: Int, rawJson: String, uid: Int): JSONObject {
         val app = OmsBrowserApplication.instance ?: return JSONObject().put("ok", false).put("error", "APP_NOT_READY")
         val rt = app.runtime
         val req = runCatching { JSONObject(rawJson.ifBlank { "{}" }) }.getOrDefault(JSONObject())
 
+        if (code in 110..113 || req.has("verificationOwner")) {
+            if (packageManager.getPackagesForUid(uid)?.contains("com.oms.client") != true || !req.has("verificationOwner"))
+                return JSONObject().put("ok", false).put("code", "SCOPE_DENIED").put("retryable", false)
+            return rt.externalVerification.rpc(code, req)
+        }
+        if (req.optString("taskId").startsWith("ext_")) return JSONObject().put("ok", false).put("error", "SCOPE_DENIED")
+        if (rt.localCoordinator.getTask(req.optString("taskId"))?.selectedTabs?.isNotEmpty() == true) {
+            return JSONObject().put("ok", false).put("error", "SCOPE_DENIED")
+        }
         return when (code) {
             MSG_START_READ -> {
                 val taskId = req.optString("taskId")

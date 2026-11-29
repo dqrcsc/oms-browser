@@ -169,7 +169,8 @@ object DurableProtocolStoreIo {
             linkedMapOf("anchorId" to it.anchorId, "tag" to it.tag, "plainText" to it.plainText, "markdown" to it.markdown)
         },
         "tables" to s.tables.map {
-            linkedMapOf("anchorId" to it.anchorId, "caption" to it.caption, "headers" to it.headers, "rows" to it.rows, "footnote" to it.footnote)
+            linkedMapOf("anchorId" to it.anchorId, "caption" to it.caption, "headers" to it.headers, "rows" to it.rows, "footnote" to it.footnote,
+                "rowHeaderColumns" to it.rowHeaderColumns)
         },
         "links" to s.links.map {
             linkedMapOf("text" to it.text, "href" to it.href, "blockAnchor" to it.blockAnchor)
@@ -198,7 +199,10 @@ object DurableProtocolStoreIo {
                 caption = tm["caption"]?.toString().orEmpty(),
                 headers = headers,
                 rows = rows,
-                footnote = tm["footnote"]?.toString().orEmpty()
+                footnote = tm["footnote"]?.toString().orEmpty(),
+                rowHeaderColumns = (tm["rowHeaderColumns"] as? List<*>)?.map { cols ->
+                    (cols as? List<*>)?.mapNotNull { (it as? Number)?.toInt() }.orEmpty()
+                }.orEmpty()
             )
         }.orEmpty()
         val links = (m["links"] as? List<*>)?.mapNotNull { raw ->
@@ -283,6 +287,8 @@ object DurableProtocolStoreIo {
                     linkedMapOf(
                         "pageId" to cit.pageId,
                         "snapshotId" to cit.snapshotId,
+                        "tableRow" to cit.tableRow,
+                        "tableColumn" to cit.tableColumn,
                         "selector" to serializeQuote(cit.selector)
                     )
                 }
@@ -299,6 +305,8 @@ object DurableProtocolStoreIo {
                 CitationItem(
                     pageId = cMap["pageId"]?.toString().orEmpty(),
                     snapshotId = cMap["snapshotId"]?.toString().orEmpty(),
+                    tableRow = (cMap["tableRow"] as? Number)?.toInt(),
+                    tableColumn = (cMap["tableColumn"] as? Number)?.toInt(),
                     selector = deserializeQuote(selMap)
                 )
             }.orEmpty()
@@ -330,6 +338,7 @@ object DurableProtocolStoreIo {
         "scopePolicy" to serializeScope(t.scopePolicy),
         "requestedTarget" to t.requestedTarget.name,
         "pageTargets" to t.pageTargets,
+        "selectedTabs" to t.selectedTabs.mapValues { (_, tab) -> listOf(tab.tabId, tab.documentId) },
         "taskVersion" to t.taskVersion,
         "state" to t.state.name,
         "pauseOrErrorReason" to t.pauseOrErrorReason,
@@ -370,6 +379,11 @@ object DurableProtocolStoreIo {
             requestedTarget = runCatching { ProcessingTarget.valueOf(m["requestedTarget"]?.toString().orEmpty()) }
                 .getOrDefault(ProcessingTarget.ON_DEVICE),
             pageTargets = pageTargets,
+            selectedTabs = (m["selectedTabs"] as? Map<*, *>)?.entries.orEmpty().mapNotNull { (id, raw) ->
+                val pair = raw as? List<*> ?: return@mapNotNull null
+                if (id !is String || pair.size != 2) return@mapNotNull null
+                id to SelectedTabSource(pair[0].toString(), pair[1].toString())
+            }.toMap(),
             taskVersion = m["taskVersion"].asLong(1L),
             state = runCatching { TaskState.valueOf(m["state"]?.toString().orEmpty()) }
                 .getOrDefault(TaskState.COLLECTING),

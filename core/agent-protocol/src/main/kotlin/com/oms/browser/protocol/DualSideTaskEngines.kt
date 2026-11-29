@@ -517,14 +517,16 @@ class QingJianTaskCoordinator(
         pageTargets: LinkedHashMap<String, String>, // e.g. "A" -> urlA, "B" -> urlB
         scopePolicy: ScopePolicy,
         requestedTarget: ProcessingTarget = ProcessingTarget.ON_DEVICE,
-        conversationId: String = ""
+        conversationId: String = "",
+        selectedTabs: Map<String, SelectedTabSource> = emptyMap()
     ): ProtocolCallResult<TaskRecord> = synchronized(lock) {
         if (!scopePolicy.isProcessingTargetAllowed(requestedTarget)) {
             return ProtocolCallResult.UnauthorizedScope("ProcessingTarget $requestedTarget not allowed")
         }
         val existing = disk.tasks[taskId]
         if (existing != null) {
-            if (existing.question != question.trim() || existing.pageTargets != pageTargets) {
+            if (existing.question != question.trim() || existing.pageTargets != pageTargets ||
+                existing.selectedTabs != selectedTabs || existing.requestedTarget != requestedTarget) {
                 return ProtocolCallResult.Conflict("Task $taskId already registered with different parameters")
             }
             return ProtocolCallResult.Ok(existing)
@@ -542,6 +544,7 @@ class QingJianTaskCoordinator(
             scopePolicy = scopePolicy,
             requestedTarget = requestedTarget,
             pageTargets = LinkedHashMap(pageTargets),
+            selectedTabs = selectedTabs.toMap(),
             taskVersion = 1L,
             state = TaskState.COLLECTING,
             updatedAtMs = nowMs()
@@ -651,11 +654,12 @@ class QingJianTaskCoordinator(
             val generating = cur.copy(
                 taskVersion = cur.taskVersion + 1,
                 state = TaskState.GENERATING,
-                frozenEvidencePageIds = if (onlyAvailableEvidence) frozenPages else cur.frozenEvidencePageIds,
+                frozenEvidencePageIds = if (onlyAvailableEvidence || cur.selectedTabs.isNotEmpty()) frozenPages else cur.frozenEvidencePageIds,
                 modelInvocationCount = cur.modelInvocationCount + 1,
                 updatedAtMs = nowMs()
             )
             disk.tasks[taskId] = generating
+            flushToDisk()
             Triple(generating, LinkedHashMap(generating.adoptedSnapshots), missingPages)
         }
 
@@ -697,7 +701,7 @@ class QingJianTaskCoordinator(
     /**
      * Authoritative serial adjudication between `COMPLETED` and `CANCELLED` (`P4-4`, `P4-5`, `P4-6` & Reverse Control).
      */
-    fun cancelTask(taskId: String, reason: String = "USER_CANCELLED"): TaskRecord = synchronized(lock) {
+    fun cancelTask(taskId: String, reason: String = "USER_CANCELLED", stopInFlight: () -> Unit = {}): TaskRecord = synchronized(lock) {
         val cur = disk.tasks[taskId]
             ?: throw IllegalArgumentException("Unknown taskId: $taskId")
         // Reverse order control: if `COMPLETED` committed first, preserve the single existing answer!
@@ -707,6 +711,9 @@ class QingJianTaskCoordinator(
         if (cur.state == TaskState.CANCELLED) {
             return cur
         }
+        // Close the transport gate under the same lock that arbitrates answer publication,
+        // before stopping reads or writing either store.
+        stopInFlight()
         browserEngine.stopReads(taskId, reason)
         val cancelled = cur.copy(
             taskVersion = cur.taskVersion + 1,

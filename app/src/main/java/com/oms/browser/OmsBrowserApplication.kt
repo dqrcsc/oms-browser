@@ -136,6 +136,8 @@ class BrowserRuntimeHub(private val appContext: Context) {
     )
 
     val tabPool = BrowserTabPool(appContext, this)
+    val externalVerification by lazy { com.oms.browser.ipc.ExternalVerification(appContext, this) }
+    val tabComparison by lazy { com.oms.browser.tabs.MobileTabComparison(this) }
     val snapshotsDir: File = File(appContext.filesDir, "snapshots").apply { mkdirs() }
     val downloadsDir: File = File(appContext.filesDir, "downloads").apply { mkdirs() }
 
