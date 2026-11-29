@@ -363,6 +363,24 @@ class OmsBrowserDb(
         return out
     }
 
+    fun clearHistory() {
+        synchronized(writeLock) {
+            val db = writableDatabase
+            db.beginTransaction()
+            try {
+                db.delete("history", null, null)
+                if (fts5Available) {
+                    runCatching {
+                        db.delete("memory_fts", "doc_type = ?", arrayOf(DOC_TYPE_HISTORY))
+                    }
+                }
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Ambient Vault Queue & Dismissed URLs
     // -------------------------------------------------------------------------

@@ -1,0 +1,198 @@
+package com.oms.browser
+
+import android.content.Context
+import com.oms.browser.tabs.BrowserTabItem
+import com.oms.browser.tabs.TabPlane
+import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import java.io.File
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], application = OmsBrowserApplication::class)
+class DailyBrowserV1FeaturesTest {
+
+    private lateinit var app: OmsBrowserApplication
+    private lateinit var runtime: BrowserRuntimeHub
+
+    @Before
+    fun setUp() {
+        app = RuntimeEnvironment.getApplication() as OmsBrowserApplication
+        // Clean prefs and state files for deterministic test isolation
+        app.getSharedPreferences("oms_browser_prefs", Context.MODE_PRIVATE).edit().clear().commit()
+        File(app.filesDir, "state/tabs_state.json").delete()
+        runtime = BrowserRuntimeHub(app)
+        runtime.tabPool.tabs.clear()
+        runtime.tabPool.activeTabId = null
+        runtime.history.clear()
+        runtime.bookmarks.clear()
+    }
+
+    @Test
+    fun incognitoTabSkipsHistoryPersistenceAndAmbientCapture() = runBlocking {
+        val normalTab = runtime.tabPool.openHumanTab("https://example.com/normal", switchToTab = true, isIncognito = false)
+        normalTab.title = "Normal Page"
+        val incognitoTab = runtime.tabPool.openHumanTab("https://secret.example.com/private", switchToTab = true, isIncognito = true)
+        incognitoTab.title = "Private Page"
+
+        assertFalse(normalTab.isIncognito)
+        assertTrue(incognitoTab.isIncognito)
+
+        // Persist tabs state -> normal tab is saved, incognito tab MUST be excluded
+        runtime.persistTabsState()
+        val stateFile = File(app.filesDir, "state/tabs_state.json")
+        assertTrue("tabs_state.json should exist", stateFile.exists())
+        val parsed = JSONObject(stateFile.readText(Charsets.UTF_8))
+        val tabsArr = parsed.getJSONArray("tabs")
+        val savedUrls = (0 until tabsArr.length()).map { tabsArr.getJSONObject(it).getString("url") }
+        assertTrue(savedUrls.contains("https://example.com/normal"))
+        assertFalse("Incognito tab must never be persisted to tabs_state.json", savedUrls.contains("https://secret.example.com/private"))
+
+        // Simulate page finish history recording invariant on incognito vs normal
+        val historyBefore = runtime.history.size
+        runtime.tabPool.recordPageVisitIfAllowed(incognitoTab, "https://secret.example.com/private", "Private Page")
+        assertEquals("Incognito tab must not record history", historyBefore, runtime.history.size)
+
+        runtime.tabPool.recordPageVisitIfAllowed(normalTab, "https://example.com/normal", "Normal Page")
+        assertEquals(historyBefore + 1, runtime.history.size)
+        assertEquals("https://example.com/normal", runtime.history.first().url)
+
+        // Ambient capture (forceManual = false) MUST skip incognito tabs
+        val pendingBefore = runtime.ambientVault.items.size
+        runtime.tabPool.captureTabForAmbientOrManualReview(incognitoTab, forceManual = false)
+        assertEquals("Ambient capture must skip incognito tab", pendingBefore, runtime.ambientVault.items.size)
+    }
+
+    @Test
+    fun undoCloseTabRestoresNormalTabAndSkipsIncognitoTab() {
+        val t1 = runtime.tabPool.openHumanTab("https://docs.example.com/guide", switchToTab = true, isIncognito = false)
+        t1.title = "Developer Guide"
+
+        runtime.tabPool.closeTab(t1.tabId)
+        assertEquals(1, runtime.tabPool.recentlyClosedTabs.size)
+        assertNotNull(runtime.tabPool.lastUndoableClosedTab)
+        assertEquals("https://docs.example.com/guide", runtime.tabPool.lastUndoableClosedTab?.url)
+        assertEquals("Developer Guide", runtime.tabPool.lastUndoableClosedTab?.title)
+
+        val restored = runtime.tabPool.undoCloseLastTab()
+        assertNotNull(restored)
+        assertEquals("https://docs.example.com/guide", restored!!.url)
+        assertEquals("Developer Guide", restored.title)
+        assertEquals(restored.tabId, runtime.tabPool.activeTabId)
+        assertFalse(restored.isIncognito)
+        assertNull(runtime.tabPool.lastUndoableClosedTab)
+
+        // Closing an incognito tab must NOT push onto recentlyClosedTabs
+        val inc = runtime.tabPool.openHumanTab("https://private.example.com/secret", switchToTab = true, isIncognito = true)
+        inc.title = "Secret"
+        runtime.tabPool.closeTab(inc.tabId)
+        assertTrue("Closing incognito tab must not push to recentlyClosedTabs", runtime.tabPool.recentlyClosedTabs.isEmpty())
+        assertNull(runtime.tabPool.lastUndoableClosedTab)
+    }
+
+    @Test
+    fun switchAdjacentHumanTabCyclesCleanlyAndHandlesZeroOrOneTab() {
+        // 0 tabs: no crash
+        assertNull(runtime.tabPool.switchAdjacentHumanTab(+1))
+        assertNull(runtime.tabPool.switchAdjacentHumanTab(-1))
+
+        // 1 tab: stays on the single tab without crashing
+        val t1 = runtime.tabPool.openHumanTab("https://one.example.com", switchToTab = true)
+        assertEquals(t1.tabId, runtime.tabPool.switchAdjacentHumanTab(+1)?.tabId)
+        assertEquals(t1.tabId, runtime.tabPool.switchAdjacentHumanTab(-1)?.tabId)
+
+        // 3 human tabs (+ 1 agent tab that must be ignored during human swipe)
+        val t2 = runtime.tabPool.openHumanTab("https://two.example.com", switchToTab = false)
+        val t3 = runtime.tabPool.openHumanTab("https://three.example.com", switchToTab = false)
+        runtime.tabPool.tabs.add(
+            BrowserTabItem(
+                tabId = "agent_bg_1",
+                plane = TabPlane.AGENT,
+                initialUrl = "https://agent.example.com"
+            )
+        )
+        runtime.tabPool.activeTabId = t1.tabId
+
+        assertEquals(t2.tabId, runtime.tabPool.switchAdjacentHumanTab(+1)?.tabId)
+        assertEquals(t2.tabId, runtime.tabPool.activeTabId)
+
+        assertEquals(t3.tabId, runtime.tabPool.switchAdjacentHumanTab(+1)?.tabId)
+        assertEquals(t3.tabId, runtime.tabPool.activeTabId)
+
+        // Wrap around forward: t3 -> t1
+        assertEquals(t1.tabId, runtime.tabPool.switchAdjacentHumanTab(+1)?.tabId)
+        assertEquals(t1.tabId, runtime.tabPool.activeTabId)
+
+        // Wrap around backward: t1 -> t3
+        assertEquals(t3.tabId, runtime.tabPool.switchAdjacentHumanTab(-1)?.tabId)
+        assertEquals(t3.tabId, runtime.tabPool.activeTabId)
+    }
+
+    @Test
+    fun customizableQuickSitesPersistAcrossReload() {
+        // Starts with the 8 default quick sites
+        assertEquals(8, runtime.quickSites.size)
+
+        runtime.addQuickSite("Claude", "https://claude.ai")
+        assertTrue(runtime.quickSites.any { it.label == "Claude" && it.url == "https://claude.ai" })
+
+        runtime.removeQuickSite("https://www.zhihu.com")
+        assertFalse(runtime.quickSites.any { it.url == "https://www.zhihu.com" })
+
+        // Reload in a brand new BrowserRuntimeHub instance against the same SharedPreferences
+        val reloaded = BrowserRuntimeHub(app)
+        assertTrue("Added quick site should survive reload", reloaded.quickSites.any { it.label == "Claude" && it.url == "https://claude.ai" })
+        assertFalse("Removed quick site should stay removed after reload", reloaded.quickSites.any { it.url == "https://www.zhihu.com" })
+
+        reloaded.resetDefaultQuickSites()
+        assertEquals(8, reloaded.quickSites.size)
+        assertTrue(reloaded.quickSites.any { it.url == "https://www.zhihu.com" })
+    }
+
+    @Test
+    fun bookmarkUpdateDeleteAndSearchSyncObservableListAndDb() = runBlocking {
+        val url = "https://kotlinlang.org/docs/home.html"
+        runtime.addBookmark(url, "Kotlin Docs")
+        assertTrue(runtime.bookmarks.any { it.url == url && it.title == "Kotlin Docs" })
+
+        runtime.updateBookmarkTitle(url, "Kotlin Official Guide")
+        assertEquals("Kotlin Official Guide", runtime.bookmarks.first { it.url == url }.title)
+
+        // Wait briefly for IO coroutine to flush to SQLite
+        waitUntil {
+            runtime.db.listBookmarks().any { it.url == url && it.title == "Kotlin Official Guide" }
+        }
+        assertTrue(
+            "Updated title must persist in OmsBrowserDb",
+            runtime.db.listBookmarks().any { it.url == url && it.title == "Kotlin Official Guide" }
+        )
+
+        runtime.removeBookmark(url)
+        assertFalse(runtime.bookmarks.any { it.url == url })
+        waitUntil {
+            runtime.db.listBookmarks().none { it.url == url }
+        }
+        assertTrue(
+            "Deleted bookmark must be removed from OmsBrowserDb",
+            runtime.db.listBookmarks().none { it.url == url }
+        )
+    }
+
+    private fun waitUntil(timeoutMs: Long = 2000L, predicate: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (predicate()) return
+            Thread.sleep(25L)
+        }
+    }
+}

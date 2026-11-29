@@ -15,6 +15,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -72,7 +73,11 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -117,25 +122,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-private data class PinnedQuickSite(
-    val label: String,
-    val url: String,
-    val monogram: String,
-    val tint: Color,
-    val isProxied: Boolean
-)
-
-private val QUICK_LAUNCH_SITES = listOf(
-    PinnedQuickSite("Google", "https://www.google.com", "G", Color(0xFF3B82F6), true),
-    PinnedQuickSite("GitHub", "https://github.com", "GH", Color(0xFF6366F1), true),
-    PinnedQuickSite("YouTube", "https://m.youtube.com", "YT", Color(0xFFEF4444), true),
-    PinnedQuickSite("AI Studio", "https://aistudio.google.com", "AI", Color(0xFF14B8A6), true),
-    PinnedQuickSite("X 动态", "https://x.com", "X", Color(0xFF0EA5E9), true),
-    PinnedQuickSite("ArXiv", "https://arxiv.org", "Ar", Color(0xFFD97706), true),
-    PinnedQuickSite("飞书文档", "https://www.feishu.cn/drive/home/", "飞", Color(0xFF10B981), false),
-    PinnedQuickSite("知乎", "https://www.zhihu.com", "知", Color(0xFF2563EB), false)
-)
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun OmsBrowserScreen(
@@ -169,6 +155,7 @@ fun OmsBrowserScreen(
     var showQuickMenuSheet by remember { mutableStateOf(false) }
     var showSettingsSheet by remember { mutableStateOf(false) }
     var showBookmarksHistorySheet by remember { mutableStateOf(false) }
+    var showDownloadsSheet by remember { mutableStateOf(false) }
     var showDiagnosticsLabSheet by remember { mutableStateOf(false) }
     var showFindBar by remember { mutableStateOf(false) }
     var findQuery by remember { mutableStateOf("") }
@@ -211,14 +198,14 @@ fun OmsBrowserScreen(
     ) {
         val tab = activeTab ?: return@LaunchedEffect
         if (!runtime.settings.ambientCaptureEnabled || !activeTabEngaged) return@LaunchedEffect
-        if (tab.plane != TabPlane.HUMAN || tab.url.isBlank() || tab.isLoading || tab.loadError != null) return@LaunchedEffect
+        if (tab.plane != TabPlane.HUMAN || tab.isIncognito || tab.url.isBlank() || tab.isLoading || tab.loadError != null) return@LaunchedEffect
         delay(runtime.settings.ambientDwellSeconds * 1000L)
         val stillEngaged = AmbientVaultManager.shouldTriggerAmbientDwell(
             scrollDeltaPx = tab.maxScrollDeltaPx,
             isAppInForeground = runtime.isAppInForeground,
             hasVideoProgress = tab.maxVideoWatchedSec >= 10
         )
-        if (!tab.isLoading && tab.url.isNotBlank() && stillEngaged) {
+        if (!tab.isLoading && !tab.isIncognito && tab.url.isNotBlank() && stillEngaged) {
             runCatching { pool.captureTabForAmbientOrManualReview(tab, forceManual = false) }
         }
     }
@@ -226,8 +213,17 @@ fun OmsBrowserScreen(
     // Passive Mac Vault related-notes background prefetch (zero popups; surfaced quietly in `✦ 记忆`)
     LaunchedEffect(activeTab?.tabId, activeTab?.url, activeTab?.isLoading) {
         val tab = activeTab ?: return@LaunchedEffect
-        if (tab.plane == TabPlane.HUMAN && !tab.isLoading && tab.loadError == null && tab.url.startsWith("http")) {
+        if (tab.plane == TabPlane.HUMAN && !tab.isIncognito && !tab.isLoading && tab.loadError == null && tab.url.startsWith("http")) {
             runtime.vaultRelatedLookup.prefetchForTab(tab.title, tab.url)
+        }
+    }
+
+    // Auto-dismiss Undo Close Tab banner after 5 seconds
+    LaunchedEffect(pool.lastUndoableClosedTab) {
+        val memento = pool.lastUndoableClosedTab ?: return@LaunchedEffect
+        delay(5_000L)
+        if (pool.lastUndoableClosedTab == memento) {
+            pool.lastUndoableClosedTab = null
         }
     }
 
@@ -1194,6 +1190,58 @@ fun OmsBrowserScreen(
                     }
                 }
 
+                // Compact floating Undo Close Tab bar (auto-dismisses in 5s)
+                pool.lastUndoableClosedTab?.let { closed ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 5.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(palette.cardSurface)
+                            .border(0.7.dp, palette.strongBorder, RoundedCornerShape(14.dp))
+                            .padding(horizontal = 12.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "已关闭「${closed.title.ifBlank { closed.url }}」",
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = palette.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            TextButton(
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                onClick = {
+                                    pool.undoCloseLastTab()
+                                    BrowserFeedbackController.show("已恢复关闭的标签页", BrowserToastKind.SUCCESS)
+                                }
+                            ) {
+                                Text(
+                                    text = "撤销",
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.accent
+                                )
+                            }
+                            BrowserCircleIconButton(
+                                icon = BrowserIcons.Close,
+                                contentDescription = "关闭撤销提示",
+                                size = 24.dp,
+                                iconSize = 12.dp,
+                                contentColor = palette.textTertiary,
+                                onClick = { pool.lastUndoableClosedTab = null }
+                            )
+                        }
+                    }
+                }
+
                 // Selection-Triggered AI Floating Bar vs Sleek Bottom Capsule Dock
                 if (activeTab != null && activeTab.selectedText.isNotBlank()) {
                     SelectionFloatingActionBar(
@@ -1447,6 +1495,7 @@ fun OmsBrowserScreen(
                 activeTab = activeTab,
                 onOpenFindInPage = { showFindBar = true },
                 onOpenBookmarksHistory = { showBookmarksHistorySheet = true },
+                onOpenDownloads = { showDownloadsSheet = true },
                 onOpenProxyHub = {
                     proxySheetInitialTab = if (runtime.proxyNodeCount == 0) 1 else 0
                     showProxySheet = true
@@ -1566,6 +1615,19 @@ fun OmsBrowserScreen(
                     if (activeTab == null) pool.openHumanTab(url, true)
                     else pool.navigateTab(activeTab, url)
                 }
+            )
+        }
+    }
+
+    if (showDownloadsSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showDownloadsSheet = false },
+            containerColor = palette.sheetSurface,
+            contentColor = palette.textPrimary
+        ) {
+            DownloadManagerSheet(
+                runtime = runtime,
+                onDismiss = { showDownloadsSheet = false }
             )
         }
     }
@@ -1945,61 +2007,199 @@ private fun StartHomeScreen(
             }
         }
 
-        // Refined 4-Column Quick-Launch Squircle Grid
+        // Refined 4-Column Customizable Quick-Launch Squircle Grid
+        var isEditingQuickSites by remember { mutableStateOf(false) }
+        var showAddQuickSiteDialog by remember { mutableStateOf(false) }
+        var newSiteLabel by remember { mutableStateOf("") }
+        var newSiteUrl by remember { mutableStateOf("") }
+
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text("常用站点", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.textSecondary)
-            QUICK_LAUNCH_SITES.chunked(4).forEach { rowSites ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text("常用站点", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.textSecondary)
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
-                    rowSites.forEach { site ->
-                        val tileShape = RoundedCornerShape(16.dp)
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            modifier = Modifier
-                                .weight(1f)
-                                .browserBounceClick(scaleDown = 0.92f, shape = tileShape) {
-                                    onNavigateUrl(site.url)
-                                }
-                                .padding(vertical = 4.dp)
-                        ) {
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier
-                                    .size(50.dp)
-                                    .background(site.tint.copy(alpha = if (palette.isDark) 0.16f else 0.11f), tileShape)
-                                    .border(0.6.dp, site.tint.copy(alpha = 0.32f), tileShape)
-                            ) {
-                                Text(
-                                    text = site.monogram,
-                                    fontSize = 16.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = site.tint
-                                )
-                                if (site.isProxied) {
-                                    Box(
-                                        modifier = Modifier
-                                            .align(Alignment.TopEnd)
-                                            .padding(4.dp)
-                                            .size(5.5.dp)
-                                            .background(palette.accent, CircleShape)
-                                    )
-                                }
+                    if (isEditingQuickSites) {
+                        TextButton(
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            onClick = {
+                                runtime.resetDefaultQuickSites()
+                                isEditingQuickSites = false
+                                BrowserFeedbackController.show("已恢复默认常用站点", BrowserToastKind.INFO)
                             }
-                            Spacer(Modifier.height(6.dp))
-                            Text(
-                                text = site.label,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = palette.textPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                        ) {
+                            Text("恢复默认", fontSize = 11.5.sp, color = palette.textTertiary)
+                        }
+                    }
+                    TextButton(
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        onClick = {
+                            newSiteLabel = ""
+                            newSiteUrl = ""
+                            showAddQuickSiteDialog = true
+                        }
+                    ) {
+                        Text("+ 添加", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.accent)
+                    }
+                    TextButton(
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        onClick = { isEditingQuickSites = !isEditingQuickSites }
+                    ) {
+                        Text(
+                            if (isEditingQuickSites) "完成" else "编辑",
+                            fontSize = 12.sp,
+                            color = if (isEditingQuickSites) palette.accent else palette.textSecondary
+                        )
+                    }
+                }
+            }
+            if (runtime.quickSites.isEmpty()) {
+                BrowserSurfaceCard(
+                    cornerRadius = 14.dp,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("暂无常用站点，点右上角「+ 添加」自定义常用入口。", fontSize = 12.5.sp, color = palette.textSecondary)
+                }
+            } else {
+                runtime.quickSites.toList().chunked(4).forEach { rowSites ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        rowSites.forEach { site ->
+                            val siteTint = Color(site.tintHex)
+                            val tileShape = RoundedCornerShape(16.dp)
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .browserBounceClick(scaleDown = 0.92f, shape = tileShape) {
+                                        if (isEditingQuickSites) {
+                                            runtime.removeQuickSite(site.url)
+                                            BrowserFeedbackController.show("已移除「${site.label}」", BrowserToastKind.INFO)
+                                        } else {
+                                            onNavigateUrl(site.url)
+                                        }
+                                    }
+                                    .padding(vertical = 4.dp)
+                            ) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .size(50.dp)
+                                        .background(siteTint.copy(alpha = if (palette.isDark) 0.16f else 0.11f), tileShape)
+                                        .border(
+                                            0.6.dp,
+                                            if (isEditingQuickSites) palette.warning.copy(alpha = 0.6f) else siteTint.copy(alpha = 0.32f),
+                                            tileShape
+                                        )
+                                ) {
+                                    Text(
+                                        text = site.monogram,
+                                        fontSize = 16.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = siteTint
+                                    )
+                                    if (isEditingQuickSites) {
+                                        Box(
+                                            contentAlignment = Alignment.Center,
+                                            modifier = Modifier
+                                                .align(Alignment.TopEnd)
+                                                .padding(3.dp)
+                                                .size(16.dp)
+                                                .background(palette.danger, CircleShape)
+                                        ) {
+                                            Icon(
+                                                imageVector = BrowserIcons.Close,
+                                                contentDescription = "移除站点",
+                                                tint = Color.White,
+                                                modifier = Modifier.size(10.dp)
+                                            )
+                                        }
+                                    } else if (site.isProxied) {
+                                        Box(
+                                            modifier = Modifier
+                                                .align(Alignment.TopEnd)
+                                                .padding(4.dp)
+                                                .size(5.5.dp)
+                                                .background(palette.accent, CircleShape)
+                                        )
+                                    }
+                                }
+                                Spacer(Modifier.height(6.dp))
+                                Text(
+                                    text = site.label,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = palette.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        repeat(4 - rowSites.size) {
+                            Spacer(Modifier.weight(1f))
                         }
                     }
                 }
             }
+        }
+
+        if (showAddQuickSiteDialog) {
+            AlertDialog(
+                onDismissRequest = { showAddQuickSiteDialog = false },
+                containerColor = palette.sheetSurface,
+                titleContentColor = palette.textPrimary,
+                textContentColor = palette.textSecondary,
+                title = { Text("添加常用站点", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedTextField(
+                            value = newSiteLabel,
+                            onValueChange = { newSiteLabel = it },
+                            label = { Text("名称") },
+                            placeholder = { Text("例如：Claude", fontSize = 13.sp) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = newSiteUrl,
+                            onValueChange = { newSiteUrl = it },
+                            label = { Text("网址") },
+                            placeholder = { Text("https://claude.ai", fontSize = 13.sp) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        enabled = newSiteUrl.trim().isNotEmpty(),
+                        onClick = {
+                            val added = runtime.addQuickSite(newSiteLabel, newSiteUrl)
+                            showAddQuickSiteDialog = false
+                            if (added != null) {
+                                BrowserFeedbackController.show("已添加常用站点「${added.label}」", BrowserToastKind.SUCCESS)
+                            }
+                        }
+                    ) {
+                        Text("添加", color = palette.accent, fontWeight = FontWeight.SemiBold)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showAddQuickSiteDialog = false }) {
+                        Text("取消", color = palette.textSecondary)
+                    }
+                }
+            )
         }
 
         // Recent History Chips (Clean editorial list when history exists)
@@ -2089,7 +2289,11 @@ private fun FloatingCapsuleBottomDock(
 ) {
     val palette = BrowserTheme.colors
     val pool = runtime.tabPool
+    val density = LocalDensity.current
+    val haptic = LocalHapticFeedback.current
+    val swipeThresholdPx = remember(density) { with(density) { 56.dp.toPx() } }
     val url = activeTab?.url.orEmpty()
+    val isIncognito = activeTab?.isIncognito == true
     val host = remember(url) {
         runCatching { Uri.parse(url).host?.removePrefix("www.").orEmpty() }.getOrDefault("")
     }
@@ -2118,7 +2322,7 @@ private fun FloatingCapsuleBottomDock(
                 onClick = onBack
             )
 
-            // Center Floating Domain / Search Capsule
+            // Center Floating Domain / Search Capsule (supports horizontal swipe to switch adjacent tabs!)
             val capsuleShape = RoundedCornerShape(21.dp)
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -2128,7 +2332,40 @@ private fun FloatingCapsuleBottomDock(
                     .shadow(elevation = if (palette.isDark) 0.dp else 1.5.dp, shape = capsuleShape, clip = false)
                     .clip(capsuleShape)
                     .background(palette.pillSurface, capsuleShape)
-                    .border(0.7.dp, palette.strongBorder, capsuleShape)
+                    .border(
+                        0.7.dp,
+                        if (isIncognito) palette.accent.copy(alpha = 0.65f) else palette.strongBorder,
+                        capsuleShape
+                    )
+                    .pointerInput(pool.humanTabs.size, activeTab?.tabId) {
+                        var accumulatedDx = 0f
+                        detectHorizontalDragGestures(
+                            onDragStart = { accumulatedDx = 0f },
+                            onHorizontalDrag = { _, dragAmount ->
+                                accumulatedDx += dragAmount
+                            },
+                            onDragEnd = {
+                                val delta = when {
+                                    accumulatedDx <= -swipeThresholdPx -> +1
+                                    accumulatedDx >= swipeThresholdPx -> -1
+                                    else -> 0
+                                }
+                                if (delta != 0 && pool.humanTabs.size > 1) {
+                                    val prevId = pool.activeTabId
+                                    val switched = pool.switchAdjacentHumanTab(delta)
+                                    if (switched != null && switched.tabId != prevId) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        val label = switched.title.ifBlank {
+                                            if (switched.isIncognito) "无痕标签页" else "新标签页"
+                                        }
+                                        BrowserFeedbackController.show("切换至「${label.take(18)}」")
+                                    }
+                                }
+                                accumulatedDx = 0f
+                            },
+                            onDragCancel = { accumulatedDx = 0f }
+                        )
+                    }
                     .padding(horizontal = 6.dp)
             ) {
                 // Shield / Lock button inside left of capsule -> opens Proxy Hub directly!
@@ -2149,17 +2386,30 @@ private fun FloatingCapsuleBottomDock(
                     Icon(shieldIcon, contentDescription = "分流网关与站点保护", tint = shieldTint, modifier = Modifier.size(16.dp))
                 }
 
-                // Clean Domain / Title Trigger
-                Box(
-                    contentAlignment = Alignment.CenterStart,
+                // Clean Domain / Title Trigger + Subtle Incognito Badge
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                     modifier = Modifier
                         .weight(1f)
                         .height(41.dp)
                         .clickable(onClick = onTapOmnibar)
                         .padding(horizontal = 4.dp)
                 ) {
+                    if (isIncognito) {
+                        Text(
+                            text = "无痕",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.accent,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(palette.accentSoft)
+                                .padding(horizontal = 5.dp, vertical = 1.dp)
+                        )
+                    }
                     Text(
-                        text = host.ifBlank { "搜索或输入网址" },
+                        text = host.ifBlank { if (isIncognito) "无痕搜索或输入网址" else "搜索或输入网址" },
                         fontSize = 14.sp,
                         fontWeight = if (host.isNotEmpty()) FontWeight.Medium else FontWeight.Normal,
                         color = if (host.isNotEmpty()) palette.textPrimary else palette.textTertiary,

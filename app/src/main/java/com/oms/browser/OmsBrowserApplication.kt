@@ -5,6 +5,8 @@ import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.Uri
+import android.util.Base64
 import android.webkit.WebView
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -78,6 +80,14 @@ data class VaultCuratedNote(
     val url: String,
     val summaryMarkdown: String,
     val savedAtMs: Long = System.currentTimeMillis()
+)
+
+data class QuickLaunchSiteEntry(
+    val label: String,
+    val url: String,
+    val monogram: String,
+    val tintHex: Long,
+    val isProxied: Boolean
 )
 
 class OmsBrowserApplication : Application() {
@@ -201,6 +211,38 @@ class BrowserRuntimeHub(private val appContext: Context) {
     val bookmarks = mutableStateListOf<BookmarkEntry>()
     val history = mutableStateListOf<HistoryEntry>()
     val curatedVaultNotes = mutableStateListOf<VaultCuratedNote>()
+    val quickSites = mutableStateListOf<QuickLaunchSiteEntry>()
+
+    companion object {
+        private const val PREF_QUICK_SITES_V1 = "custom_quick_sites_v1"
+        private const val MAX_MAC_INBOX_PUSH_BYTES = 25L * 1024L * 1024L
+
+        val DEFAULT_QUICK_SITES: List<QuickLaunchSiteEntry> = listOf(
+            QuickLaunchSiteEntry("Google", "https://www.google.com", "G", 0xFF3B82F6L, true),
+            QuickLaunchSiteEntry("GitHub", "https://github.com", "GH", 0xFF6366F1L, true),
+            QuickLaunchSiteEntry("YouTube", "https://m.youtube.com", "YT", 0xFFEF4444L, true),
+            QuickLaunchSiteEntry("AI Studio", "https://aistudio.google.com", "AI", 0xFF14B8A6L, true),
+            QuickLaunchSiteEntry("X 动态", "https://x.com", "X", 0xFF0EA5E9L, true),
+            QuickLaunchSiteEntry("ArXiv", "https://arxiv.org", "Ar", 0xFFD97706L, true),
+            QuickLaunchSiteEntry("飞书文档", "https://www.feishu.cn/drive/home/", "飞", 0xFF10B981L, false),
+            QuickLaunchSiteEntry("知乎", "https://www.zhihu.com", "知", 0xFF2563EBL, false)
+        )
+
+        private val QUICK_SITE_TINT_PALETTE = longArrayOf(
+            0xFF3B82F6L,
+            0xFF6366F1L,
+            0xFF14B8A6L,
+            0xFF0EA5E9L,
+            0xFFD97706L,
+            0xFF10B981L,
+            0xFFEC4899L,
+            0xFF8B5CF6L
+        )
+    }
+
+    init {
+        loadQuickSitesFromPrefs()
+    }
 
     private val directSubscriptionClient = OkHttpClient.Builder()
         .proxy(Proxy.NO_PROXY)
@@ -499,12 +541,172 @@ class BrowserRuntimeHub(private val appContext: Context) {
         }
     }
 
+    fun updateBookmarkTitle(url: String, newTitle: String) {
+        val cleanUrl = url.trim()
+        val cleanTitle = newTitle.trim()
+        if (cleanUrl.isEmpty() || cleanTitle.isEmpty()) return
+        val idx = bookmarks.indexOfFirst { it.url == cleanUrl }
+        val updated = if (idx >= 0) {
+            bookmarks[idx].copy(title = cleanTitle).also { bookmarks[idx] = it }
+        } else {
+            BookmarkEntry(cleanUrl, cleanTitle).also { bookmarks.add(0, it) }
+        }
+        scope.launch(Dispatchers.IO) {
+            runCatching { db.upsertBookmark(updated.url, updated.title, addedAtMs = updated.addedAtMs) }
+        }
+    }
+
     fun removeBookmark(url: String) {
         val clean = url.trim()
         if (clean.isEmpty()) return
         bookmarks.removeAll { it.url == clean }
         scope.launch(Dispatchers.IO) {
             runCatching { db.deleteBookmark(clean) }
+        }
+    }
+
+    fun addQuickSite(label: String, url: String): QuickLaunchSiteEntry? {
+        val rawUrl = url.trim()
+        if (rawUrl.isEmpty()) return null
+        val normalizedUrl = if (rawUrl.startsWith("http://", ignoreCase = true) || rawUrl.startsWith("https://", ignoreCase = true)) {
+            rawUrl
+        } else {
+            "https://$rawUrl"
+        }
+        val host = runCatching { Uri.parse(normalizedUrl).host?.removePrefix("www.").orEmpty() }.getOrDefault("")
+        val cleanLabel = label.trim().ifBlank { host.ifBlank { normalizedUrl } }
+        val monogram = deriveQuickSiteMonogram(cleanLabel, host)
+        val tintIdx = kotlin.math.abs((host.ifBlank { cleanLabel }).hashCode()) % QUICK_SITE_TINT_PALETTE.size
+        val isProxied = host.isNotBlank() && ruleEngine.decide(host).action == RouteAction.STRICT_PROXY
+        val entry = QuickLaunchSiteEntry(
+            label = cleanLabel,
+            url = normalizedUrl,
+            monogram = monogram,
+            tintHex = QUICK_SITE_TINT_PALETTE[tintIdx],
+            isProxied = isProxied
+        )
+        val existingIdx = quickSites.indexOfFirst { it.url.equals(normalizedUrl, ignoreCase = true) }
+        if (existingIdx >= 0) {
+            quickSites[existingIdx] = entry
+        } else {
+            quickSites.add(entry)
+        }
+        persistQuickSites()
+        return entry
+    }
+
+    fun removeQuickSite(url: String) {
+        val clean = url.trim()
+        if (clean.isEmpty()) return
+        val removed = quickSites.removeAll { it.url.equals(clean, ignoreCase = true) }
+        if (removed) {
+            persistQuickSites()
+        }
+    }
+
+    fun resetDefaultQuickSites() {
+        quickSites.clear()
+        quickSites.addAll(DEFAULT_QUICK_SITES)
+        prefs.edit().remove(PREF_QUICK_SITES_V1).apply()
+    }
+
+    private fun deriveQuickSiteMonogram(label: String, host: String): String {
+        val src = label.trim().ifBlank { host.trim() }
+        if (src.isEmpty()) return "★"
+        val first = src.first()
+        return if (first.code > 127) {
+            first.toString()
+        } else {
+            val letters = src.filter { it.isLetterOrDigit() }
+            when {
+                letters.length >= 2 -> letters.substring(0, 2).uppercase()
+                letters.isNotEmpty() -> letters.uppercase()
+                else -> first.uppercaseChar().toString()
+            }
+        }
+    }
+
+    private fun loadQuickSitesFromPrefs() {
+        val raw = prefs.getString(PREF_QUICK_SITES_V1, null)
+        quickSites.clear()
+        if (raw == null) {
+            quickSites.addAll(DEFAULT_QUICK_SITES)
+            return
+        }
+        val parsed = runCatching {
+            val arr = JSONArray(raw)
+            val list = ArrayList<QuickLaunchSiteEntry>(arr.length())
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                val u = o.optString("url").trim()
+                val l = o.optString("label").trim()
+                if (u.isNotEmpty() && l.isNotEmpty()) {
+                    list.add(
+                        QuickLaunchSiteEntry(
+                            label = l,
+                            url = u,
+                            monogram = o.optString("monogram").ifBlank { deriveQuickSiteMonogram(l, u) },
+                            tintHex = o.optLong("tintHex", 0xFF3B82F6L),
+                            isProxied = o.optBoolean("isProxied", false)
+                        )
+                    )
+                }
+            }
+            list
+        }.getOrNull()
+        if (parsed != null) {
+            quickSites.addAll(parsed)
+        } else {
+            quickSites.addAll(DEFAULT_QUICK_SITES)
+        }
+    }
+
+    private fun persistQuickSites() {
+        val arr = JSONArray()
+        quickSites.forEach { s ->
+            arr.put(
+                JSONObject()
+                    .put("label", s.label)
+                    .put("url", s.url)
+                    .put("monogram", s.monogram)
+                    .put("tintHex", s.tintHex)
+                    .put("isProxied", s.isProxied)
+            )
+        }
+        prefs.edit().putString(PREF_QUICK_SITES_V1, arr.toString()).apply()
+    }
+
+    suspend fun pushDownloadedFileToMacInbox(file: File): Pair<Boolean, String> {
+        if (!file.exists() || !file.isFile) {
+            return false to "文件不存在或已移除"
+        }
+        val sizeBytes = file.length()
+        if (sizeBytes > MAX_MAC_INBOX_PUSH_BYTES) {
+            return false to "文件超过 25 MB 限制，无法推送至 Mac Inbox"
+        }
+        val encoded = withContext(Dispatchers.IO) {
+            runCatching {
+                val bytes = file.readBytes()
+                Base64.encodeToString(bytes, Base64.NO_WRAP)
+            }
+        }.getOrElse { err ->
+            return false to "读取文件失败：${err.message}"
+        }
+        val resp = hostBridge.call(
+            method = "mac.inbox.push_file",
+            params = JSONObject()
+                .put("fileName", file.name)
+                .put("contentBase64", encoded)
+                .put("sourceUrl", ""),
+            timeoutMs = 20_000L
+        )
+        return if (resp.optBoolean("ok", false)) {
+            val savedPath = resp.optString("savedPath").trim()
+            val detail = if (savedPath.isNotEmpty()) savedPath else file.name
+            true to "已推送至 Mac Inbox：$detail"
+        } else {
+            val reason = resp.optString("message").ifBlank { resp.optString("code", "Mac 未连接或推送失败") }
+            false to "推送失败：$reason"
         }
     }
 
@@ -517,6 +719,13 @@ class BrowserRuntimeHub(private val appContext: Context) {
         while (history.size > 120) history.removeLast()
         scope.launch(Dispatchers.IO) {
             runCatching { db.recordHistory(entry.url, entry.title, visitedAtMs = entry.visitedAtMs) }
+        }
+    }
+
+    fun clearHistory() {
+        history.clear()
+        scope.launch(Dispatchers.IO) {
+            runCatching { db.clearHistory() }
         }
     }
 
@@ -548,8 +757,11 @@ class BrowserRuntimeHub(private val appContext: Context) {
 
     fun persistTabsState() {
         val arr = JSONArray()
+        val persistedIds = HashSet<String>()
         tabPool.tabs.take(24).forEach { t ->
+            if (t.isIncognito) return@forEach
             if (t.url.isBlank() && t.plane == TabPlane.HUMAN) return@forEach
+            persistedIds.add(t.tabId)
             arr.put(
                 JSONObject()
                     .put("tabId", t.tabId)
@@ -563,8 +775,9 @@ class BrowserRuntimeHub(private val appContext: Context) {
                     .put("awaitingLogin", t.awaitingHumanLogin)
             )
         }
+        val activeToSave = tabPool.activeTabId?.takeIf { it in persistedIds } ?: ""
         val root = JSONObject()
-            .put("activeTabId", tabPool.activeTabId ?: "")
+            .put("activeTabId", activeToSave)
             .put("tabs", arr)
         val target = File(stateDir, "tabs_state.json")
         val tmp = File(stateDir, "tabs_state.json.tmp")

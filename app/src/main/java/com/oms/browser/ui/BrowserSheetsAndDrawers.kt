@@ -30,6 +30,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
@@ -305,6 +306,18 @@ fun ProxyAndSiteShieldSheet(
                                 Text("记住本站白名单", fontSize = 12.sp, color = palette.textSecondary)
                             }
                         }
+                        Spacer(Modifier.height(8.dp))
+                        BrowserSecondaryButton(
+                            label = "清除本站 Cookie 与缓存",
+                            icon = BrowserIcons.Trash,
+                            contentColor = palette.warning,
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                runtime.tabPool.clearSiteDataForHost(host)
+                                BrowserFeedbackController.show("已清除 $host 的 Cookie 与站点缓存", BrowserToastKind.SUCCESS)
+                                onDismiss()
+                            }
+                        )
                     }
                 } else {
                     BrowserSurfaceCard {
@@ -794,6 +807,7 @@ fun QuickMenuAndThemeSheet(
     activeTab: BrowserTabItem?,
     onOpenFindInPage: () -> Unit,
     onOpenBookmarksHistory: () -> Unit,
+    onOpenDownloads: () -> Unit = {},
     onOpenProxyHub: () -> Unit,
     onOpenSettings: () -> Unit = {},
     onRequestSetDefaultBrowser: () -> Unit = {},
@@ -1201,6 +1215,52 @@ fun QuickMenuAndThemeSheet(
                     }
                 )
             }
+
+            // Download Manager quick entry bar
+            val downloadCount = remember {
+                runtime.downloadsDir.listFiles()?.count { it.isFile } ?: 0
+            }
+            BrowserSurfaceCard(
+                cornerRadius = 15.dp,
+                containerColor = palette.cardSurface,
+                borderColor = palette.hairline,
+                contentPadding = PaddingValues(horizontal = 13.dp, vertical = 10.dp),
+                onClick = {
+                    onDismiss()
+                    onOpenDownloads()
+                }
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(BrowserIcons.Download, contentDescription = null, tint = palette.accent, modifier = Modifier.size(18.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("下载管理", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                            Text(
+                                if (downloadCount > 0) "已保存 $downloadCount 个文件 · 支持 PDF 直读与推送 Mac Inbox"
+                                else "查看已下载的 PDF 与附件 · 支持推送至 Mac Inbox",
+                                fontSize = 11.5.sp,
+                                color = palette.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    Text(
+                        text = if (downloadCount > 0) "$downloadCount 项 ›" else "查看 ›",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.accent
+                    )
+                }
+            }
         }
 
         HorizontalDivider(color = palette.hairline)
@@ -1389,7 +1449,7 @@ fun DualPlaneTabGridSheet(
         mutableStateOf(if (pool.agentAttentionCount > 0) TabPlane.AGENT else TabPlane.HUMAN)
     }
     val list = if (selectedPlane == TabPlane.HUMAN) pool.humanTabs else pool.agentTabs
-    val httpHumanTabs = pool.humanTabs.filter { MacChromeHandoffManager.isValidHttpUrl(it.url) }
+    val httpHumanTabs = pool.humanTabs.filter { !it.isIncognito && MacChromeHandoffManager.isValidHttpUrl(it.url) }
     var batchSendingToMac by remember { mutableStateOf(false) }
 
     Column(
@@ -1513,18 +1573,31 @@ fun DualPlaneTabGridSheet(
                                     Text(monogram.toString(), fontSize = 11.sp, fontWeight = FontWeight.Bold, color = palette.accent)
                                 }
                                 Text(
-                                    host.ifBlank { "起始页" },
+                                    host.ifBlank { if (tab.isIncognito) "无痕页" else "起始页" },
                                     fontSize = 11.sp,
                                     color = palette.textTertiary,
                                     maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
                                 )
+                                if (tab.isIncognito) {
+                                    Text(
+                                        text = "无痕",
+                                        fontSize = 9.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = palette.accent,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(palette.accentSoft)
+                                            .padding(horizontal = 5.dp, vertical = 1.dp)
+                                    )
+                                }
                             }
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(2.dp)
                             ) {
-                                if (tab.plane == TabPlane.HUMAN && MacChromeHandoffManager.isValidHttpUrl(tab.url)) {
+                                if (tab.plane == TabPlane.HUMAN && !tab.isIncognito && MacChromeHandoffManager.isValidHttpUrl(tab.url)) {
                                     Box(
                                         contentAlignment = Alignment.Center,
                                         modifier = Modifier
@@ -1588,13 +1661,17 @@ fun DualPlaneTabGridSheet(
 
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             if (selectedPlane == TabPlane.HUMAN && list.size > 1) {
-                BrowserSecondaryButton(
-                    label = "新建空白页并清理",
+                BrowserCircleIconButton(
                     icon = BrowserIcons.Trash,
+                    contentDescription = "清理全部并新建空白页",
+                    size = 38.dp,
+                    iconSize = 17.dp,
+                    containerColor = palette.subtleSurface,
+                    borderColor = palette.hairline,
                     onClick = {
                         list.map { it.tabId }.forEach { pool.closeTab(it) }
                         pool.openHumanTab("", switchToTab = true)
@@ -1602,12 +1679,21 @@ fun DualPlaneTabGridSheet(
                         onDismiss()
                     }
                 )
-            } else {
-                Spacer(Modifier.width(4.dp))
             }
+            BrowserSecondaryButton(
+                label = "+ 无痕标签",
+                icon = BrowserIcons.Lock,
+                modifier = Modifier.weight(1f),
+                onClick = {
+                    pool.openHumanTab("", switchToTab = true, isIncognito = true)
+                    BrowserFeedbackController.show("已开启无痕标签（不记录历史与沉淀）", BrowserToastKind.INFO)
+                    onDismiss()
+                }
+            )
             BrowserPrimaryButton(
                 label = "新建标签页",
                 icon = BrowserIcons.Plus,
+                modifier = Modifier.weight(1f),
                 onClick = {
                     pool.openHumanTab("", switchToTab = true)
                     runtime.persistTabsState()
@@ -1620,7 +1706,7 @@ fun DualPlaneTabGridSheet(
 }
 
 /**
- * 4. Bookmarks & History Sheet
+ * 4. Bookmarks & History Sheet (Search, Inline Rename/Delete, Clear History)
  */
 @Composable
 fun BookmarksAndHistorySheet(
@@ -1629,7 +1715,23 @@ fun BookmarksAndHistorySheet(
 ) {
     val palette = BrowserTheme.colors
     var tab by remember { mutableIntStateOf(0) }
-    val items = if (tab == 0) runtime.bookmarks.map { it.title to it.url } else runtime.history.map { it.title to it.url }
+    var searchQuery by remember { mutableStateOf("") }
+    var editingBookmarkUrl by remember { mutableStateOf<String?>(null) }
+    var editingBookmarkTitle by remember { mutableStateOf("") }
+
+    val needle = searchQuery.trim()
+    val filteredBookmarks = remember(runtime.bookmarks.toList(), needle) {
+        if (needle.isEmpty()) runtime.bookmarks.toList()
+        else runtime.bookmarks.filter {
+            it.title.contains(needle, ignoreCase = true) || it.url.contains(needle, ignoreCase = true)
+        }
+    }
+    val filteredHistory = remember(runtime.history.toList(), needle) {
+        if (needle.isEmpty()) runtime.history.toList()
+        else runtime.history.filter {
+            it.title.contains(needle, ignoreCase = true) || it.url.contains(needle, ignoreCase = true)
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -1649,28 +1751,197 @@ fun BookmarksAndHistorySheet(
             modifier = Modifier.fillMaxWidth()
         )
 
-        if (items.isEmpty()) {
-            BrowserSurfaceCard(modifier = Modifier.fillMaxWidth()) {
-                Text(
-                    if (tab == 0) "暂无收藏的书签" else "暂无历史浏览记录",
-                    fontSize = 13.sp,
-                    color = palette.textSecondary
+        OutlinedTextField(
+            value = searchQuery,
+            onValueChange = { searchQuery = it },
+            placeholder = { Text("搜索书签或历史…", fontSize = 13.sp) },
+            leadingIcon = {
+                Icon(
+                    imageVector = BrowserIcons.Search,
+                    contentDescription = null,
+                    tint = palette.textTertiary,
+                    modifier = Modifier.size(16.dp)
+                )
+            },
+            trailingIcon = {
+                if (searchQuery.isNotEmpty()) {
+                    BrowserCircleIconButton(
+                        icon = BrowserIcons.Close,
+                        contentDescription = "清除搜索",
+                        size = 26.dp,
+                        iconSize = 13.dp,
+                        onClick = { searchQuery = "" }
+                    )
+                }
+            },
+            singleLine = true,
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        if (tab == 1 && runtime.history.isNotEmpty()) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End
+            ) {
+                BrowserSecondaryButton(
+                    label = "清空历史",
+                    icon = BrowserIcons.Trash,
+                    contentColor = palette.warning,
+                    height = 32.dp,
+                    onClick = {
+                        runtime.clearHistory()
+                        BrowserFeedbackController.show("已清空浏览历史记录", BrowserToastKind.INFO)
+                    }
                 )
             }
+        }
+
+        if (tab == 0) {
+            if (filteredBookmarks.isEmpty()) {
+                BrowserSurfaceCard(modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        if (needle.isNotEmpty()) "未找到包含「$needle」的书签" else "暂无收藏的书签",
+                        fontSize = 13.sp,
+                        color = palette.textSecondary
+                    )
+                }
+            } else {
+                filteredBookmarks.take(60).forEach { entry ->
+                    BrowserSurfaceCard(
+                        cornerRadius = 14.dp,
+                        contentPadding = PaddingValues(horizontal = 13.dp, vertical = 10.dp),
+                        onClick = { onNavigate(entry.url) }
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    entry.title,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = palette.textPrimary
+                                )
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    entry.url,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    fontSize = 11.5.sp,
+                                    color = palette.textTertiary
+                                )
+                            }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                TextButton(
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                    onClick = {
+                                        editingBookmarkUrl = entry.url
+                                        editingBookmarkTitle = entry.title
+                                    }
+                                ) {
+                                    Text("重命名", fontSize = 11.5.sp, color = palette.accent)
+                                }
+                                BrowserCircleIconButton(
+                                    icon = BrowserIcons.Trash,
+                                    contentDescription = "删除书签",
+                                    size = 30.dp,
+                                    iconSize = 14.5.dp,
+                                    contentColor = palette.textTertiary,
+                                    onClick = {
+                                        runtime.removeBookmark(entry.url)
+                                        BrowserFeedbackController.show("已移除书签", BrowserToastKind.INFO)
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
         } else {
-            items.take(40).forEach { (title, url) ->
-                BrowserSurfaceCard(
-                    cornerRadius = 14.dp,
-                    contentPadding = PaddingValues(horizontal = 13.dp, vertical = 10.dp),
-                    onClick = { onNavigate(url) }
-                ) {
-                    Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary)
-                    Spacer(Modifier.height(2.dp))
-                    Text(url, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 11.5.sp, color = palette.textTertiary)
+            if (filteredHistory.isEmpty()) {
+                BrowserSurfaceCard(modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        if (needle.isNotEmpty()) "未找到包含「$needle」的浏览历史" else "暂无历史浏览记录",
+                        fontSize = 13.sp,
+                        color = palette.textSecondary
+                    )
+                }
+            } else {
+                filteredHistory.take(60).forEach { entry ->
+                    BrowserSurfaceCard(
+                        cornerRadius = 14.dp,
+                        contentPadding = PaddingValues(horizontal = 13.dp, vertical = 10.dp),
+                        onClick = { onNavigate(entry.url) }
+                    ) {
+                        Text(
+                            entry.title,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = palette.textPrimary
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            entry.url,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            fontSize = 11.5.sp,
+                            color = palette.textTertiary
+                        )
+                    }
                 }
             }
         }
         Spacer(Modifier.height(12.dp))
+    }
+
+    editingBookmarkUrl?.let { targetUrl ->
+        AlertDialog(
+            onDismissRequest = { editingBookmarkUrl = null },
+            containerColor = palette.sheetSurface,
+            titleContentColor = palette.textPrimary,
+            textContentColor = palette.textSecondary,
+            title = { Text("重命名书签", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(targetUrl, fontSize = 11.5.sp, color = palette.textTertiary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    OutlinedTextField(
+                        value = editingBookmarkTitle,
+                        onValueChange = { editingBookmarkTitle = it },
+                        placeholder = { Text("输入新的书签标题", fontSize = 13.sp) },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = editingBookmarkTitle.trim().isNotEmpty(),
+                    onClick = {
+                        runtime.updateBookmarkTitle(targetUrl, editingBookmarkTitle.trim())
+                        editingBookmarkUrl = null
+                        BrowserFeedbackController.show("已更新书签标题", BrowserToastKind.SUCCESS)
+                    }
+                ) {
+                    Text("保存", color = palette.accent, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingBookmarkUrl = null }) {
+                    Text("取消", color = palette.textSecondary)
+                }
+            }
+        )
     }
 }
 

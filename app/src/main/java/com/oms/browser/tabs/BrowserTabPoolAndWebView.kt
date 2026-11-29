@@ -20,6 +20,7 @@ import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
+import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
@@ -92,6 +93,12 @@ data class TabLoadErrorInfo(
     val gatewayDetail: String
 )
 
+data class ClosedTabMemento(
+    val url: String,
+    val title: String,
+    val closedAtMs: Long = System.currentTimeMillis()
+)
+
 class TouchUnimpededWebView(context: Context) : WebView(context) {
     override fun dispatchTouchEvent(ev: MotionEvent?): Boolean {
         when (ev?.actionMasked) {
@@ -109,7 +116,8 @@ class BrowserTabItem(
     var plane: TabPlane,
     initialUrl: String,
     val boundTaskId: String? = null,
-    val boundPageId: String? = null
+    val boundPageId: String? = null,
+    val isIncognito: Boolean = false
 ) {
     var documentId by mutableStateOf(java.util.UUID.randomUUID().toString())
         internal set
@@ -165,6 +173,8 @@ class BrowserTabPool(
     }
 
     val tabs = mutableStateListOf<BrowserTabItem>()
+    val recentlyClosedTabs = mutableStateListOf<ClosedTabMemento>()
+    var lastUndoableClosedTab by mutableStateOf<ClosedTabMemento?>(null)
     var activeTabId by mutableStateOf<String?>(null)
     var fullscreenCustomView by mutableStateOf<View?>(null)
     private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
@@ -201,12 +211,17 @@ class BrowserTabPool(
         }
     }
 
-    fun openHumanTab(url: String, switchToTab: Boolean = true): BrowserTabItem {
+    fun openHumanTab(
+        url: String,
+        switchToTab: Boolean = true,
+        isIncognito: Boolean = false
+    ): BrowserTabItem {
         val clean = normalizeInputToUrl(url)
         val tab = BrowserTabItem(
             tabId = "tab_${System.currentTimeMillis()}_${tabs.size}",
             plane = TabPlane.HUMAN,
-            initialUrl = clean
+            initialUrl = clean,
+            isIncognito = isIncognito
         )
         tabs.add(tab)
         if (switchToTab || activeTabId == null) {
@@ -270,9 +285,29 @@ class BrowserTabPool(
         removed.pdfState = null
         removed.isPdfLoading = false
         runtime.bilingualTranslator.cancelForTab(removed)
+        if (!removed.isIncognito &&
+            removed.plane == TabPlane.HUMAN &&
+            (removed.url.startsWith("http://", ignoreCase = true) || removed.url.startsWith("https://", ignoreCase = true))
+        ) {
+            val memento = ClosedTabMemento(
+                url = removed.url,
+                title = removed.title.ifBlank { removed.url },
+                closedAtMs = System.currentTimeMillis()
+            )
+            recentlyClosedTabs.add(0, memento)
+            while (recentlyClosedTabs.size > 10) {
+                recentlyClosedTabs.removeAt(recentlyClosedTabs.lastIndex)
+            }
+            lastUndoableClosedTab = memento
+        }
         removed.webView?.let { wv ->
             runCatching {
                 wv.stopLoading()
+                if (removed.isIncognito) {
+                    wv.clearCache(true)
+                    wv.clearHistory()
+                    wv.clearFormData()
+                }
                 wv.loadUrl("about:blank")
                 (wv.parent as? ViewGroup)?.removeView(wv)
                 wv.destroy()
@@ -284,6 +319,140 @@ class BrowserTabPool(
         }
         runtime.persistTabsState()
         runCatching { CookieManager.getInstance().flush() }
+    }
+
+    fun undoCloseLastTab(): BrowserTabItem? {
+        if (recentlyClosedTabs.isEmpty()) {
+            lastUndoableClosedTab = null
+            return null
+        }
+        val memento = recentlyClosedTabs.removeAt(0)
+        lastUndoableClosedTab = null
+        val restored = openHumanTab(memento.url, switchToTab = true, isIncognito = false)
+        restored.title = memento.title
+        runtime.persistTabsState()
+        return restored
+    }
+
+    fun switchAdjacentHumanTab(delta: Int): BrowserTabItem? {
+        val list = humanTabs
+        if (list.isEmpty()) return null
+        if (list.size == 1 || delta == 0) {
+            val only = list.first()
+            activeTabId = only.tabId
+            return only
+        }
+        val curIdx = list.indexOfFirst { it.tabId == activeTabId }.let { if (it < 0) 0 else it }
+        val nextIdx = Math.floorMod(curIdx + delta, list.size)
+        val target = list[nextIdx]
+        activeTabId = target.tabId
+        runtime.persistTabsState()
+        return target
+    }
+
+    fun recordPageVisitIfAllowed(tab: BrowserTabItem, url: String, title: String) {
+        if (tab.plane == TabPlane.HUMAN && !tab.isIncognito && url.isNotBlank()) {
+            runtime.recordHistory(url, title)
+        }
+    }
+
+    fun clearSiteDataForHost(host: String) {
+        val cleanHost = host.trim()
+            .lowercase()
+            .removePrefix("https://")
+            .removePrefix("http://")
+            .substringBefore('/')
+            .substringBefore(':')
+        if (cleanHost.isEmpty()) return
+
+        runCatching {
+            val ws = WebStorage.getInstance()
+            ws.deleteOrigin("https://$cleanHost")
+            ws.deleteOrigin("http://$cleanHost")
+            ws.deleteOrigin("https://$cleanHost/")
+            ws.deleteOrigin("http://$cleanHost/")
+        }
+        runCatching {
+            val cm = CookieManager.getInstance()
+            val origins = listOf("https://$cleanHost", "http://$cleanHost")
+            val rootDomain = cleanHost.removePrefix("www.")
+            for (origin in origins) {
+                val raw = cm.getCookie(origin) ?: continue
+                raw.split(';').forEach { cookiePair ->
+                    val name = cookiePair.substringBefore('=').trim()
+                    if (name.isNotEmpty()) {
+                        cm.setCookie(origin, "$name=; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/")
+                        cm.setCookie(origin, "$name=; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Domain=$cleanHost; Path=/")
+                        if (rootDomain != cleanHost) {
+                            cm.setCookie(origin, "$name=; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Domain=.$rootDomain; Path=/")
+                        }
+                    }
+                }
+            }
+            cm.flush()
+        }
+        tabs.forEach { t ->
+            val tabHost = runCatching { Uri.parse(t.url).host?.lowercase().orEmpty() }.getOrDefault("")
+            if (tabHost == cleanHost || tabHost.endsWith(".$cleanHost")) {
+                runCatching { t.webView?.clearCache(true) }
+            }
+        }
+    }
+
+    fun openLocalPdfFile(file: File): BrowserTabItem? {
+        if (!file.exists() || !file.isFile) return null
+        val fileUri = Uri.fromFile(file).toString()
+        val targetTab = activeTab?.takeIf { it.plane == TabPlane.HUMAN && it.url.isBlank() }
+            ?: openHumanTab("", switchToTab = true)
+        targetTab.pdfLoadJob?.cancel()
+        targetTab.documentId = java.util.UUID.randomUUID().toString()
+        targetTab.url = fileUri
+        targetTab.title = file.name
+        targetTab.readerModeActive = false
+        targetTab.loadError = null
+        targetTab.blockedAppHijack = null
+        targetTab.selectedText = ""
+        targetTab.pdfState = null
+        targetTab.isPdfLoading = true
+        targetTab.isLoading = true
+        targetTab.progress = 35
+        activeTabId = targetTab.tabId
+        runtime.bilingualTranslator.cancelForTab(targetTab)
+
+        targetTab.pdfLoadJob = runtime.scope.launch {
+            try {
+                val parsedState = withContext(Dispatchers.IO) {
+                    val bytes = file.readBytes()
+                    val pagesText = PdfDocumentEngine.extractPagesTextFromBytes(bytes)
+                    val pageCount = PdfDocumentEngine.openPdfPageCount(file)
+                    val snapshot = PdfDocumentEngine.buildLReadSnapshotFromPdf(
+                        url = fileUri,
+                        title = file.name,
+                        pagesText = pagesText
+                    )
+                    PdfTabState(
+                        file = file,
+                        title = file.name,
+                        sourceUrl = fileUri,
+                        pageCount = pageCount,
+                        pagesText = pagesText,
+                        snapshot = snapshot
+                    )
+                }
+                targetTab.pdfState = parsedState
+                targetTab.isPdfLoading = false
+                targetTab.isLoading = false
+                targetTab.progress = 100
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                targetTab.isPdfLoading = false
+                targetTab.isLoading = false
+                targetTab.progress = 0
+                lastToastMessage = "本地 PDF 打开失败：${err.message}"
+            }
+        }
+        return targetTab
     }
 
     fun exitFullscreenIfActive(): Boolean {
@@ -455,9 +624,7 @@ class BrowserTabPool(
                 tab.isPdfLoading = false
                 tab.isLoading = false
                 tab.progress = 100
-                if (tab.plane == TabPlane.HUMAN) {
-                    runtime.recordHistory(parsedState.sourceUrl, parsedState.title)
-                }
+                recordPageVisitIfAllowed(tab, parsedState.sourceUrl, parsedState.title)
                 runtime.persistTabsState()
 
                 if (isBackgroundAgentRead && tab.boundTaskId != null && tab.boundPageId != null) {
@@ -931,6 +1098,7 @@ class BrowserTabPool(
      * Captures either active `<video>` + CC captions or `L-Read` article/paper blocks into `AmbientVaultManager`.
      */
     suspend fun captureTabForAmbientOrManualReview(tab: BrowserTabItem, forceManual: Boolean = false) {
+        if (tab.isIncognito && !forceManual) return
         if (tab.url.isBlank() || tab.comparisonDocument == tab.documentId) return
         val rawVideoJson = evaluateJs(tab, BrowserDocumentScripts.buildExtractVideoTelemetryScript())
         if (tab.comparisonDocument == tab.documentId) return
@@ -1039,8 +1207,13 @@ class BrowserTabPool(
             importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_YES
             settings.apply {
                 javaScriptEnabled = true
-                domStorageEnabled = true
-                databaseEnabled = true
+                domStorageEnabled = !tab.isIncognito
+                databaseEnabled = !tab.isIncognito
+                if (tab.isIncognito) {
+                    @Suppress("DEPRECATION")
+                    saveFormData = false
+                    cacheMode = WebSettings.LOAD_NO_CACHE
+                }
                 useWideViewPort = true
                 loadWithOverviewMode = true
                 setSupportMultipleWindows(true)
@@ -1051,7 +1224,7 @@ class BrowserTabPool(
 
             val cm = CookieManager.getInstance()
             cm.setAcceptCookie(true)
-            cm.setAcceptThirdPartyCookies(this, true)
+            cm.setAcceptThirdPartyCookies(this, !tab.isIncognito)
 
             // Install modern AndroidX DocumentStartJavaScript + WebMessageListener (replaces @JavascriptInterface!)
             if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
@@ -1069,7 +1242,7 @@ class BrowserTabPool(
                                 tab.selectedBlockAnchor = obj.optString("blockAnchor")
                             }
                             "video_telemetry" -> {
-                                if (tab.plane == TabPlane.HUMAN && tab.comparisonDocument != tab.documentId) {
+                                if (tab.plane == TabPlane.HUMAN && !tab.isIncognito && tab.comparisonDocument != tab.documentId) {
                                     val watchedSec = obj.optInt("watchedSec", 0)
                                     tab.maxVideoWatchedSec = maxOf(tab.maxVideoWatchedSec, watchedSec)
                                     runtime.ambientVault.onVideoTelemetryReceived(
@@ -1230,11 +1403,13 @@ class BrowserTabPool(
                             tab.maxScrollDeltaPx = 0
                         }, 220L)
                     }
-                    if (tab.plane == TabPlane.HUMAN && !url.isNullOrBlank()) {
-                        runtime.recordHistory(url, tab.title)
+                    if (!url.isNullOrBlank()) {
+                        recordPageVisitIfAllowed(tab, url, tab.title)
                     }
                     runtime.persistTabsState()
-                    runCatching { CookieManager.getInstance().flush() }
+                    if (!tab.isIncognito) {
+                        runCatching { CookieManager.getInstance().flush() }
+                    }
                 }
 
                 override fun onReceivedError(
@@ -1274,7 +1449,7 @@ class BrowserTabPool(
                     resultMsg: Message?
                 ): Boolean {
                     if (!isUserGesture) return false
-                    val popupTab = openHumanTab("", switchToTab = true)
+                    val popupTab = openHumanTab("", switchToTab = true, isIncognito = tab.isIncognito)
                     val childWv = ensureWebViewCreated(popupTab)
                     val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
                     transport.webView = childWv
