@@ -2019,6 +2019,10 @@ fun QingJianCompanionSheet(
             )
         }
 
+        if (activeTab != null && runtime.youtubeSubtitles.supports(activeTab)) {
+            YoutubeSubtitleControls(runtime, activeTab, aiCfg, onOpenSettings, onDismiss)
+        }
+
         val activeRelatedCount = activeTab?.url?.takeIf { it.startsWith("http") }?.let {
             runtime.vaultRelatedLookup.getCachedHitsForUrl(it).size
         } ?: 0
