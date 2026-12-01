@@ -376,6 +376,10 @@ class BrowserAgentService : Service() {
                         MAX_DOWNLOAD_TO_MAC_BYTES, peer = peer)
                 } catch (err: DownloadSessionException) {
                     return err.response
+                } catch (err: SecurityException) {
+                    // Private/loopback target, unresolvable host, blocked route or non-http redirect.
+                    return JSONObject().put("ok", false).put("code", "DOWNLOAD_TARGET_DENIED")
+                        .put("retryable", false).put("message", err.message.orEmpty())
                 } catch (err: java.io.IOException) {
                     return JSONObject().put("ok", false).put("code", "DOWNLOAD_FAILED").put("retryable", true)
                 }
@@ -510,9 +514,11 @@ class BrowserSnapshotProvider : ContentProvider() {
             // 3. Check legacy BrowserAgentEngine task revocation/expiry
             if (!taskId.isNullOrBlank()) {
                 if (taskId in runtime.browserDisk.stoppedTaskTombstones) return false
-                val matching = runtime.browserDisk.pageRecords.values.firstOrNull {
-                    it.taskId == taskId && it.snapshotId == snapshotId
-                }
+                // Resolve the real owner by snapshotId first: a forged or unrelated taskId must not
+                // turn an owned snapshot into an "unknown legacy" one and bypass revocation.
+                val owners = runtime.browserDisk.pageRecords.values.filter { it.snapshotId == snapshotId }
+                if (owners.isNotEmpty() && owners.none { it.taskId == taskId }) return false
+                val matching = owners.firstOrNull { it.taskId == taskId }
                 if (matching != null && (matching.state == PageReadState.STOPPED || matching.scopePolicy.isExpired())) {
                     return false
                 }
@@ -554,8 +560,10 @@ class BrowserSnapshotProvider : ContentProvider() {
         val snapshotId = uri.lastPathSegment?.replace(Regex("""[^a-zA-Z0-9._-]"""), "_")
             ?: throw FileNotFoundException("Missing snapshotId in $uri")
         val taskId = uri.getQueryParameter("taskId")?.takeIf { it.isNotBlank() }
+        // Fail closed: before the runtime is ready no grant state can be checked.
         val runtime = OmsBrowserApplication.instance?.runtime
-        if (runtime != null && !isSnapshotAccessAllowed(snapshotId, taskId, callingPackage, runtime)) {
+            ?: throw SecurityException("Browser runtime not ready; snapshot access denied: $snapshotId")
+        if (!isSnapshotAccessAllowed(snapshotId, taskId, callingPackage, runtime)) {
             throw SecurityException("Snapshot access denied or grant revoked/expired: $snapshotId")
         }
         val ctx = context ?: throw FileNotFoundException("No context")
@@ -576,8 +584,8 @@ class BrowserSnapshotProvider : ContentProvider() {
         val snapshotId = uri.lastPathSegment?.replace(Regex("""[^a-zA-Z0-9._-]"""), "_").orEmpty()
         val taskId = uri.getQueryParameter("taskId")?.takeIf { it.isNotBlank() }
         val cursor = MatrixCursor(arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE))
-        val runtime = OmsBrowserApplication.instance?.runtime
-        if (runtime != null && !isSnapshotAccessAllowed(snapshotId, taskId, callingPackage, runtime)) {
+        val runtime = OmsBrowserApplication.instance?.runtime ?: return cursor
+        if (!isSnapshotAccessAllowed(snapshotId, taskId, callingPackage, runtime)) {
             return cursor
         }
         val file = File(File(context?.filesDir, "snapshots"), "$snapshotId.md")

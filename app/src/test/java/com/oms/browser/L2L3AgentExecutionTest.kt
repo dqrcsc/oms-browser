@@ -12,6 +12,9 @@ import com.oms.browser.page.InteractivePageObservation
 import com.oms.browser.page.LReadSnapshot
 import com.oms.browser.page.PageBlock
 import com.oms.browser.protocol.PageActionCommand
+import com.oms.browser.protocol.PageReadRecord
+import com.oms.browser.protocol.PageReadState
+import com.oms.browser.protocol.ScopePolicy
 import com.oms.browser.tabs.BrowserTabItem
 import org.json.JSONArray
 import org.json.JSONObject
@@ -488,6 +491,36 @@ class L2L3AgentExecutionTest {
                 runtime = runtime
             )
         )
+
+        // A snapshot owned by a stopped legacy task must not be readable by presenting an unrelated taskId.
+        val ownedSnap = LReadSnapshot(
+            snapshotId = "snap_owned_legacy_1",
+            canonicalUrl = "https://docs.example.com/owned",
+            title = "Owned",
+            blocks = listOf(PageBlock("b001", "p", "Owned paragraph"))
+        )
+        runtime.persistSnapshotFile(ownedSnap)
+        runtime.browserDisk.pageRecords["task_owner|page_1"] = PageReadRecord(
+            taskId = "task_owner",
+            pageId = "page_1",
+            targetUrl = ownedSnap.canonicalUrl,
+            scopePolicy = ScopePolicy(allowedHosts = setOf("docs.example.com")),
+            pageVersion = 1L,
+            state = PageReadState.STOPPED,
+            snapshotId = ownedSnap.snapshotId
+        )
+        for (presented in listOf("task_owner", "task_forged_other", null)) {
+            assertFalse(
+                "taskId=$presented must not bypass the owner's revocation",
+                BrowserSnapshotProvider.isSnapshotAccessAllowed(
+                    snapshotId = ownedSnap.snapshotId,
+                    taskId = presented,
+                    callingPackage = "com.oms.client",
+                    runtime = runtime
+                )
+            )
+        }
+        runtime.browserDisk.pageRecords.remove("task_owner|page_1")
 
         // ContentProvider openFile throws SecurityException and query returns empty cursor on revoked snapshot
         val provider = Robolectric.setupContentProvider(

@@ -395,4 +395,54 @@ class BrowserProxyTest {
             }
         }
     }
+
+    @Test
+    fun `remote downloads refuse private targets at every hop including DNS answers and redirects`() {
+        val fakeDns = PublicDownloadTargetGuard.HostResolver { host ->
+            when (host) {
+                "public.test" -> listOf(InetAddress.getByName("93.184.216.34"))
+                "rebind.test" -> listOf(InetAddress.getByName("93.184.216.34"), InetAddress.getByName("10.0.0.8"))
+                else -> throw java.net.UnknownHostException(host)
+            }
+        }
+        BrowserStrictProxyGateway(
+            router = SmartRegionRouter(initialNodes = emptyList()),
+            ruleEngine = StrictHostRuleEngine(),
+            directTunnelFactory = { _, port, init, timeout ->
+                ProxyTunnelConnector.openDirectTunnel("127.0.0.1", port, init, timeout)
+            }
+        ).use { gw ->
+            fun assertDenied(url: String) {
+                try {
+                    gw.executeControlledDownload(url, denyPrivateNetwork = true, hostResolver = fakeDns)
+                    fail("Remote download to $url must be refused")
+                } catch (_: SecurityException) {
+                    // expected
+                }
+            }
+            assertDenied("http://127.0.0.1:${originA.port}/secret")
+            assertDenied("http://192.168.1.20:${originA.port}/router-admin")
+            assertDenied("http://[::1]:${originA.port}/secret")
+            assertDenied("http://169.254.169.254/latest/meta-data")
+            assertDenied("http://nas.local:${originA.port}/files")
+            assertDenied("http://rebind.test:${originA.port}/file.pdf")
+            assertDenied("http://unresolvable.test:${originA.port}/file.pdf")
+            assertTrue("no private request may leave the phone", originA.hitTraces.isEmpty())
+
+            // A public URL whose redirect points into the LAN is stopped before the second hop.
+            assertDenied("http://public.test:${originB.port}/redirect-to-direct?u=http://10.1.2.3:${originA.port}/x")
+            assertTrue(originA.hitTraces.isEmpty())
+
+            // Public targets still download normally.
+            val ok = gw.executeControlledDownload(
+                "http://public.test:${originA.port}/paper.pdf", denyPrivateNetwork = true, hostResolver = fakeDns
+            )
+            assertEquals("ORIGIN_A:/paper.pdf", String(ok.bytes, Charsets.UTF_8))
+        }
+        assertTrue(PublicDownloadTargetGuard.isNonPublicAddress(InetAddress.getByName("::ffff:192.168.0.1")))
+        assertTrue(PublicDownloadTargetGuard.isNonPublicAddress(InetAddress.getByName("fd12:3456::1")))
+        assertTrue(PublicDownloadTargetGuard.isNonPublicAddress(InetAddress.getByName("100.100.1.1")))
+        assertFalse(PublicDownloadTargetGuard.isNonPublicAddress(InetAddress.getByName("8.8.8.8")))
+        assertFalse(PublicDownloadTargetGuard.isNonPublicAddress(InetAddress.getByName("2606:4700::1111")))
+    }
 }

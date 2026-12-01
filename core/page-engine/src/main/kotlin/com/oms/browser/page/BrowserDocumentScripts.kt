@@ -839,10 +839,11 @@ object BrowserDocumentScripts {
         })();
     """.trimIndent()
 
-    private fun ensureJsStringLiteral(raw: String): String {
-        if (raw.length >= 2 && raw.startsWith("\"") && raw.endsWith("\"")) {
-            return raw
-        }
+    /**
+     * Always encodes [raw] as a JS string literal. Inputs such as L3 element labels come from page
+     * DOM text, so a value that merely *looks* quoted must never be spliced into script verbatim.
+     */
+    internal fun ensureJsStringLiteral(raw: String): String {
         return buildString(raw.length + 2) {
             append('"')
             for (ch in raw) {
@@ -854,7 +855,9 @@ object BrowserDocumentScripts {
                     '\t' -> append("\\t")
                     '<' -> append("\\u003c")
                     '>' -> append("\\u003e")
-                    else -> append(ch)
+                    '\u2028' -> append("\\u2028")
+                    '\u2029' -> append("\\u2029")
+                    else -> if (ch < ' ') append(String.format("\\u%04x", ch.code)) else append(ch)
                 }
             }
             append('"')

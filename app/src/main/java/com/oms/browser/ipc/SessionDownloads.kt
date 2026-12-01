@@ -90,7 +90,8 @@ class SessionDownloads(private val tabs: BrowserTabPool, private val gateway: Br
         val result = withContext(Dispatchers.IO) {
             try {
                 gateway.executeControlledDownload(initialUrl = url, maxBytes = maxBytes,
-                    sessionCookies = if (grant == null) null else { hop -> CookieManager.getInstance().getCookie(hop) })
+                    sessionCookies = if (grant == null) null else { hop -> CookieManager.getInstance().getCookie(hop) },
+                    denyPrivateNetwork = true)
             } catch (e: DownloadHttpException) {
                 if (e.status == 401 || e.status == 403) null else throw e
             }
