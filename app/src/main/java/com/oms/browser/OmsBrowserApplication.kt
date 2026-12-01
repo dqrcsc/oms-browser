@@ -159,6 +159,25 @@ class BrowserRuntimeHub(private val appContext: Context) {
     val browserDisk = BrowserPersistentDiskState()
     val localCoordinatorDisk = QingJianPersistentDiskState()
     private val tabsFileLock = Any()
+
+    /**
+     * Ordered writer for user data (bookmarks, history, notes, tab state). Writes run one at a
+     * time in the order they were issued, so a rename can never be overwritten by the earlier
+     * add, and a delete or "clear history" can never be undone by a write that was still queued.
+     */
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val userDataWriter = Dispatchers.IO.limitedParallelism(1)
+
+    private fun enqueueUserDataWrite(block: () -> Unit): Job =
+        scope.launch(userDataWriter) { runCatching(block) }
+
+    /** Suspends until every user-data write issued before it has been applied. */
+    internal suspend fun awaitUserDataWrites() {
+        withContext(userDataWriter) { }
+    }
+
+    private val tabsSnapshotSeq = java.util.concurrent.atomic.AtomicLong(0)
+    private var lastWrittenTabsSeq = 0L
     private val protocolFlushLock = Any()
 
     @Volatile
@@ -571,9 +590,7 @@ class BrowserRuntimeHub(private val appContext: Context) {
         val entry = BookmarkEntry(clean, title.ifBlank { clean })
         bookmarks.removeAll { it.url == clean }
         bookmarks.add(0, entry)
-        scope.launch(Dispatchers.IO) {
-            runCatching { db.upsertBookmark(entry.url, entry.title, addedAtMs = entry.addedAtMs) }
-        }
+        enqueueUserDataWrite { db.upsertBookmark(entry.url, entry.title, addedAtMs = entry.addedAtMs) }
     }
 
     fun updateBookmarkTitle(url: String, newTitle: String) {
@@ -586,18 +603,14 @@ class BrowserRuntimeHub(private val appContext: Context) {
         } else {
             BookmarkEntry(cleanUrl, cleanTitle).also { bookmarks.add(0, it) }
         }
-        scope.launch(Dispatchers.IO) {
-            runCatching { db.upsertBookmark(updated.url, updated.title, addedAtMs = updated.addedAtMs) }
-        }
+        enqueueUserDataWrite { db.upsertBookmark(updated.url, updated.title, addedAtMs = updated.addedAtMs) }
     }
 
     fun removeBookmark(url: String) {
         val clean = url.trim()
         if (clean.isEmpty()) return
         bookmarks.removeAll { it.url == clean }
-        scope.launch(Dispatchers.IO) {
-            runCatching { db.deleteBookmark(clean) }
-        }
+        enqueueUserDataWrite { db.deleteBookmark(clean) }
     }
 
     fun addQuickSite(label: String, url: String): QuickLaunchSiteEntry? {
@@ -733,16 +746,12 @@ class BrowserRuntimeHub(private val appContext: Context) {
         history.removeAll { it.url == clean }
         history.add(0, entry)
         while (history.size > 120) history.removeLast()
-        scope.launch(Dispatchers.IO) {
-            runCatching { db.recordHistory(entry.url, entry.title, visitedAtMs = entry.visitedAtMs) }
-        }
+        enqueueUserDataWrite { db.recordHistory(entry.url, entry.title, visitedAtMs = entry.visitedAtMs) }
     }
 
     fun clearHistory() {
         history.clear()
-        scope.launch(Dispatchers.IO) {
-            runCatching { db.clearHistory() }
-        }
+        enqueueUserDataWrite { db.clearHistory() }
     }
 
     fun saveNoteToVault(title: String, url: String, markdown: String, handoffToQingJianApp: Boolean = false): VaultCuratedNote {
@@ -753,9 +762,7 @@ class BrowserRuntimeHub(private val appContext: Context) {
             summaryMarkdown = markdown
         )
         curatedVaultNotes.add(0, item)
-        scope.launch(Dispatchers.IO) {
-            runCatching { db.upsertVaultNote(item) }
-        }
+        enqueueUserDataWrite { db.upsertVaultNote(item) }
         if (handoffToQingJianApp) {
             runCatching {
                 val intent = Intent(Intent.ACTION_SEND).apply {
@@ -849,8 +856,10 @@ class BrowserRuntimeHub(private val appContext: Context) {
             .toString()
     }
 
-    private fun writeTabsStateAtomically(json: String) {
+    private fun writeTabsStateAtomically(json: String, seq: Long) {
         synchronized(tabsFileLock) {
+            if (seq < lastWrittenTabsSeq) return // a newer snapshot is already on disk
+            lastWrittenTabsSeq = seq
             runCatching {
                 DurableProtocolStoreIo.writeAtomicText(File(stateDir, "tabs_state.json"), json)
             }
@@ -863,28 +872,29 @@ class BrowserRuntimeHub(private val appContext: Context) {
      */
     fun persistTabsState() {
         val snapshot = captureTabsStateJson()
+        val seq = tabsSnapshotSeq.incrementAndGet()
         tabsPersistJob?.cancel()
         tabsPersistJob = scope.launch(Dispatchers.IO) {
             delay(tabsPersistDebounceMs)
-            writeTabsStateAtomically(snapshot)
+            enqueueUserDataWrite { writeTabsStateAtomically(snapshot, seq) }
         }
     }
 
     /** Writes the latest tab snapshot off the main thread without debounce (for onPause). */
     fun flushTabsStateAsync() {
         val snapshot = captureTabsStateJson()
+        val seq = tabsSnapshotSeq.incrementAndGet()
         tabsPersistJob?.cancel()
-        tabsPersistJob = scope.launch(Dispatchers.IO) {
-            writeTabsStateAtomically(snapshot)
-        }
+        tabsPersistJob = enqueueUserDataWrite { writeTabsStateAtomically(snapshot, seq) }
     }
 
     /** Writes the latest tab snapshot synchronously (for simulated process death and tests). */
     fun persistTabsStateNow() {
         val snapshot = captureTabsStateJson()
+        val seq = tabsSnapshotSeq.incrementAndGet()
         tabsPersistJob?.cancel()
         tabsPersistJob = null
-        writeTabsStateAtomically(snapshot)
+        writeTabsStateAtomically(snapshot, seq)
     }
 
     private fun restoreTabsStateFromCandidates(candidates: List<String>) {

@@ -175,6 +175,37 @@ class WebViewAndVaultReliabilityTest {
     }
 
     @Test
+    fun bookmarkAndHistoryWritesApplyInIssueOrder() = runBlocking {
+        val app = RuntimeEnvironment.getApplication() as OmsBrowserApplication
+        val runtime = BrowserRuntimeHub(app)
+        runtime.awaitUserDataWrites()
+
+        repeat(30) { i ->
+            val url = "https://order.example.com/$i"
+            runtime.addBookmark(url, "Original $i")
+            runtime.updateBookmarkTitle(url, "Renamed $i")
+            if (i % 3 == 0) runtime.removeBookmark(url)
+            runtime.recordHistory("https://history.example.com/$i", "Visit $i")
+        }
+        runtime.clearHistory()
+        runtime.recordHistory("https://history.example.com/after-clear", "After clear")
+        runtime.awaitUserDataWrites()
+
+        val saved = runtime.db.listBookmarks().filter { it.url.startsWith("https://order.example.com/") }
+            .associateBy { it.url }
+        repeat(30) { i ->
+            val url = "https://order.example.com/$i"
+            if (i % 3 == 0) {
+                assertNull("Deleted bookmark $i must stay deleted", saved[url])
+            } else {
+                assertEquals("Rename must win over the earlier add", "Renamed $i", saved[url]?.title)
+            }
+        }
+        val history = runtime.db.listHistory().map { it.url }
+        assertEquals(listOf("https://history.example.com/after-clear"), history.filter { it.contains("history.example.com") })
+    }
+
+    @Test
     fun gatewayClientsShareOneConnectionPool() {
         val app = RuntimeEnvironment.getApplication() as OmsBrowserApplication
         val gw = app.runtime.proxyGateway
