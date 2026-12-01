@@ -724,7 +724,10 @@ class BrowserStrictProxyGateway(
         maxRedirects: Int = 6,
         maxBytes: Int = 50 * 1024 * 1024,
         client: OkHttpClient = createAuthenticatedGatewayClient(),
-        sessionCookies: ((String) -> String?)? = null
+        sessionCookies: ((String) -> String?)? = null,
+        /** Remote (desktop-initiated) downloads must stay on the public internet at every hop. */
+        denyPrivateNetwork: Boolean = false,
+        hostResolver: PublicDownloadTargetGuard.HostResolver = PublicDownloadTargetGuard.systemResolver
     ): ControlledDownloadResult {
         var currentUrl = initialUrl.trim()
         val hops = ArrayList<RouteDecision>()
@@ -741,6 +744,13 @@ class BrowserStrictProxyGateway(
             val decision = ruleEngine.decide(host)
             if (decision.action == RouteAction.BLOCK_CONFLICT) {
                 throw SecurityException("下载目标存在路由冲突并已拦截: ${decision.matchedRule}")
+            }
+            if (denyPrivateNetwork) {
+                PublicDownloadTargetGuard.requirePublicHost(
+                    host,
+                    resolveAddresses = decision.action == RouteAction.DIRECT,
+                    resolver = hostResolver
+                )
             }
             hops.add(decision)
 

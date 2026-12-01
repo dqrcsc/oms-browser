@@ -313,4 +313,16 @@ class PageEngineTest {
         assertTrue("L3 prefill highlight must include target eid and label", l3HighlightScript.contains("@e1") && l3HighlightScript.contains("提交"))
         assertFalse("L3 prefill highlight must NEVER invoke .click()", l3HighlightScript.contains(".click()"))
     }
+
+    @Test
+    fun `L3 highlight never splices page-controlled labels that already look quoted`() {
+        // A hostile page names its button so that the label begins and ends with a quote.
+        val hostileLabel = "\"x\";window.__pwned=1;\""
+        val script = BrowserDocumentScripts.buildHighlightL3PrefillScript("@e1", hostileLabel)
+        assertFalse("hostile label must not appear verbatim", script.contains("var targetLabel = $hostileLabel;"))
+        assertTrue(script.contains("var targetLabel = \"\\\"x\\\";window.__pwned=1;\\\"\";"))
+
+        assertEquals("\"\\u2028\\u2029\\u0001\"", BrowserDocumentScripts.ensureJsStringLiteral("\u2028\u2029\u0001"))
+        assertEquals("\"\\u003c/script\\u003e\"", BrowserDocumentScripts.ensureJsStringLiteral("</script>"))
+    }
 }

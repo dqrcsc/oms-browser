@@ -12,8 +12,8 @@ android {
         testInstrumentationRunner = "android.test.InstrumentationTestRunner"
         minSdk = 30
         targetSdk = 34
-        versionCode = 11
-        versionName = "1.0.1"
+        versionCode = 12
+        versionName = "1.0.2"
     }
 
     // Identical signing resolution to `com.oms.client` (OneMoreStep) so `protectionLevel="signature"`
@@ -22,12 +22,22 @@ android {
         create("release") {
             val envStoreFile = System.getenv("OMS_KEYSTORE_FILE")?.takeIf { it.isNotBlank() }
             val fallbackDebugStore = file("${System.getProperty("user.home")}/.android/debug.keystore")
-            if (envStoreFile != null && file(envStoreFile).exists()) {
+            if (envStoreFile != null) {
+                // A dedicated keystore must come with its own credentials; never guess "android".
+                require(file(envStoreFile).exists()) { "OMS_KEYSTORE_FILE does not exist: $envStoreFile" }
+                fun requiredEnv(name: String) = System.getenv(name)?.takeIf { it.isNotBlank() }
+                    ?: throw GradleException("$name must be set when OMS_KEYSTORE_FILE is used")
                 storeFile = file(envStoreFile)
-                storePassword = System.getenv("OMS_KEYSTORE_PASSWORD") ?: "android"
-                keyAlias = System.getenv("OMS_KEY_ALIAS") ?: "androiddebugkey"
-                keyPassword = System.getenv("OMS_KEY_PASSWORD") ?: "android"
+                storePassword = requiredEnv("OMS_KEYSTORE_PASSWORD")
+                keyAlias = requiredEnv("OMS_KEY_ALIAS")
+                keyPassword = requiredEnv("OMS_KEY_PASSWORD")
             } else if (fallbackDebugStore.exists()) {
+                // Current OTA installs and the QingJian host are signed with this key, so it remains
+                // the default; the warning keeps the choice visible on every release build.
+                logger.warn(
+                    "OmsBrowser: release is signed with ~/.android/debug.keystore. OTA and the " +
+                        "same-signature IPC permission trust this certificate. Set OMS_KEYSTORE_FILE to use a release key."
+                )
                 storeFile = fallbackDebugStore
                 storePassword = "android"
                 keyAlias = "androiddebugkey"
@@ -48,8 +58,10 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            // Enable Fault Lab on MVP device verification builds as well so P4 walk-throughs work on the shrunk APK!
-            buildConfigField("boolean", "ENABLE_FAULT_LAB", "true")
+            // Fault Lab toggles (withhold receipts, simulate IPC offline) must not reach daily users.
+            // Verification walk-throughs on the shrunk APK opt in with -Poms.faultLab=true.
+            val faultLab = (project.findProperty("oms.faultLab") as String?)?.toBoolean() == true
+            buildConfigField("boolean", "ENABLE_FAULT_LAB", faultLab.toString())
             signingConfig = signingConfigs.getByName("release").takeIf { it.storeFile?.exists() == true }
                 ?: signingConfigs.getByName("debug")
         }

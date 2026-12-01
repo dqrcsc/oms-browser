@@ -326,7 +326,12 @@ class BrowserTabPool(
             activeTabId = humanTabs.lastOrNull()?.tabId ?: tabs.lastOrNull()?.tabId
         }
         runtime.persistTabsState()
-        runCatching { CookieManager.getInstance().flush() }
+        if (removed.isIncognito && tabs.none { it.isIncognito }) {
+            // Last incognito tab gone: drop its cookies/storage instead of keeping them for next time.
+            IncognitoWebProfile.wipe()
+        } else if (!removed.isIncognito) {
+            runCatching { CookieManager.getInstance().flush() }
+        }
     }
 
     fun undoCloseLastTab(): BrowserTabItem? {
@@ -1236,7 +1241,10 @@ class BrowserTabPool(
         val wrapper = MutableContextWrapper(currentActivity ?: appContext)
         tab.contextWrapper = wrapper
 
+        val firstLiveIncognito = tab.isIncognito && tabs.none { it !== tab && it.isIncognito && it.webView != null }
         val wv = TouchUnimpededWebView(wrapper).apply {
+            // Profile binding must happen before the WebView is used for anything else.
+            if (tab.isIncognito) IncognitoWebProfile.attach(this, firstLiveIncognito)
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -1259,7 +1267,7 @@ class BrowserTabPool(
                 allowContentAccess = true
             }
 
-            val cm = CookieManager.getInstance()
+            val cm = IncognitoWebProfile.cookieManagerFor(this, tab.isIncognito)
             cm.setAcceptCookie(true)
             cm.setAcceptThirdPartyCookies(this, !tab.isIncognito)
 
@@ -1269,14 +1277,21 @@ class BrowserTabPool(
                     this,
                     "omsBridge",
                     setOf("*")
-                ) { _, message, _, _, _ ->
+                ) { _, message, sourceOrigin, isMainFrame, _ ->
                     val data = message.data ?: return@addWebMessageListener
+                    // Only the top-level document of the page this tab shows may talk to the bridge;
+                    // ad/embed iframes could otherwise forge vault captures or selections.
+                    if (!OmsBridgeMessagePolicy.acceptsSource(tab.url, sourceOrigin.toString(), isMainFrame)) {
+                        return@addWebMessageListener
+                    }
                     runCatching {
                         val obj = JSONObject(data)
                         when (obj.optString("type")) {
                             "selection_changed" -> {
-                                tab.selectedText = obj.optString("text")
-                                tab.selectedBlockAnchor = obj.optString("blockAnchor")
+                                tab.selectedText = OmsBridgeMessagePolicy.clip(
+                                    obj.optString("text"), OmsBridgeMessagePolicy.MAX_SELECTION_CHARS
+                                )
+                                tab.selectedBlockAnchor = OmsBridgeMessagePolicy.clip(obj.optString("blockAnchor"), 64)
                             }
                             "video_telemetry" -> {
                                 if (tab.plane == TabPlane.HUMAN && !tab.isIncognito && tab.comparisonDocument != tab.documentId) {
@@ -1284,14 +1299,24 @@ class BrowserTabPool(
                                     tab.maxVideoWatchedSec = maxOf(tab.maxVideoWatchedSec, watchedSec)
                                     runtime.ambientVault.onVideoTelemetryReceived(
                                         WebVideoTelemetry(
-                                            url = obj.optString("url", tab.url),
-                                            title = obj.optString("title", tab.title),
-                                            channelName = obj.optString("channel"),
+                                            // A page-supplied URL is kept only when same-origin with the tab,
+                                            // so a page cannot file captures under another site's identity.
+                                            url = OmsBridgeMessagePolicy.trustedPageUrl(tab.url, obj.optString("url")),
+                                            title = OmsBridgeMessagePolicy.clip(
+                                                obj.optString("title", tab.title), OmsBridgeMessagePolicy.MAX_TITLE_CHARS
+                                            ),
+                                            channelName = OmsBridgeMessagePolicy.clip(
+                                                obj.optString("channel"), OmsBridgeMessagePolicy.MAX_TITLE_CHARS
+                                            ),
                                             durationSec = obj.optInt("durationSec", 0),
                                             watchedSec = watchedSec,
-                                            description = obj.optString("description"),
-                                            captionLang = obj.optString("captionLang"),
-                                            captionTranscript = obj.optString("captionTranscript")
+                                            description = OmsBridgeMessagePolicy.clip(
+                                                obj.optString("description"), OmsBridgeMessagePolicy.MAX_DESCRIPTION_CHARS
+                                            ),
+                                            captionLang = OmsBridgeMessagePolicy.clip(obj.optString("captionLang"), 32),
+                                            captionTranscript = OmsBridgeMessagePolicy.clip(
+                                                obj.optString("captionTranscript"), OmsBridgeMessagePolicy.MAX_TRANSCRIPT_CHARS
+                                            )
                                         ),
                                         forceManual = false
                                     )
@@ -1378,6 +1403,11 @@ class BrowserTabPool(
                         is NavigationSchemeVerdict.PromptSystemAction -> {
                             runCatching {
                                 val intent = android.content.Intent.parseUri(rawTarget, android.content.Intent.URI_INTENT_SCHEME)
+                                // Web-originated intents may only reach BROWSABLE activities, never an
+                                // explicit component or selector chosen by the page.
+                                intent.addCategory(android.content.Intent.CATEGORY_BROWSABLE)
+                                intent.component = null
+                                intent.selector = null
                                 intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
                                 (currentActivity ?: appContext).startActivity(intent)
                             }

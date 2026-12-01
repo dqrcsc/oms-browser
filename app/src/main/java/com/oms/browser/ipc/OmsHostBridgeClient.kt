@@ -4,6 +4,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
+import android.content.pm.PackageManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
@@ -72,6 +73,11 @@ class OmsHostBridgeClient(context: Context) {
     }
 
     private val appContext: Context = context.applicationContext
+
+    /** Result of comparing the host's signing certificate with ours; replaceable in tests. */
+    internal var hostSignatureCheck: () -> Int = {
+        appContext.packageManager.checkSignatures(appContext.packageName, HOST_PACKAGE)
+    }
     private val connectMutex = Mutex()
     private val pendingWaiters = ConcurrentHashMap<Long, CompletableDeferred<JSONObject>>()
     private val nextCallId = AtomicLong(1L)
@@ -251,6 +257,19 @@ class OmsHostBridgeClient(context: Context) {
                     runCatching { appContext.unbindService(conn) }
                     connectedDeferred.complete(null)
                 }
+            }
+
+            // Outbound calls carry files, source URLs and RPC payloads: only talk to a host that is
+            // signed with our own certificate, never a look-alike app installed under the same name.
+            when (hostSignatureCheck()) {
+                PackageManager.SIGNATURE_MATCH -> Unit
+                PackageManager.SIGNATURE_UNKNOWN_PACKAGE -> return@withLock ConnectResult.Failed(
+                    errorJson("HOST_UNAVAILABLE", retryable = true, message = "$HOST_PACKAGE is not installed")
+                )
+                else -> return@withLock ConnectResult.Failed(
+                    errorJson("HOST_SIGNATURE_MISMATCH", retryable = false,
+                        message = "$HOST_PACKAGE is not signed with the browser's certificate")
+                )
             }
 
             val intent = Intent(ACTION_BIND_HOST_BRIDGE).apply {

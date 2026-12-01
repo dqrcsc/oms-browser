@@ -17,14 +17,19 @@ fi
 
 MODE="build-only"
 SKIP_BUILD="false"
+SKIP_TESTS="false"
 PORT="18680"
 GITHUB_REPO="${OMS_BROWSER_GITHUB_REPO:-dqrcsc/oms-browser}"
-RELEASE_NOTES="支持一键设为默认浏览器、AI 语音/自然语言直搜 Google/arXiv 与应用内验签自动更新"
+RELEASE_NOTES=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --skip-build)
       SKIP_BUILD="true"
+      shift
+      ;;
+    --skip-tests)
+      SKIP_TESTS="true"
       shift
       ;;
     --serve-lan)
@@ -48,15 +53,20 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     *)
-      echo "用法: $0 [--serve-lan [port]] [--publish-github [owner/repo]] [--notes '...']"
+      echo "用法: $0 [--skip-build] [--skip-tests] [--serve-lan [port]] [--publish-github [owner/repo]] [--notes '...']"
       exit 1
       ;;
   esac
 done
 
 if [[ "${SKIP_BUILD}" != "true" ]]; then
-  echo "▶ [1/3] 构建与青简同签名的 Release APK..."
-  ./scripts/run-gradle.sh assembleRelease --no-daemon
+  if [[ "${SKIP_TESTS}" == "true" ]]; then
+    echo "▶ [1/3] 构建与青简同签名的 Release APK（已跳过单元测试）..."
+    ./scripts/run-gradle.sh assembleRelease --no-daemon
+  else
+    echo "▶ [1/3] 运行 JVM 单元测试并构建与青简同签名的 Release APK..."
+    ./scripts/run-gradle.sh test assembleRelease --no-daemon
+  fi
 else
   echo "▶ [1/3] 复用当前已构建的 Release APK (--skip-build)..."
 fi
@@ -68,6 +78,26 @@ RAW_APK="app/build/outputs/apk/release/app-release.apk"
 if [[ ! -f "${RAW_APK}" ]]; then
   echo "✗ 未找到构建产物 ${RAW_APK}"
   exit 1
+fi
+
+if [[ -z "${RELEASE_NOTES}" ]]; then
+  RELEASE_NOTES="青简浏览器 v${VERSION_NAME}，详见 CHANGELOG"
+fi
+
+# Show which certificate signed the APK: OTA updates and the same-signature IPC permission both
+# trust this certificate, so a silent switch to (or from) the debug key must never go unnoticed.
+APKSIGNER="$(ls -d "${ANDROID_HOME:-${HOME}/Library/Android/sdk}"/build-tools/*/apksigner 2>/dev/null | tail -n 1 || true)"
+if [[ -n "${APKSIGNER}" ]]; then
+  CERT_INFO="$("${APKSIGNER}" verify --print-certs "${RAW_APK}" 2>/dev/null || true)"
+  CERT_SHA="$(printf '%s\n' "${CERT_INFO}" | awk -F': ' '/certificate SHA-256 digest/ {print $2; exit}')"
+  echo "  • 签名证书 SHA-256: ${CERT_SHA:-未知}"
+  if printf '%s' "${CERT_INFO}" | grep -q "CN=Android Debug"; then
+    echo "  ⚠ 此 APK 使用 Android 调试证书签名。OTA 与同签名 IPC 的信任都依赖该证书，正式分发前请评估迁移到专用发布密钥。"
+  fi
+  if [[ -n "${OMS_EXPECTED_CERT_SHA256:-}" && "${CERT_SHA}" != "${OMS_EXPECTED_CERT_SHA256}" ]]; then
+    echo "✗ 签名证书与 OMS_EXPECTED_CERT_SHA256 不一致，已中止发布"
+    exit 1
+  fi
 fi
 
 OUT_APK="OmsBrowser-v${VERSION_NAME}.apk"
@@ -86,16 +116,20 @@ else
   DOWNLOAD_URL="/${OUT_APK}"
 fi
 
-cat > ota-manifest.json <<EOF
-{
-  "versionName": "${VERSION_NAME}",
-  "versionCode": ${VERSION_CODE},
-  "downloadUrl": "${DOWNLOAD_URL}",
-  "sha256": "${SHA256}",
-  "sizeBytes": ${SIZE_BYTES},
-  "releaseNotes": "${RELEASE_NOTES}"
-}
-EOF
+# Build JSON with a real encoder so quotes or newlines in --notes cannot corrupt the manifest.
+VERSION_NAME="${VERSION_NAME}" VERSION_CODE="${VERSION_CODE}" DOWNLOAD_URL="${DOWNLOAD_URL}" \
+SHA256="${SHA256}" SIZE_BYTES="${SIZE_BYTES}" RELEASE_NOTES="${RELEASE_NOTES}" \
+python3 - <<'PY' > ota-manifest.json
+import json, os
+print(json.dumps({
+    "versionName": os.environ["VERSION_NAME"],
+    "versionCode": int(os.environ["VERSION_CODE"]),
+    "downloadUrl": os.environ["DOWNLOAD_URL"],
+    "sha256": os.environ["SHA256"],
+    "sizeBytes": int(os.environ["SIZE_BYTES"]),
+    "releaseNotes": os.environ["RELEASE_NOTES"],
+}, ensure_ascii=False, indent=2))
+PY
 
 echo "✓ 已生成:"
 echo "  • ${OUT_APK} (${SIZE_BYTES} bytes)"
@@ -109,7 +143,12 @@ if [[ "${MODE}" == "serve-lan" ]]; then
   echo ""
   echo "▶ [3/3] 启动 Mac 局域网无线 OTA 更新源: ${MANIFEST_URL}"
   echo "  手机端首次绑定仅需执行: oms clip set '${MANIFEST_URL}' 并在浏览器点「从剪贴板导入」"
-  exec python3 -m http.server "${PORT}" --bind 0.0.0.0
+  # Serve only the APK and manifest from a staging directory. Serving the repo root would expose
+  # .git/, local.properties and every historical build to the whole LAN.
+  SERVE_DIR="$(mktemp -d -t oms-ota)"
+  cp -f "${OUT_APK}" ota-manifest.json "${SERVE_DIR}/"
+  echo "  仅对外提供: ${OUT_APK}, ota-manifest.json（目录 ${SERVE_DIR}）"
+  exec python3 -m http.server "${PORT}" --bind "${LAN_IP}" --directory "${SERVE_DIR}"
 elif [[ "${MODE}" == "publish-github" ]]; then
   echo ""
   echo "▶ [3/3] 发布 v${VERSION_NAME} 至 GitHub Releases (${GITHUB_REPO})..."
@@ -119,6 +158,11 @@ elif [[ "${MODE}" == "publish-github" ]]; then
   fi
   NOTES_BODY="$(printf "%s\n\nSHA-256: \`%s\`" "${RELEASE_NOTES}" "${SHA256}")"
   if gh release view "v${VERSION_NAME}" --repo "${GITHUB_REPO}" >/dev/null 2>&1; then
+    # Replacing a published APK would invalidate SHA-256 values phones have already cached.
+    if [[ "${OMS_ALLOW_RELEASE_OVERWRITE:-}" != "1" ]]; then
+      echo "✗ v${VERSION_NAME} 已发布。请先提升 versionName/versionCode；确需覆盖时设置 OMS_ALLOW_RELEASE_OVERWRITE=1"
+      exit 1
+    fi
     gh release upload "v${VERSION_NAME}" "${OUT_APK}" ota-manifest.json --clobber --repo "${GITHUB_REPO}"
     gh release edit "v${VERSION_NAME}" --notes "${NOTES_BODY}" --repo "${GITHUB_REPO}"
   else
