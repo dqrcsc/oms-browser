@@ -7,10 +7,14 @@ import com.oms.browser.page.LReadSnapshot
 import com.oms.browser.page.PageBlock
 import com.oms.browser.page.TextQuoteSelector
 import java.io.File
+import java.io.FileOutputStream
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 
 /**
  * Pure-Kotlin minimal JSON parser & writer (zero third-party dependencies in JVM `:core:agent-protocol`)
- * for atomic crash-safe persistence (`tmp` + `renameTo`) across Android `am kill` process deaths.
+ * for crash-safe persistence (`tmp` + `fsync` + `.bak` + atomic move) across Android `am kill` / power loss.
  */
 object DurableProtocolStoreIo {
 
@@ -30,9 +34,9 @@ object DurableProtocolStoreIo {
     }
 
     fun loadBrowserStateInto(state: BrowserPersistentDiskState, file: File) {
-        if (!file.exists() || !file.isFile) return
-        val raw = runCatching { file.readText(Charsets.UTF_8) }.getOrNull() ?: return
-        val root = runCatching { SimpleJsonCodec.parseObject(raw) }.getOrNull() ?: return
+        val root = readPrimaryThenBackup(file).firstNotNullOfOrNull { raw ->
+            runCatching { SimpleJsonCodec.parseObjectStrict(raw) }.getOrNull()
+        } ?: return
 
         state.pageRecords.clear()
         state.snapshotsById.clear()
@@ -79,9 +83,9 @@ object DurableProtocolStoreIo {
     }
 
     fun loadCoordinatorStateInto(state: QingJianPersistentDiskState, file: File) {
-        if (!file.exists() || !file.isFile) return
-        val raw = runCatching { file.readText(Charsets.UTF_8) }.getOrNull() ?: return
-        val root = runCatching { SimpleJsonCodec.parseObject(raw) }.getOrNull() ?: return
+        val root = readPrimaryThenBackup(file).firstNotNullOfOrNull { raw ->
+            runCatching { SimpleJsonCodec.parseObjectStrict(raw) }.getOrNull()
+        } ?: return
 
         state.tasks.clear()
         state.terminalTaskTombstones.clear()
@@ -101,13 +105,84 @@ object DurableProtocolStoreIo {
         }
     }
 
-    private fun writeAtomicText(target: File, content: String) {
+    fun backupFileFor(target: File): File = File(target.parentFile, "${target.name}.bak")
+
+    /**
+     * Reads [target] first and `${target.name}.bak` second, skipping missing or empty files, so a
+     * reader can recover the last good generation if a crash left the primary unreadable.
+     */
+    fun readPrimaryThenBackup(target: File): List<String> {
+        val out = ArrayList<String>(2)
+        for (candidate in listOf(target, backupFileFor(target))) {
+            if (candidate.exists() && candidate.isFile && candidate.length() > 0L) {
+                runCatching { candidate.readText(Charsets.UTF_8) }
+                    .getOrNull()
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { out.add(it) }
+            }
+        }
+        return out
+    }
+
+    /**
+     * Writes [content] to a sibling `.tmp` file, flushes and `fsync`s its file descriptor,
+     * preserves the existing non-empty [target] as `.bak` without ever removing [target], and
+     * atomically moves `.tmp` over [target]. Never falls back to truncating [target] in place.
+     */
+    fun writeAtomicText(target: File, content: String) {
         target.parentFile?.mkdirs()
         val tmp = File(target.parentFile, "${target.name}.tmp")
-        tmp.writeText(content, Charsets.UTF_8)
-        if (!tmp.renameTo(target)) {
-            target.writeText(content, Charsets.UTF_8)
-            tmp.delete()
+        val bytes = content.toByteArray(Charsets.UTF_8)
+        try {
+            FileOutputStream(tmp).use { fos ->
+                fos.write(bytes)
+                fos.flush()
+                runCatching { fos.fd.sync() }
+            }
+            if (target.exists() && target.isFile && target.length() > 0L) {
+                preserveBackup(target, backupFileFor(target))
+            }
+            moveAtomically(tmp, target)
+        } catch (t: Throwable) {
+            runCatching { if (tmp.exists()) tmp.delete() }
+            throw t
+        }
+    }
+
+    private fun preserveBackup(source: File, backup: File) {
+        // Hard-linking is O(1) and keeps [source] untouched while updating [backup].
+        val linked = runCatching {
+            val bakTmp = File(backup.parentFile, "${backup.name}.link")
+            Files.deleteIfExists(bakTmp.toPath())
+            Files.createLink(bakTmp.toPath(), source.toPath())
+            moveAtomically(bakTmp, backup)
+            true
+        }.getOrDefault(false)
+        if (linked) return
+
+        // Fallback for filesystems without hard links: copy + fsync + atomic replace.
+        runCatching {
+            val bakTmp = File(backup.parentFile, "${backup.name}.tmp")
+            val existing = source.readBytes()
+            FileOutputStream(bakTmp).use { fos ->
+                fos.write(existing)
+                fos.flush()
+                runCatching { fos.fd.sync() }
+            }
+            moveAtomically(bakTmp, backup)
+        }
+    }
+
+    private fun moveAtomically(src: File, dst: File) {
+        try {
+            Files.move(
+                src.toPath(),
+                dst.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+                StandardCopyOption.ATOMIC_MOVE
+            )
+        } catch (_: AtomicMoveNotSupportedException) {
+            Files.move(src.toPath(), dst.toPath(), StandardCopyOption.REPLACE_EXISTING)
         }
     }
 
@@ -450,31 +525,59 @@ object SimpleJsonCodec {
     }
 
     fun parseObject(raw: String): Map<String, Any?> {
-        val p = Parser(raw)
+        val p = Parser(raw, strict = false)
         val v = p.parseValue()
         @Suppress("UNCHECKED_CAST")
         return (v as? Map<String, Any?>) ?: emptyMap()
     }
 
-    private class Parser(private val s: String) {
+    /**
+     * Strict JSON object parser for crash-recovery disk files: rejects truncated objects,
+     * unterminated strings/arrays, bad tokens, or trailing garbage so callers fall back to `.bak`.
+     */
+    fun parseObjectStrict(raw: String): Map<String, Any?> {
+        val p = Parser(raw, strict = true)
+        val v = p.parseValue()
+        p.expectEof()
+        @Suppress("UNCHECKED_CAST")
+        return (v as? Map<String, Any?>) ?: throw IllegalArgumentException("Expected JSON object")
+    }
+
+    private class Parser(private val s: String, private val strict: Boolean = false) {
         private var i = 0
+
+        private fun fail(msg: String): Nothing = throw IllegalArgumentException("$msg at index $i")
 
         private fun skipWs() {
             while (i < s.length && s[i].isWhitespace()) i++
         }
 
+        fun expectEof() {
+            skipWs()
+            if (i < s.length) fail("Trailing characters")
+        }
+
         fun parseValue(): Any? {
             skipWs()
-            if (i >= s.length) return null
+            if (i >= s.length) {
+                if (strict) fail("Unexpected end of JSON")
+                return null
+            }
             return when (s[i]) {
                 '{' -> parseObj()
                 '[' -> parseArr()
                 '"' -> parseStr()
-                't' -> { i += 4; true }
-                'f' -> { i += 5; false }
-                'n' -> { i += 4; null }
+                't' -> parseLiteral("true", true)
+                'f' -> parseLiteral("false", false)
+                'n' -> parseLiteral("null", null)
                 else -> parseNum()
             }
+        }
+
+        private fun parseLiteral(expected: String, result: Any?): Any? {
+            if (strict && !s.startsWith(expected, i)) fail("Expected '$expected'")
+            i = (i + expected.length).coerceAtMost(s.length)
+            return result
         }
 
         private fun parseObj(): Map<String, Any?> {
@@ -482,18 +585,26 @@ object SimpleJsonCodec {
             i++ // '{'
             skipWs()
             if (i < s.length && s[i] == '}') { i++; return out }
+            if (strict && i >= s.length) fail("Unterminated object")
             while (i < s.length) {
                 skipWs()
+                if (strict && (i >= s.length || s[i] != '"')) fail("Expected object key string")
                 val key = parseStr()
                 skipWs()
-                if (i < s.length && s[i] == ':') i++
+                if (i < s.length && s[i] == ':') {
+                    i++
+                } else if (strict) {
+                    fail("Expected ':' after key")
+                }
                 val v = parseValue()
                 out[key] = v
                 skipWs()
                 if (i < s.length && s[i] == ',') { i++; continue }
-                if (i < s.length && s[i] == '}') { i++; break }
+                if (i < s.length && s[i] == '}') { i++; return out }
+                if (strict) fail("Expected ',' or '}' in object")
                 break
             }
+            if (strict) fail("Unterminated object")
             return out
         }
 
@@ -502,23 +613,34 @@ object SimpleJsonCodec {
             i++ // '['
             skipWs()
             if (i < s.length && s[i] == ']') { i++; return out }
+            if (strict && i >= s.length) fail("Unterminated array")
             while (i < s.length) {
                 out.add(parseValue())
                 skipWs()
                 if (i < s.length && s[i] == ',') { i++; continue }
-                if (i < s.length && s[i] == ']') { i++; break }
+                if (i < s.length && s[i] == ']') { i++; return out }
+                if (strict) fail("Expected ',' or ']' in array")
                 break
             }
+            if (strict) fail("Unterminated array")
             return out
         }
 
         private fun parseStr(): String {
-            if (s[i] == '"') i++
+            if (i < s.length && s[i] == '"') {
+                i++
+            } else if (strict) {
+                fail("Expected '\"'")
+            }
             val sb = StringBuilder()
             while (i < s.length) {
                 val c = s[i++]
-                if (c == '"') break
-                if (c == '\\' && i < s.length) {
+                if (c == '"') return sb.toString()
+                if (c == '\\') {
+                    if (i >= s.length) {
+                        if (strict) fail("Unterminated escape in string")
+                        break
+                    }
                     when (val esc = s[i++]) {
                         '"', '\\', '/' -> sb.append(esc)
                         'b' -> sb.append('\b')
@@ -529,6 +651,8 @@ object SimpleJsonCodec {
                         'u' -> if (i + 4 <= s.length) {
                             sb.append(s.substring(i, i + 4).toInt(16).toChar())
                             i += 4
+                        } else if (strict) {
+                            fail("Invalid unicode escape")
                         }
                         else -> sb.append(esc)
                     }
@@ -536,6 +660,7 @@ object SimpleJsonCodec {
                     sb.append(c)
                 }
             }
+            if (strict) fail("Unterminated string")
             return sb.toString()
         }
 
@@ -543,10 +668,11 @@ object SimpleJsonCodec {
             val start = i
             while (i < s.length && (s[i].isDigit() || s[i] in "-+.eE")) i++
             val token = s.substring(start, i)
+            if (strict && token.isEmpty()) fail("Unexpected token")
             return if ('.' in token || 'e' in token || 'E' in token) {
-                token.toDoubleOrNull() ?: 0.0
+                token.toDoubleOrNull() ?: if (strict) fail("Invalid number '$token'") else 0.0
             } else {
-                token.toLongOrNull() ?: 0L
+                token.toLongOrNull() ?: if (strict) fail("Invalid number '$token'") else 0L
             }
         }
     }

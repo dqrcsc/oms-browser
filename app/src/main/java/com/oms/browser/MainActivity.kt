@@ -144,7 +144,9 @@ class MainActivity : ComponentActivity() {
         super.onPause()
         val runtime = (application as OmsBrowserApplication).runtime
         runtime.isAppInForeground = false
-        runtime.persistTabsState()
+        runtime.flushTabsStateAsync()
+        runtime.flushProtocolStatesAsync()
+        runtime.purgeExpiredAgentSnapshotsAsync()
     }
 
     override fun onDestroy() {

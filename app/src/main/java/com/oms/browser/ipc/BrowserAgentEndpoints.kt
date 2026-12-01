@@ -478,6 +478,9 @@ class BrowserSnapshotProvider : ContentProvider() {
             if (!callingPackage.isNullOrBlank() && callingPackage !in TRUSTED_CALLERS) {
                 return false
             }
+            // Ensure disk-persisted revocation/purge tombstones are hydrated even if an IPC query
+            // arrives during the first milliseconds of cold start before async init completes.
+            runtime.agentEngine.ensureLoaded()
             if (snapshotId in runtime.browserDisk.purgedSnapshotTombstones) {
                 return false
             }

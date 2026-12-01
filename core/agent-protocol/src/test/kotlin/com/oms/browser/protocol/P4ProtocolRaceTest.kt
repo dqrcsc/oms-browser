@@ -435,4 +435,47 @@ class P4ProtocolRaceTest {
             tmpDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun `atomic persistence preserves backup on corruption and supports deferred load plus purge flush`() {
+        val tmpDir = java.nio.file.Files.createTempDirectory("oms_p4_backup_test").toFile()
+        try {
+            val browserFile = java.io.File(tmpDir, "browser_state.json")
+            val coordFile = java.io.File(tmpDir, "coord_state.json")
+
+            // Generation 1 written to primary
+            val b1 = BrowserAgentEngine(persistenceFile = browserFile, nowMs = fakeClock::get)
+            val c1 = QingJianTaskCoordinator(browserEngine = b1, persistenceFile = coordFile, nowMs = fakeClock::get)
+            c1.createMultiPageVerificationTask(
+                taskId = "T-BAK-1",
+                question = "备份恢复验证",
+                pageTargets = linkedMapOf("A" to "https://release.example.com/v1"),
+                scopePolicy = defaultScope
+            )
+            c1.dispatchReadsToBrowser("T-BAK-1")
+            val snap1 = makeSnapshot("S-BAK-1", "https://release.example.com/v1", "V1", "第一代快照")
+            b1.sealPageSnapshot("T-BAK-1", "A", snap1.canonicalUrl, snap1)
+
+            // Generation 2 replaces primary and preserves Generation 1 in .bak
+            val snap2 = makeSnapshot("S-BAK-2", "https://release.example.com/v2", "V2", "第二代快照")
+            b1.sealPageSnapshot("T-BAK-1", "A", snap2.canonicalUrl, snap2)
+            assertTrue(DurableProtocolStoreIo.backupFileFor(browserFile).exists())
+
+            // Simulate power-loss corruption of primary file -> reload recovers cleanly from .bak
+            browserFile.writeText("{corrupted-half-written", Charsets.UTF_8)
+            val recovered = BrowserAgentEngine(persistenceFile = browserFile, loadOnInit = false, nowMs = fakeClock::get)
+            assertTrue("Deferred loadOnInit=false must not read disk in constructor", recovered.allPageRecordsSnapshot().isEmpty())
+            recovered.ensureLoaded()
+            assertEquals(1, recovered.allPageRecordsSnapshot().size)
+            assertEquals("S-BAK-1", recovered.getRead("T-BAK-1", "A").second?.snapshotId)
+
+            // Advancing clock beyond TTL and purging flushes the pruned state to disk
+            fakeClock.addAndGet(DEFAULT_ACTIVE_SNAPSHOT_TTL_MS + 10_000L)
+            assertEquals(1, recovered.purgeExpiredSnapshots())
+            val afterPurge = BrowserAgentEngine(persistenceFile = browserFile, nowMs = fakeClock::get)
+            assertTrue(afterPurge.showSource("T-BAK-1", "A", "S-BAK-1", "Q1") is ShowSourceResult.SourcePurged)
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
 }
