@@ -182,7 +182,13 @@ class BrowserTabPool(
     val tabs = mutableStateListOf<BrowserTabItem>()
     val recentlyClosedTabs = mutableStateListOf<ClosedTabMemento>()
     var lastUndoableClosedTab by mutableStateOf<ClosedTabMemento?>(null)
-    var activeTabId by mutableStateOf<String?>(null)
+    private var selectedTabId by mutableStateOf<String?>(null)
+    var activeTabId: String?
+        get() = selectedTabId
+        set(value) {
+            if (value != selectedTabId) selectedTabId?.let { runtime.youtubeSubtitles.stopFor(it) }
+            selectedTabId = value
+        }
     var fullscreenCustomView by mutableStateOf<View?>(null)
     private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
     var pendingFileChooserCallback: ValueCallback<Array<Uri>>? = null
@@ -286,6 +292,7 @@ class BrowserTabPool(
     fun closeTab(tabId: String) {
         val idx = tabs.indexOfFirst { it.tabId == tabId }
         if (idx < 0) return
+        runtime.youtubeSubtitles.stopFor(tabId)
         val removed = tabs.removeAt(idx)
         com.oms.browser.ui.CompanionChatSessionStore.release(tabId)
         removed.pdfLoadJob?.cancel()
@@ -1417,6 +1424,7 @@ class BrowserTabPool(
                 }
 
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                    runtime.youtubeSubtitles.stopFor(tab.tabId)
                     tab.documentId = java.util.UUID.randomUUID().toString()
                     tab.isLoading = true
                     tab.selectedText = ""
@@ -1438,6 +1446,7 @@ class BrowserTabPool(
                         (url.startsWith("http://") || url.startsWith("https://")) &&
                         url.substringBefore('#') != tab.url.substringBefore('#')
                     ) {
+                        runtime.youtubeSubtitles.stopFor(tab.tabId)
                         tab.url = url
                         tab.documentId = java.util.UUID.randomUUID().toString()
                         tab.selectedText = ""

@@ -279,6 +279,10 @@ fun OmsBrowserScreen(
                     }
                 }
             )
+            val subtitles = runtime.youtubeSubtitles
+            if (subtitles.isEnabled(activeTab)) {
+                FullscreenYoutubeSubtitles(subtitles.original, subtitles.translation, Modifier.align(Alignment.BottomCenter))
+            }
         }
         return
     }

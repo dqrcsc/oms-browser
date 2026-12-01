@@ -212,6 +212,26 @@ object BrowserDocumentScripts {
 
           // 5. Non-intrusive Video & YouTube SPA / Bilibili CC Caption Telemetry (`video_telemetry` -> `omsBridge`)
           window.__omsVideoCache = { key: '', transcript: '', lang: '', fetching: false, lastPostMs: 0 };
+          // Playback and the shorter telemetry transcript can consume the same timed-text response.
+          var captionPayload = null;
+          window.__omsVideoCache.readYoutubeTrack = function(videoId, url) {
+            if (captionPayload && captionPayload.videoId === videoId && captionPayload.url === url) {
+              return captionPayload.promise;
+            }
+            var entry = { videoId: videoId, url: url };
+            entry.promise = fetch(url, { credentials: 'same-origin' }).then(function(r) {
+              if (!r.ok) throw new Error('Caption track unavailable');
+              return r.text();
+            }).then(function(txt) {
+              if (!txt.trim()) throw new Error('Empty caption track');
+              return txt;
+            }).catch(function(err) {
+              if (captionPayload === entry) captionPayload = null;
+              throw err;
+            });
+            captionPayload = entry;
+            return entry.promise;
+          };
 
           function formatClock(sec) {
             var s = Math.max(0, Math.floor(sec || 0));
@@ -236,6 +256,7 @@ object BrowserDocumentScripts {
           }
 
           function resetVideoCacheForKey(nextKey) {
+            if (captionPayload && captionPayload.videoId !== extractYoutubeVideoId(nextKey)) captionPayload = null;
             window.__omsVideoCache.key = nextKey || '';
             window.__omsVideoCache.transcript = '';
             window.__omsVideoCache.lang = '';
@@ -289,9 +310,9 @@ object BrowserDocumentScripts {
               return;
             }
             window.__omsVideoCache.lang = chosen.languageCode || '';
-            var url = chosen.baseUrl.indexOf('fmt=') >= 0 ? chosen.baseUrl : (chosen.baseUrl + '&fmt=json3');
-            fetch(url, { credentials: 'same-origin' })
-              .then(function(r) { return r.text(); })
+            var url = new URL(chosen.baseUrl, location.href);
+            if (!url.searchParams.has('fmt')) url.searchParams.set('fmt', 'json3');
+            window.__omsVideoCache.readYoutubeTrack(extractYoutubeVideoId(expectedKey), url.href)
               .then(function(txt) {
                 if (window.__omsVideoCache.key !== expectedKey) return;
                 window.__omsVideoCache.fetching = false;

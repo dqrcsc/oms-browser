@@ -89,7 +89,7 @@ fi
 APKSIGNER="$(ls -d "${ANDROID_HOME:-${HOME}/Library/Android/sdk}"/build-tools/*/apksigner 2>/dev/null | tail -n 1 || true)"
 if [[ -n "${APKSIGNER}" ]]; then
   CERT_INFO="$("${APKSIGNER}" verify --print-certs "${RAW_APK}" 2>/dev/null || true)"
-  CERT_SHA="$(printf '%s\n' "${CERT_INFO}" | awk -F': ' '/certificate SHA-256 digest/ {print $2; exit}')"
+  CERT_SHA="$(printf '%s\n' "${CERT_INFO}" | awk '/certificate SHA-256 digest:/ {print $NF; exit}')"
   echo "  • 签名证书 SHA-256: ${CERT_SHA:-未知}"
   if printf '%s' "${CERT_INFO}" | grep -q "CN=Android Debug"; then
     echo "  ⚠ 此 APK 使用 Android 调试证书签名。OTA 与同签名 IPC 的信任都依赖该证书，正式分发前请评估迁移到专用发布密钥。"
@@ -98,6 +98,9 @@ if [[ -n "${APKSIGNER}" ]]; then
     echo "✗ 签名证书与 OMS_EXPECTED_CERT_SHA256 不一致，已中止发布"
     exit 1
   fi
+elif [[ -n "${OMS_EXPECTED_CERT_SHA256:-}" ]]; then
+  echo "✗ 未找到 apksigner，无法校验指定的签名证书" >&2
+  exit 1
 fi
 
 OUT_APK="OmsBrowser-v${VERSION_NAME}.apk"
