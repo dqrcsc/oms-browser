@@ -41,5 +41,6 @@ chmod +x scripts/run-gradle.sh
 
 构建前提：
 - 需要 JDK 17+（`run-gradle.sh` 会自动查找 Android Studio 自带的 JBR）。
-- `:core:net-proxy` 来自同级目录 `../one_more_step/android-app/core/net-proxy`，需先检出青简仓库。
+- `:core:net-proxy` 来自同级目录 `../one_more_step/android-app/core/net-proxy`，需先检出青简仓库（[dqrcsc/one-more-step](https://github.com/dqrcsc/one-more-step)）。
+- CI（`.github/workflows/ci.yml`）在每个 PR 和 `main` 推送时运行 JVM 单测并构建 Debug/Release APK。CI 按 [`.github/net-proxy.ref`](.github/net-proxy.ref) 中固定的青简提交检出 `net-proxy`；浏览器需要新版 `net-proxy` 时，在同一个 PR 里更新这个提交号。
 - Release 签名：设置 `OMS_KEYSTORE_FILE`、`OMS_KEYSTORE_PASSWORD`、`OMS_KEY_ALIAS`、`OMS_KEY_PASSWORD` 使用专用密钥；未设置时回退到本机 `~/.android/debug.keystore`，并在构建时警告。OTA 升级与同签名 IPC 都依赖签名证书保持不变，切换密钥前需同时规划青简宿主的迁移。
