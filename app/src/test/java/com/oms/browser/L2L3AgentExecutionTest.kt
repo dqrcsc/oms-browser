@@ -5,6 +5,7 @@ import android.net.Uri
 import com.oms.browser.ipc.BrowserExploreController
 import com.oms.browser.ipc.BrowserSnapshotProvider
 import com.oms.browser.ipc.ExploreActionExecResult
+import com.oms.browser.ipc.PendingL3Confirmation
 import com.oms.browser.ipc.ExploreWebViewExecutor
 import com.oms.browser.page.InteractiveNode
 import com.oms.browser.page.InteractivePageObservation
@@ -50,14 +51,15 @@ class L2L3AgentExecutionTest {
 
         override suspend fun executeActionOnTab(
             tab: BrowserTabItem,
-            command: PageActionCommand
+            command: PageActionCommand,
+            confirmation: PendingL3Confirmation?
         ): ExploreActionExecResult {
             executedCommands.add(command)
             return nextExecResult
         }
 
-        override suspend fun highlightL3Target(tab: BrowserTabItem, elementId: String, label: String): Boolean {
-            highlightedTargets.add(elementId to label)
+        override suspend fun highlightL3Target(tab: BrowserTabItem, confirmation: PendingL3Confirmation): Boolean {
+            highlightedTargets.add(confirmation.elementId to confirmation.label)
             return true
         }
 
@@ -308,12 +310,43 @@ class L2L3AgentExecutionTest {
         // Only after explicit human confirmL3Action does it execute!
         assertTrue(controller.confirmL3Action(taskId))
         assertNull(controller.pendingL3Confirmations[taskId])
+        assertFalse(controller.confirmL3Action(taskId))
         assertEquals(1, fakeExec.executedCommands.size)
         assertEquals("@e9", fakeExec.executedCommands.first().elementId)
 
         val stateAfter = controller.rpc(116, JSONObject().put("verificationOwner", "mac-1/session-1").put("taskId", taskId))
         assertEquals("ACTIVE", stateAfter.getString("state"))
         assertEquals(1, stateAfter.getInt("stepCount"))
+    }
+
+    @Test
+    fun `confirmation expires on reload revision change or changed target`() {
+        val original = InteractivePageObservation(
+            pageUrl = "https://docs.example.com/start",
+            title = "Docs",
+            snapshotRevision = 1L,
+            nodes = listOf(InteractiveNode("@e1", "button", "button", "提交反馈"))
+        )
+        for (change in listOf("reload", "revision", "target")) {
+            val fake = FakeExploreExecutor(nextObservation = original)
+            val controller = BrowserExploreController(app, app.runtime, executor = fake)
+            val id = controller.rpc(115, makeRequestJson(requestId = "stale-$change")).getString("taskId")
+            assertTrue(controller.approveExplore(id))
+            val rpc = JSONObject().put("verificationOwner", "mac-1/session-1").put("taskId", id)
+            assertTrue(controller.rpc(106, rpc).getBoolean("ok"))
+            val action = JSONObject(rpc.toString()).put("elementId", "@e1").put("actionType", "CLICK").put("expectedRevision", 1L)
+            assertEquals("AWAITING_L3_CONFIRM", controller.rpc(107, action).getString("status"))
+            when (change) {
+                "reload" -> app.runtime.tabPool.tabs.first { it.boundTaskId == id }.documentId = "reloaded"
+                "revision" -> fake.nextObservation = original.copy(snapshotRevision = 2)
+                "target" -> fake.nextObservation = original.copy(nodes = listOf(original.nodes.single().copy(label = "提交新反馈")))
+            }
+            assertFalse(change, controller.confirmL3Action(id))
+            assertTrue(change, fake.executedCommands.isEmpty())
+            assertNull(controller.pendingL3Confirmations[id])
+            assertEquals(0, controller.rpc(116, rpc).getInt("stepCount"))
+            controller.stopExplore(id)
+        }
     }
 
     @Test

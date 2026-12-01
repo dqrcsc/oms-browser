@@ -65,7 +65,7 @@ class OmsBrowserDb(
 
     companion object {
         const val DEFAULT_DB_NAME = "oms_browser_v1.db"
-        const val DB_VERSION = 2
+        const val DB_VERSION = 3
         const val PREF_MIGRATED_SQLITE_V1 = "migrated_sqlite_v1"
 
         private const val DOC_TYPE_BOOKMARK = "bookmark"
@@ -210,6 +210,9 @@ class OmsBrowserDb(
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) {
             createSavedSnapshotsSchema(db)
+        } else if (oldVersion == 2) {
+            db.execSQL("ALTER TABLE saved_snapshots ADD COLUMN block_count INTEGER")
+            db.execSQL("ALTER TABLE saved_snapshots ADD COLUMN table_count INTEGER")
         }
     }
 
@@ -221,7 +224,9 @@ class OmsBrowserDb(
                 canonical_url TEXT NOT NULL,
                 title TEXT NOT NULL,
                 captured_at_ms INTEGER NOT NULL,
-                snapshot_json TEXT NOT NULL
+                snapshot_json TEXT NOT NULL,
+                block_count INTEGER,
+                table_count INTEGER
             )
             """.trimIndent()
         )
@@ -696,8 +701,35 @@ class OmsBrowserDb(
                 put("title", snapshot.title.ifBlank { snapshot.canonicalUrl })
                 put("captured_at_ms", snapshot.capturedAtMs)
                 put("snapshot_json", payloadJson)
+                put("block_count", snapshot.blocks.size)
+                put("table_count", snapshot.tables.size)
             }
             writableDatabase.insertWithOnConflict("saved_snapshots", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        }
+    }
+
+    // Called on the IO dispatcher. Upgrading the schema at app startup only adds
+    // nullable columns; backfill old payloads once, without holding a write transaction.
+    fun backfillSnapshotCounts() {
+        val db = writableDatabase
+        val ids = db.rawQuery("SELECT snapshot_id FROM saved_snapshots WHERE block_count IS NULL", null)
+            .use { cursor -> buildList { while (cursor.moveToNext()) add(cursor.getString(0)) } }
+        db.compileStatement("SELECT snapshot_json FROM saved_snapshots WHERE snapshot_id = ?").use { query ->
+            for (id in ids) {
+                query.bindString(1, id)
+                val json = try {
+                    JSONObject(query.simpleQueryForString())
+                } catch (_: android.database.sqlite.SQLiteDoneException) {
+                    continue // Deleted while backfill was running.
+                } catch (_: org.json.JSONException) {
+                    JSONObject()
+                }
+                val counts = ContentValues().apply {
+                    put("block_count", json.optInt("blockCount", json.optJSONArray("blocks")?.length() ?: 0))
+                    put("table_count", json.optInt("tableCount", json.optJSONArray("tables")?.length() ?: 0))
+                }
+                db.update("saved_snapshots", counts, "snapshot_id = ? AND block_count IS NULL", arrayOf(id))
+            }
         }
     }
 
@@ -705,7 +737,7 @@ class OmsBrowserDb(
         val out = ArrayList<SavedSnapshotSummary>()
         readableDatabase.rawQuery(
             """
-            SELECT snapshot_id, canonical_url, title, captured_at_ms, snapshot_json
+            SELECT snapshot_id, canonical_url, title, captured_at_ms, block_count, table_count
             FROM saved_snapshots
             ORDER BY captured_at_ms DESC
             LIMIT ?
@@ -713,21 +745,14 @@ class OmsBrowserDb(
             arrayOf(limit.coerceIn(1, 500).toString())
         ).use { c ->
             while (c.moveToNext()) {
-                val rawJson = c.getString(4)
-                val counts = runCatching {
-                    val obj = JSONObject(rawJson)
-                    val bc = obj.optInt("blockCount", obj.optJSONArray("blocks")?.length() ?: 0)
-                    val tc = obj.optInt("tableCount", obj.optJSONArray("tables")?.length() ?: 0)
-                    bc to tc
-                }.getOrDefault(0 to 0)
                 out.add(
                     SavedSnapshotSummary(
                         snapshotId = c.getString(0),
                         canonicalUrl = c.getString(1),
                         title = c.getString(2),
                         capturedAtMs = c.getLong(3),
-                        blockCount = counts.first,
-                        tableCount = counts.second
+                        blockCount = c.getInt(4),
+                        tableCount = c.getInt(5)
                     )
                 )
             }

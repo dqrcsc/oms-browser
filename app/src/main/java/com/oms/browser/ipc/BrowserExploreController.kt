@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import androidx.compose.runtime.mutableStateMapOf
 import com.oms.browser.BrowserRuntimeHub
+import com.oms.browser.page.InteractiveNode
 import com.oms.browser.page.InteractivePageObservation
 import com.oms.browser.page.LReadSnapshot
 import com.oms.browser.page.UaAndUrlSanitizer
@@ -36,13 +37,28 @@ data class PendingL3Confirmation(
     val actionType: PageActionType,
     val inputValue: String,
     val expectedRevision: Long,
+    val tabId: String,
+    val documentId: String,
+    val pageUrl: String,
+    val target: InteractiveNode,
+    val confirmationId: String = UUID.randomUUID().toString(),
     val requestedAtMs: Long = System.currentTimeMillis()
 )
 
+private fun PendingL3Confirmation.domGuard() = JSONObject()
+    .put("id", confirmationId)
+    .put("url", pageUrl)
+    .put("revision", expectedRevision)
+    .put("tag", target.tag)
+    .put("role", target.role)
+    .put("label", target.label)
+    .put("href", target.href)
+    .put("value", target.currentValue)
+
 interface ExploreWebViewExecutor {
     suspend fun observeTab(tab: BrowserTabItem): InteractivePageObservation?
-    suspend fun executeActionOnTab(tab: BrowserTabItem, command: PageActionCommand): ExploreActionExecResult
-    suspend fun highlightL3Target(tab: BrowserTabItem, elementId: String, label: String): Boolean
+    suspend fun executeActionOnTab(tab: BrowserTabItem, command: PageActionCommand, confirmation: PendingL3Confirmation? = null): ExploreActionExecResult
+    suspend fun highlightL3Target(tab: BrowserTabItem, confirmation: PendingL3Confirmation): Boolean
     suspend fun captureSnapshotFromTab(tab: BrowserTabItem, snapshotId: String): LReadSnapshot?
     suspend fun waitForSpaQuiet(tab: BrowserTabItem, quietMs: Long = 600L, maxWaitMs: Long = 4_000L)
 }
@@ -57,9 +73,10 @@ class DefaultExploreWebViewExecutor(
 
     override suspend fun executeActionOnTab(
         tab: BrowserTabItem,
-        command: PageActionCommand
+        command: PageActionCommand,
+        confirmation: PendingL3Confirmation?
     ): ExploreActionExecResult {
-        val raw = runtime.tabPool.executePageActionOnTab(tab, command)
+        val raw = runtime.tabPool.executePageActionOnTab(tab, command, confirmation?.domGuard())
             ?: return ExploreActionExecResult(ok = false, status = "WEBVIEW_UNAVAILABLE", currentUrl = tab.url)
         return ExploreActionExecResult(
             ok = raw.optBoolean("ok", false),
@@ -69,8 +86,8 @@ class DefaultExploreWebViewExecutor(
         )
     }
 
-    override suspend fun highlightL3Target(tab: BrowserTabItem, elementId: String, label: String): Boolean {
-        return runtime.tabPool.highlightL3PrefillOnTab(tab, elementId, label)
+    override suspend fun highlightL3Target(tab: BrowserTabItem, confirmation: PendingL3Confirmation): Boolean {
+        return runtime.tabPool.highlightL3PrefillOnTab(tab, confirmation.elementId, confirmation.label, confirmation.domGuard())
     }
 
     override suspend fun captureSnapshotFromTab(tab: BrowserTabItem, snapshotId: String): LReadSnapshot? {
@@ -124,6 +141,7 @@ class BrowserExploreController(
     private val prefs = context.applicationContext.getSharedPreferences("explore_grants_v1", Context.MODE_PRIVATE)
     val grants = mutableStateMapOf<String, JSONObject>()
     val pendingL3Confirmations = mutableStateMapOf<String, PendingL3Confirmation>()
+    private val confirmingTasks = mutableSetOf<String>()
 
     init {
         prefs.all.forEach { (id, raw) ->
@@ -288,16 +306,35 @@ class BrowserExploreController(
     }
 
     fun confirmL3Action(taskId: String): Boolean = runBlocking {
-        confirmL3ActionAsync(taskId).optBoolean("ok", false)
+        val pending = pendingL3Confirmations[taskId] ?: return@runBlocking false
+        confirmL3ActionAsync(taskId, pending.confirmationId).optBoolean("ok", false)
     }
 
-    suspend fun confirmL3ActionAsync(taskId: String): JSONObject {
+    suspend fun confirmL3ActionAsync(taskId: String, confirmationId: String): JSONObject {
+        val pending = pendingL3Confirmations[taskId]?.takeIf { it.confirmationId == confirmationId }
+            ?: return fail("STALE_CONFIRMATION")
+        if (!confirmingTasks.add(taskId)) return fail("ACTION_IN_PROGRESS")
+        return try {
+            executeConfirmedAction(pending)
+        } finally {
+            confirmingTasks.remove(taskId)
+        }
+    }
+
+    private suspend fun executeConfirmedAction(pending: PendingL3Confirmation): JSONObject {
+        val taskId = pending.taskId
         val g = grants[taskId] ?: return fail("SCOPE_DENIED")
         if (phase(g) != "ACTIVE") {
             pendingL3Confirmations.remove(taskId)
             return fail("SCOPE_DENIED")
         }
-        val pending = pendingL3Confirmations[taskId] ?: return fail("NO_PENDING_L3")
+        fun stale(): JSONObject {
+            if (pendingL3Confirmations[taskId] === pending) {
+                pendingL3Confirmations.remove(taskId)
+                save(changed(grants.getValue(taskId)).put("state", "ACTIVE").put("pauseReason", "页面或控件已变化，请重新观察并确认"))
+            }
+            return fail("STALE_CONFIRMATION")
+        }
         val stepCount = g.optInt("stepCount", 0)
         val maxSteps = g.optInt("maxSteps", MAX_ALLOWED_STEPS).coerceIn(1, MAX_ALLOWED_STEPS)
         if (stepCount >= maxSteps) {
@@ -305,7 +342,18 @@ class BrowserExploreController(
             return fail("STEP_LIMIT_REACHED")
         }
 
-        val tab = resolveExploreTab(taskId, g)
+        val tab = runtime.tabPool.tabs.firstOrNull { it.tabId == pending.tabId && it.boundTaskId == taskId }
+            ?: return stale()
+        if (tab.documentId != pending.documentId || !scopePolicyOf(g).isUrlAllowed(pending.pageUrl)) return stale()
+        val live = executor.observeTab(tab)
+        if (pendingL3Confirmations[taskId] !== pending || phase(grants.getValue(taskId)) != "ACTIVE" ||
+            taskId in runtime.browserDisk.stoppedTaskTombstones) return fail("SCOPE_DENIED")
+        val liveTarget = live?.nodes?.firstOrNull { it.elementId == pending.elementId }
+        if (tab.documentId != pending.documentId || !runtime.tabPool.tabs.contains(tab) ||
+            live == null || live.pageUrl != pending.pageUrl || live.snapshotRevision != pending.expectedRevision ||
+            live.isLoginOrCaptchaWall || liveTarget?.copy(inViewport = pending.target.inViewport) != pending.target
+        ) return stale()
+
         val cmd = PageActionCommand(
             actionType = pending.actionType,
             elementId = pending.elementId,
@@ -313,7 +361,8 @@ class BrowserExploreController(
         )
         pendingL3Confirmations.remove(taskId)
 
-        val execRes = executor.executeActionOnTab(tab, cmd)
+        val execRes = executor.executeActionOnTab(tab, cmd, pending)
+        if (phase(grants.getValue(taskId)) != "ACTIVE") return fail("SCOPE_DENIED")
         if (!execRes.ok) {
             save(
                 changed(g)
@@ -324,6 +373,7 @@ class BrowserExploreController(
         }
 
         executor.waitForSpaQuiet(tab, quietMs = 600L, maxWaitMs = 4_000L)
+        if (phase(grants.getValue(taskId)) != "ACTIVE") return fail("SCOPE_DENIED")
         val nextSteps = stepCount + 1
         val finalUrl = execRes.currentUrl.ifBlank { tab.url.ifBlank { g.optString("currentUrl") } }
         val policy = scopePolicyOf(g)
@@ -504,8 +554,11 @@ class BrowserExploreController(
                 .put("blockedUrl", tab.url)
         }
 
-        val obs = executor.observeTab(tab)
-            ?: runtime.agentEngine.observePage(taskId, DEFAULT_PAGE_ID)
+        val observedDocument = tab.documentId
+        val liveObservation = executor.observeTab(tab)
+        if (tab.documentId != observedDocument) return fail("STALE_SNAPSHOT")
+        if (phase(grants.getValue(taskId)) != "ACTIVE") return fail("SCOPE_DENIED")
+        val obs = liveObservation ?: runtime.agentEngine.observePage(taskId, DEFAULT_PAGE_ID)
             ?: return fail("OBSERVATION_UNAVAILABLE")
 
         if (obs.pageUrl.isNotBlank() && !policy.isUrlAllowed(obs.pageUrl)) {
@@ -543,6 +596,7 @@ class BrowserExploreController(
                 .put("pauseReason", nextReason)
                 .put("currentUrl", obs.pageUrl.ifBlank { g.optString("currentUrl") })
                 .put("lastObservation", obsJson)
+                .put("observedDocument", if (liveObservation != null) observedDocument else "")
         )
 
         return ok()
@@ -558,6 +612,7 @@ class BrowserExploreController(
         if (phase(g) != "ACTIVE") return fail("SCOPE_DENIED")
         if (taskId in runtime.browserDisk.stoppedTaskTombstones) return fail("SCOPE_DENIED")
 
+        if (taskId in confirmingTasks) return fail("ACTION_IN_PROGRESS")
         pendingL3Confirmations[taskId]?.let { pending ->
             return ok()
                 .put("status", "AWAITING_L3_CONFIRM")
@@ -615,6 +670,8 @@ class BrowserExploreController(
         val tab = resolveExploreTab(taskId, g)
         when (val verdict = runtime.agentEngine.actOnPage(taskId, DEFAULT_PAGE_ID, expectedRevision, command)) {
             is ActOnPageVerdict.SuspendedL3ConfirmRequired -> {
+                if (g.optString("observedDocument") != tab.documentId) return fail("STALE_SNAPSHOT")
+                val target = currentObs?.nodes?.firstOrNull { it.elementId == verdict.elementId } ?: return fail("STALE_SNAPSHOT")
                 val pending = PendingL3Confirmation(
                     taskId = taskId,
                     pageId = DEFAULT_PAGE_ID,
@@ -623,6 +680,10 @@ class BrowserExploreController(
                     actionType = actionType,
                     inputValue = inputValue,
                     expectedRevision = expectedRevision,
+                    tabId = tab.tabId,
+                    documentId = tab.documentId,
+                    pageUrl = currentObs.pageUrl,
+                    target = target,
                     requestedAtMs = nowMs()
                 )
                 pendingL3Confirmations[taskId] = pending
@@ -631,7 +692,14 @@ class BrowserExploreController(
                         .put("state", "WAITING_USER_CONFIRM")
                         .put("pauseReason", "敏感操作待本人拍板：${verdict.elementLabel}")
                 )
-                executor.highlightL3Target(tab, verdict.elementId, verdict.elementLabel)
+                val highlighted = executor.highlightL3Target(tab, pending)
+                if (pendingL3Confirmations[taskId] !== pending) return fail("STALE_CONFIRMATION")
+                if (!highlighted || tab.documentId != pending.documentId) {
+                    pendingL3Confirmations.remove(taskId)
+                    save(changed(grants.getValue(taskId)).put("state", "ACTIVE")
+                        .put("pauseReason", "页面或控件已变化，请重新观察并确认"))
+                    return fail("STALE_SNAPSHOT")
+                }
                 runtime.tabPool.focusTabForHandoff(tab.tabId, "敏感操作待本人拍板：${verdict.elementLabel}")
                 return ok()
                     .put("status", "AWAITING_L3_CONFIRM")

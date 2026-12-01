@@ -6,7 +6,6 @@ import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.Uri
-import android.util.Base64
 import android.webkit.WebView
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -164,6 +163,7 @@ class BrowserRuntimeHub(private val appContext: Context) {
 
     val tabPool = BrowserTabPool(appContext, this)
     val bilingualTranslator = BilingualTranslationManager(scope, db, tabPool, aiClient)
+    val sessionDownloads by lazy { com.oms.browser.ipc.SessionDownloads(tabPool, proxyGateway) }
     val snapshotMonitor = SnapshotMonitorManager(scope, db, tabPool)
     val externalVerification by lazy { com.oms.browser.ipc.ExternalVerification(appContext, this) }
     val exploreController by lazy { com.oms.browser.ipc.BrowserExploreController(appContext, this) }
@@ -215,7 +215,6 @@ class BrowserRuntimeHub(private val appContext: Context) {
 
     companion object {
         private const val PREF_QUICK_SITES_V1 = "custom_quick_sites_v1"
-        private const val MAX_MAC_INBOX_PUSH_BYTES = 25L * 1024L * 1024L
 
         val DEFAULT_QUICK_SITES: List<QuickLaunchSiteEntry> = listOf(
             QuickLaunchSiteEntry("Google", "https://www.google.com", "G", 0xFF3B82F6L, true),
@@ -680,26 +679,7 @@ class BrowserRuntimeHub(private val appContext: Context) {
         if (!file.exists() || !file.isFile) {
             return false to "文件不存在或已移除"
         }
-        val sizeBytes = file.length()
-        if (sizeBytes > MAX_MAC_INBOX_PUSH_BYTES) {
-            return false to "文件超过 25 MB 限制，无法推送至 Mac Inbox"
-        }
-        val encoded = withContext(Dispatchers.IO) {
-            runCatching {
-                val bytes = file.readBytes()
-                Base64.encodeToString(bytes, Base64.NO_WRAP)
-            }
-        }.getOrElse { err ->
-            return false to "读取文件失败：${err.message}"
-        }
-        val resp = hostBridge.call(
-            method = "mac.inbox.push_file",
-            params = JSONObject()
-                .put("fileName", file.name)
-                .put("contentBase64", encoded)
-                .put("sourceUrl", ""),
-            timeoutMs = 20_000L
-        )
+        val resp = hostBridge.pushInboxFile(file, file.name, "application/octet-stream", "")
         return if (resp.optBoolean("ok", false)) {
             val savedPath = resp.optString("savedPath").trim()
             val detail = if (savedPath.isNotEmpty()) savedPath else file.name
@@ -888,7 +868,7 @@ class BrowserRuntimeHub(private val appContext: Context) {
             curatedVaultNotes.addAll(db.listVaultNotes())
         }
         ambientVault.reloadFromDb()
-        snapshotMonitor.reloadFromDb()
+        snapshotMonitor.reloadFromDbAsync()
     }
 
     fun persistSiteAdExceptions() {

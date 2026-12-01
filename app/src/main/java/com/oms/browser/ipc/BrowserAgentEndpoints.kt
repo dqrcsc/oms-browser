@@ -15,7 +15,6 @@ import android.os.Message
 import android.os.Messenger
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
-import android.util.Base64
 import com.oms.browser.BrowserRuntimeHub
 import com.oms.browser.OmsBrowserApplication
 import com.oms.browser.page.InteractivePageObservation
@@ -64,7 +63,7 @@ class BrowserAgentService : Service() {
         const val MSG_EXPLORE_CANCEL = 118
         const val MSG_AGENT_UTILITY = 119
         const val MSG_RPC_REPLY = 200
-        private const val MAX_DOWNLOAD_TO_MAC_BYTES = 25 * 1024 * 1024
+        private const val MAX_DOWNLOAD_TO_MAC_BYTES = OmsHostBridgeClient.MAX_INBOX_BYTES
     }
 
     private val incomingMessenger = Messenger(object : Handler(Looper.getMainLooper()) {
@@ -370,19 +369,15 @@ class BrowserAgentService : Service() {
             }
 
             "download_to_mac" -> {
-                val dlRes = runCatching {
-                    withContext(Dispatchers.IO) {
-                        rt.proxyGateway.executeControlledDownload(
-                            initialUrl = rawUrl,
-                            maxBytes = MAX_DOWNLOAD_TO_MAC_BYTES
-                        )
-                    }
-                }.getOrElse { err ->
-                    return JSONObject()
-                        .put("ok", false)
-                        .put("code", "DOWNLOAD_FAILED")
-                        .put("message", err.message.orEmpty())
-                        .put("retryable", true)
+                val peer = req.optString("peerMacId")
+                if (peer.isBlank()) return scopeDenied()
+                val dlRes = try {
+                    rt.sessionDownloads.fetch(rawUrl, req.optString("filename"), req.optString("sessionApproval"),
+                        MAX_DOWNLOAD_TO_MAC_BYTES, peer = peer)
+                } catch (err: DownloadSessionException) {
+                    return err.response
+                } catch (err: java.io.IOException) {
+                    return JSONObject().put("ok", false).put("code", "DOWNLOAD_FAILED").put("retryable", true)
                 }
 
                 val requestedName = req.optString("filename").trim()
@@ -395,18 +390,14 @@ class BrowserAgentService : Service() {
                     .take(120)
                     .ifBlank { "download_${System.currentTimeMillis()}.bin" }
 
-                withContext(Dispatchers.IO) {
-                    runCatching { File(rt.downloadsDir, safeName).writeBytes(dlRes.bytes) }
+                // Retain the local download and send the exact bytes of this request, including on name collisions.
+                val file = try {
+                    withContext(Dispatchers.IO) { saveDownload(rt.downloadsDir, safeName, dlRes.bytes) }
+                } catch (e: java.io.IOException) {
+                    return JSONObject().put("ok", false).put("code", "FILE_WRITE_FAILED").put("retryable", true)
                 }
-
-                val payload = JSONObject()
-                    .put("filename", safeName)
-                    .put("mimeType", dlRes.contentType)
-                    .put("contentBase64", Base64.encodeToString(dlRes.bytes, Base64.NO_WRAP))
-                    .put("sourceUrl", UaAndUrlSanitizer.redactShareableUrl(dlRes.finalUrl).ifBlank { dlRes.finalUrl })
-                    .put("sizeBytes", dlRes.bytes.size)
-
-                val pushResp = rt.hostBridge.call("mac.inbox.push_file", payload, timeoutMs = 20_000L)
+                val pushResp = rt.hostBridge.pushInboxFile(file, safeName, dlRes.contentType,
+                    UaAndUrlSanitizer.redactShareableUrl(dlRes.finalUrl), expectedMacId = peer)
                 JSONObject(pushResp.toString())
                     .put("operation", "download_to_mac")
                     .put("filename", safeName)
@@ -414,6 +405,28 @@ class BrowserAgentService : Service() {
             }
 
             else -> JSONObject().put("ok", false).put("code", "INVALID_ARGUMENT").put("retryable", false)
+        }
+    }
+
+    private fun saveDownload(downloadsDir: File, name: String, bytes: ByteArray): File {
+        val stagingDir = File(downloadsDir, ".incoming").apply { mkdirs() }
+        val staged = File.createTempFile("agent-", ".part", stagingDir)
+        try {
+            staged.writeBytes(bytes)
+            val base = File(name)
+            val ext = base.extension.let { if (it.isEmpty()) "" else ".$it" }
+            var dest = File(downloadsDir, name)
+            var suffix = 2
+            while (!dest.createNewFile()) {
+                dest = File(downloadsDir, "${base.nameWithoutExtension}_${suffix++}$ext")
+            }
+            if (!staged.renameTo(dest)) {
+                dest.delete()
+                throw java.io.IOException("Could not publish completed download")
+            }
+            return dest
+        } finally {
+            staged.delete()
         }
     }
 

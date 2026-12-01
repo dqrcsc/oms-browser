@@ -17,3 +17,7 @@
 -dontwarn org.conscrypt.**
 -dontwarn org.bouncycastle.**
 -dontwarn org.openjsse.**
+
+# PDFBox detects this optional JPEG 2000 codec at runtime. We extract text with
+# PDFBox and render images with Android's PdfRenderer.
+-dontwarn com.gemalto.jp2.JP2Decoder

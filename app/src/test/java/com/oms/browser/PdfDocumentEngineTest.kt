@@ -8,8 +8,15 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
 import java.util.zip.Deflater
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], application = android.app.Application::class)
 class PdfDocumentEngineTest {
+    private val context get() = RuntimeEnvironment.getApplication()
 
     @Test
     fun isLikelyPdfUrlRecognizesArxivPdfAndPdfExtensionsAndRejectsNonPdf() {
@@ -46,7 +53,7 @@ class PdfDocumentEngineTest {
             0 -14 Td
             <415343494920486578> Tj
             0 -14 Td
-            <FEFF4E2D6587> Tj
+            <636166E9> Tj
             ET
         """.trimIndent().toByteArray(Charsets.ISO_8859_1)
         val page2Compressed = deflateZlib(page2Raw)
@@ -61,7 +68,7 @@ class PdfDocumentEngineTest {
             )
         )
 
-        val pages = PdfDocumentEngine.extractPagesTextFromBytes(syntheticPdf)
+        val pages = PdfDocumentEngine.extractPagesTextFromBytes(context, syntheticPdf).pages
 
         assertEquals(2, pages.size)
         assertTrue("Page 1 should contain literal Tj text: ${pages[0]}", pages[0].contains("Hello ArXiv PDF"))
@@ -71,7 +78,7 @@ class PdfDocumentEngineTest {
 
         assertTrue("Page 2 should decompress FlateDecode stream: ${pages[1]}", pages[1].contains("Compressed FlateDecode Page"))
         assertTrue("Page 2 should decode ASCII hex string: ${pages[1]}", pages[1].contains("ASCII Hex"))
-        assertTrue("Page 2 should decode UTF-16BE BOM hex string: ${pages[1]}", pages[1].contains("中文"))
+        assertTrue("Page 2 should decode the declared font encoding: ${pages[1]}", pages[1].contains("café"))
     }
 
     @Test
@@ -119,15 +126,34 @@ class PdfDocumentEngineTest {
 
     @Test
     fun extractPagesTextFromBytesCapsTotalCharactersToPreventOom() {
-        val chunk = "A".repeat(40_000)
-        val streamBytes = "BT /F1 12 Tf ($chunk) Tj ET".toByteArray(Charsets.ISO_8859_1)
-        val streams = (1..6).map {
-            SyntheticStream(dict = "<< /Length ${streamBytes.size} >>", data = streamBytes)
+        val bytes = "BT /F1 12 Tf (ABCDEFGHIJ) Tj ET".toByteArray()
+        val stream = SyntheticStream("<< /Length ${bytes.size} >>", bytes)
+        val result = PdfDocumentEngine.extractPagesTextFromBytes(context, buildSyntheticPdf(List(3) { stream }), maxChars = 16)
+        assertEquals(16, result.pages.sumOf { it.length })
+        assertTrue(result.incomplete)
+        val snap = PdfDocumentEngine.buildLReadSnapshotFromPdf("https://example.com/book.pdf", "Book", result.pages, incomplete = result.incomplete)
+        assertEquals(ContentCompleteness.PARTIAL_PREVIEW, snap.completeness)
+    }
+
+    @Test
+    fun physicalPagesIncludeBlankCoverAndMergeStreamsInDeclaredOrder() {
+        fun text(value: String, y: Int): SyntheticStream {
+            val bytes = "BT /F1 12 Tf 10 $y Td ($value) Tj ET".toByteArray()
+            return SyntheticStream("<< /Length ${bytes.size} >>", bytes)
         }
-        val pages = PdfDocumentEngine.extractPagesTextFromBytes(buildSyntheticPdf(streams))
-        val totalChars = pages.sumOf { it.length }
-        assertTrue("Expected extracted chars to be capped at MAX_EXTRACTED_CHARS, got $totalChars", totalChars <= PdfDocumentEngine.MAX_EXTRACTED_CHARS)
-        assertEquals(PdfDocumentEngine.MAX_EXTRACTED_CHARS, totalChars)
+        val pdf = buildSyntheticPdf(
+            listOf(text("Second line", 70), text("First line", 94)),
+            pageStreams = listOf(emptyList(), listOf(1, 0))
+        )
+        val extracted = PdfDocumentEngine.extractPagesTextFromBytes(context, pdf)
+        assertEquals(2, extracted.pages.size)
+        assertEquals("", extracted.pages[0])
+        assertTrue(extracted.pages[1].indexOf("First line") in 0 until extracted.pages[1].indexOf("Second line"))
+        val snapshot = PdfDocumentEngine.buildLReadSnapshotFromPdf(
+            "https://example.com/report.pdf", "Report", extracted.pages, incomplete = extracted.incomplete
+        )
+        assertEquals("p002", snapshot.blocks.single().anchorId)
+        assertEquals(ContentCompleteness.PARTIAL_PREVIEW, snapshot.completeness)
     }
 
     private data class SyntheticStream(val dict: String, val data: ByteArray)
@@ -146,16 +172,35 @@ class PdfDocumentEngineTest {
         return out.toByteArray()
     }
 
-    private fun buildSyntheticPdf(streams: List<SyntheticStream>): ByteArray {
-        val out = ByteArrayOutputStream()
-        out.write("%PDF-1.4\n".toByteArray(Charsets.ISO_8859_1))
-        streams.forEachIndexed { idx, s ->
-            val objId = idx + 1
-            out.write("$objId 0 obj\n${s.dict}\nstream\n".toByteArray(Charsets.ISO_8859_1))
-            out.write(s.data)
-            out.write("\nendstream\nendobj\n".toByteArray(Charsets.ISO_8859_1))
+    private fun buildSyntheticPdf(
+        streams: List<SyntheticStream>,
+        pageStreams: List<List<Int>> = streams.indices.map { listOf(it) }
+    ): ByteArray {
+        val objects = mutableListOf<ByteArray>()
+        val streamOffset = 4 + pageStreams.size
+        objects += "<< /Type /Catalog /Pages 2 0 R >>".toByteArray()
+        val kids = pageStreams.indices.joinToString(" ") { "${4 + it} 0 R" }
+        objects += "<< /Type /Pages /Kids [$kids] /Count ${pageStreams.size} >>".toByteArray()
+        objects += "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".toByteArray()
+        pageStreams.forEach { indices ->
+            val contents = indices.joinToString(" ") { "${streamOffset + it} 0 R" }
+            objects += "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents [$contents] >>".toByteArray()
         }
-        out.write("%%EOF\n".toByteArray(Charsets.ISO_8859_1))
-        return out.toByteArray()
+        streams.forEach { objects += "${it.dict}\nstream\n".toByteArray() + it.data + "\nendstream".toByteArray() }
+        return ByteArrayOutputStream().use { out ->
+            out.write("%PDF-1.4\n".toByteArray())
+            val offsets = objects.mapIndexed { idx, obj ->
+                val pos = out.size()
+                out.write("${idx + 1} 0 obj\n".toByteArray())
+                out.write(obj)
+                out.write("\nendobj\n".toByteArray())
+                pos
+            }
+            val xref = out.size()
+            out.write("xref\n0 ${offsets.size + 1}\n0000000000 65535 f \n".toByteArray())
+            offsets.forEach { out.write("${it.toString().padStart(10, '0')} 00000 n \n".toByteArray()) }
+            out.write("trailer\n<< /Root 1 0 R /Size ${offsets.size + 1} >>\nstartxref\n$xref\n%%EOF\n".toByteArray())
+            out.toByteArray()
+        }
     }
 }

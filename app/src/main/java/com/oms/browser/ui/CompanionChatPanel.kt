@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
@@ -30,7 +31,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshots.SnapshotStateList
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -58,26 +60,43 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-/**
- * Per-tab in-memory conversation state so closing and reopening `✦` preserves
- * the tab's multi-turn chat history and captured `LReadSnapshot` for citation jump-back.
- */
-class TabCompanionSession(
-    val messages: SnapshotStateList<CompanionChatMessage> = mutableStateListOf()
-) {
-    var capturedSnapshot: LReadSnapshot? = null
-    var capturedUrl: String = ""
+internal data class CompanionSource(val documentId: String, val url: String, val snapshot: LReadSnapshot) {
+    fun matches(tab: BrowserTabItem) = tab.documentId == documentId && tab.url == url && !tab.isLoading
+
+    fun excerpt(anchor: String): String? {
+        snapshot.blocks.firstOrNull { it.anchorId == anchor }?.let { return it.plainText }
+        return snapshot.tables.firstOrNull { it.anchorId == anchor }?.let { table ->
+            table.caption.ifBlank { table.headers.joinToString(" | ") }
+        }
+    }
 }
 
-object CompanionChatSessionStore {
+internal data class CompanionTurn(
+    val role: String,
+    val content: String,
+    val documentId: String,
+    val source: CompanionSource? = null
+)
+
+internal class TabCompanionSession {
+    val messages = mutableStateListOf<CompanionTurn>()
+    var cachedSource: CompanionSource? = null
+
+    fun historyFor(documentId: String): List<CompanionChatMessage> = messages
+        .filter { it.documentId == documentId }
+        .map { CompanionChatMessage(it.role, it.content) }
+}
+
+internal object CompanionChatSessionStore {
     private val sessions = LinkedHashMap<String, TabCompanionSession>()
 
-    fun getOrCreate(tabId: String): TabCompanionSession {
-        return sessions.getOrPut(tabId) { TabCompanionSession() }
-    }
+    fun getOrCreate(tabId: String) = sessions.getOrPut(tabId) { TabCompanionSession() }
 
-    fun clear(tabId: String) {
-        sessions[tabId]?.messages?.clear()
+    fun release(tabId: String) {
+        sessions.remove(tabId)?.let {
+            it.messages.clear()
+            it.cachedSource = null
+        }
     }
 }
 
@@ -117,40 +136,34 @@ fun CompanionChatPanel(
     var isStreaming by remember { mutableStateOf(false) }
     var streamingBuffer by remember { mutableStateOf("") }
     var activeSignal by remember { mutableStateOf<CancellationSignal?>(null) }
+    var streamingSource by remember(tabKey) { mutableStateOf<CompanionSource?>(null) }
+    var historicalExcerpt by remember(tabKey) { mutableStateOf<String?>(null) }
     var lastAutoStartToken by remember { mutableStateOf<String?>(null) }
 
-    DisposableEffect(Unit) {
+    DisposableEffect(tabKey) {
         onDispose {
             activeSignal?.cancel()
             activeSignal = null
         }
     }
 
-    suspend fun ensureSnapshotForTab(tab: BrowserTabItem): LReadSnapshot? {
-        val snapId = "snap_chat_${System.currentTimeMillis()}"
+    suspend fun captureSource(tab: BrowserTabItem, documentId: String, url: String): CompanionSource? {
+        if (tab.documentId != documentId || tab.url != url || tab.isLoading) return null
+        val snapId = "snap_chat_${java.util.UUID.randomUUID()}"
         if (tab.selectedText.isNotBlank()) {
-            val selSnap = LReadSnapshot(
-                snapshotId = snapId,
-                canonicalUrl = tab.url,
-                title = tab.title,
+            val snap = LReadSnapshot(
+                snapshotId = snapId, canonicalUrl = url, title = tab.title,
                 completeness = ContentCompleteness.SELECTION_ONLY,
                 blocks = listOf(PageBlock("sel_1", "blockquote", tab.selectedText))
             )
-            session.capturedSnapshot = selSnap
-            session.capturedUrl = tab.url
-            return selSnap
+            return CompanionSource(documentId, url, snap)
         }
-        val cached = session.capturedSnapshot
-        if (cached != null && session.capturedUrl == tab.url && cached.completeness != ContentCompleteness.SELECTION_ONLY) {
-            return cached
-        }
-        val captured = runtime.tabPool.captureLReadSnapshotFromTab(tab, snapId)
-        if (captured != null) {
-            session.capturedSnapshot = captured
-            session.capturedUrl = tab.url
-            runtime.persistSnapshotFile(captured)
-        }
-        return captured
+        session.cachedSource?.takeIf { it.matches(tab) }?.let { return it }
+        val snap = runtime.tabPool.captureLReadSnapshotFromTab(tab, snapId, url) ?: return null
+        val source = CompanionSource(documentId, url, snap)
+        if (!source.matches(tab)) return null
+        session.cachedSource = source
+        return source
     }
 
     fun submitQuestion(rawPrompt: String) {
@@ -158,8 +171,10 @@ fun CompanionChatPanel(
         val prompt = rawPrompt.trim()
         if (prompt.isEmpty() || isStreaming) return
 
-        val priorHistory = session.messages.toList()
-        session.messages.add(CompanionChatMessage(role = "user", content = prompt))
+        val documentId = tab.documentId
+        val url = tab.url
+        val priorHistory = session.historyFor(documentId)
+        session.messages.add(CompanionTurn("user", prompt, documentId))
         questionInput = ""
         streamingBuffer = ""
         isStreaming = true
@@ -167,18 +182,19 @@ fun CompanionChatPanel(
         activeSignal = signal
 
         scope.launch {
+            var source: CompanionSource? = null
+            fun reply(content: String) {
+                session.messages.add(CompanionTurn("assistant", content, documentId, source))
+            }
             try {
-                val snap = ensureSnapshotForTab(tab)
-                if (snap == null) {
-                    session.messages.add(
-                        CompanionChatMessage(
-                            role = "assistant",
-                            content = "未能从当前页面提取可读内容，请等待网页加载完成后重试。"
-                        )
-                    )
+                source = captureSource(tab, documentId, url)
+                if (source == null) {
+                    reply("未能从当前页面提取可读内容，请等待网页加载完成后重试。")
                     return@launch
                 }
 
+                val snap = source.snapshot
+                streamingSource = source
                 val accumulated = StringBuilder()
                 val finalOutput = withContext(Dispatchers.IO) {
                     runtime.aiClient.streamCompanionChatBlocking(
@@ -198,17 +214,12 @@ fun CompanionChatPanel(
                 }
                 val committed = finalOutput.ifBlank { accumulated.toString() }
                 if (committed.isNotBlank()) {
-                    session.messages.add(CompanionChatMessage(role = "assistant", content = committed))
+                    reply(committed)
                 }
             } catch (_: OperationCanceledException) {
                 val partial = streamingBuffer.trim()
                 if (partial.isNotEmpty()) {
-                    session.messages.add(
-                        CompanionChatMessage(
-                            role = "assistant",
-                            content = "$partial\n\n> 已停止生成"
-                        )
-                    )
+                    reply("$partial\n\n> 已停止生成")
                 }
             } catch (err: Throwable) {
                 val partial = streamingBuffer.trim()
@@ -218,8 +229,9 @@ fun CompanionChatPanel(
                 } else {
                     "调用异常：$errText"
                 }
-                session.messages.add(CompanionChatMessage(role = "assistant", content = content))
+                reply(content)
             } finally {
+                streamingSource = null
                 streamingBuffer = ""
                 isStreaming = false
                 if (activeSignal === signal) {
@@ -229,28 +241,31 @@ fun CompanionChatPanel(
         }
     }
 
-    fun handleAnchorClick(anchorId: String) {
-        val tab = activeTab ?: return
-        val snap = session.capturedSnapshot
-        val matchedBlock = snap?.blocks?.firstOrNull { it.anchorId == anchorId }
-        val matchedTable = snap?.tables?.firstOrNull { it.anchorId == anchorId }
-        val quoteCandidate = when {
-            matchedBlock != null -> matchedBlock.plainText
-            anchorId == "sel_1" && tab.selectedText.isNotBlank() -> tab.selectedText
-            matchedTable != null -> matchedTable.caption.ifBlank {
-                matchedTable.headers.firstOrNull().orEmpty()
-            }
-            else -> ""
+    fun handleAnchorClick(source: CompanionSource?, anchorId: String) {
+        val quote = source?.excerpt(anchorId)
+        if (source == null || quote.isNullOrBlank()) {
+            BrowserFeedbackController.show("本次回答的快照中没有该引文", BrowserToastKind.WARNING)
+            return
+        }
+        val historical = "${source.snapshot.title} · [#$anchorId]\n${source.url}\n\n$quote"
+        val tab = activeTab
+        if (tab == null || !source.matches(tab)) {
+            historicalExcerpt = historical
+            return
         }
         scope.launch {
-            runtime.tabPool.highlightQuoteInTab(
-                tab = tab,
-                exactQuote = quoteCandidate.take(48),
-                blockAnchor = anchorId,
-                expectedUrl = tab.url
-            )
-            onDismiss()
+            val located = runtime.tabPool.highlightQuoteInTab(tab, quote, anchorId, source.url) == "LOCATED_UNIQUE"
+            if (located && source.matches(tab)) onDismiss() else historicalExcerpt = historical
         }
+    }
+
+    historicalExcerpt?.let { excerpt ->
+        AlertDialog(
+            onDismissRequest = { historicalExcerpt = null },
+            title = { Text("回答时的原文") },
+            text = { Text(excerpt, modifier = Modifier.verticalScroll(rememberScrollState())) },
+            confirmButton = { TextButton(onClick = { historicalExcerpt = null }) { Text("返回对话") } }
+        )
     }
 
     LaunchedEffect(autoStartOnOpen, initialQuestion, tabKey) {
@@ -403,7 +418,7 @@ fun CompanionChatPanel(
                         ) {
                             MarkdownAndCitationsView(
                                 markdown = msg.content,
-                                onClickBlockAnchor = ::handleAnchorClick
+                                onClickBlockAnchor = { handleAnchorClick(msg.source, it) }
                             )
                         }
                     }
@@ -439,7 +454,7 @@ fun CompanionChatPanel(
                         } else {
                             MarkdownAndCitationsView(
                                 markdown = "$streamingBuffer▌",
-                                onClickBlockAnchor = ::handleAnchorClick
+                                onClickBlockAnchor = { handleAnchorClick(streamingSource, it) }
                             )
                         }
                     }
@@ -513,7 +528,8 @@ fun CompanionChatPanel(
                     label = "清空对话",
                     icon = BrowserIcons.Trash,
                     onClick = {
-                        CompanionChatSessionStore.clear(tabKey)
+                        session.messages.clear()
+                        session.cachedSource = null
                         BrowserFeedbackController.show("已清空本页伴读对话")
                     }
                 )
