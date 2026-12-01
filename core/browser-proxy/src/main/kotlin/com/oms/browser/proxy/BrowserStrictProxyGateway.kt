@@ -177,6 +177,8 @@ class BrowserStrictProxyGateway(
     fun evictConnectionsForHost(hostOrDomain: String, includeSubdomains: Boolean = true): Int {
         val norm = StrictHostRuleEngine.normalizeHost(hostOrDomain.removePrefix("*.").removePrefix("."))
         if (norm.isEmpty()) return 0
+        // Pooled client connections are tunnels opened under the old rule; drop idle ones too.
+        evictSharedClientPool()
         var closed = 0
         for (conn in activeConnections) {
             val hit = if (includeSubdomains) {
@@ -208,6 +210,7 @@ class BrowserStrictProxyGateway(
     }
 
     fun evictAllConnections() {
+        evictSharedClientPool()
         for (conn in activeConnections) {
             runCatching { conn.tunnel.close() }
             runCatching { conn.clientSocket.close() }
@@ -696,23 +699,45 @@ class BrowserStrictProxyGateway(
         connectTimeoutSec: Long = 12,
         readTimeoutSec: Long = 60
     ): OkHttpClient {
-        val startedPort = if (port > 0) port else start(0)
-        val proxy = Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", startedPort))
-        val proxyAuthenticator = Authenticator { _, response ->
-            if (response.code == 407) {
-                val cred = Credentials.basic(authUser, authSecret)
-                if (response.request.header("Proxy-Authorization") == cred) null
-                else response.request.newBuilder().header("Proxy-Authorization", cred).build()
-            } else null
-        }
-        return OkHttpClient.Builder()
-            .proxy(proxy)
-            .proxyAuthenticator(proxyAuthenticator)
-            .followRedirects(false)
-            .followSslRedirects(false)
+        // Derived clients share one connection pool and dispatcher, so repeated AI/OTA/download
+        // calls reuse TLS connections instead of building a fresh pool and thread set per request.
+        return sharedGatewayClient().newBuilder()
             .connectTimeout(connectTimeoutSec, TimeUnit.SECONDS)
             .readTimeout(readTimeoutSec, TimeUnit.SECONDS)
             .build()
+    }
+
+    @Volatile
+    private var sharedClient: Pair<Int, OkHttpClient>? = null
+
+    private fun sharedGatewayClient(): OkHttpClient {
+        val startedPort = if (port > 0) port else start(0)
+        sharedClient?.takeIf { it.first == startedPort }?.let { return it.second }
+        synchronized(this) {
+            sharedClient?.takeIf { it.first == startedPort }?.let { return it.second }
+            val proxy = Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", startedPort))
+            val proxyAuthenticator = Authenticator { _, response ->
+                if (response.code == 407) {
+                    val cred = Credentials.basic(authUser, authSecret)
+                    if (response.request.header("Proxy-Authorization") == cred) null
+                    else response.request.newBuilder().header("Proxy-Authorization", cred).build()
+                } else null
+            }
+            val client = OkHttpClient.Builder()
+                .proxy(proxy)
+                .proxyAuthenticator(proxyAuthenticator)
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .build()
+            sharedClient?.second?.connectionPool?.evictAll()
+            sharedClient = startedPort to client
+            return client
+        }
+    }
+
+    /** Drops idle pooled client connections so the next request opens a tunnel under current rules. */
+    private fun evictSharedClientPool() {
+        runCatching { sharedClient?.second?.connectionPool?.evictAll() }
     }
 
     /**

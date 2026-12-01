@@ -103,6 +103,11 @@ class OmsBrowserApplication : Application() {
         runtime.initializeAsync()
     }
 
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (::runtime.isInitialized) runtime.tabPool.trimMemory(level)
+    }
+
     companion object {
         @Volatile
         var instance: OmsBrowserApplication? = null
@@ -906,6 +911,8 @@ class BrowserRuntimeHub(private val appContext: Context) {
                         pendingRestoreScrollY = lastScrollY
                         desktopMode = o.optBoolean("desktopMode", false)
                         awaitingHumanLogin = o.optBoolean("awaitingLogin", false)
+                        // Background human tabs load lazily the first time they are shown.
+                        needsReloadOnShow = plane == TabPlane.HUMAN
                     }
                     tabPool.tabs.add(item)
                 }

@@ -120,6 +120,7 @@ class MainActivity : ComponentActivity() {
         val runtime = (application as OmsBrowserApplication).runtime
         runtime.isAppInForeground = true
         runtime.tabPool.attachActivity(this)
+        runtime.tabPool.resumeForegroundWebView()
         runtime.refreshDefaultBrowserState()
         runtime.otaManager.onActivityResumed()
         runtime.scope.launch {
@@ -144,6 +145,7 @@ class MainActivity : ComponentActivity() {
         super.onPause()
         val runtime = (application as OmsBrowserApplication).runtime
         runtime.isAppInForeground = false
+        runtime.tabPool.pauseForegroundWebView()
         runtime.flushTabsStateAsync()
         runtime.flushProtocolStatesAsync()
         runtime.purgeExpiredAgentSnapshotsAsync()

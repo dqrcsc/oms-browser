@@ -156,6 +156,10 @@ class BrowserTabItem(
     var maxScrollDeltaPx by mutableIntStateOf(0)
     var maxVideoWatchedSec by mutableIntStateOf(0)
     var pendingRestoreScrollY: Int = 0
+    /** When this tab was last the foreground tab; used to discard the least recently used WebViews. */
+    var lastActiveAtMs: Long = System.currentTimeMillis()
+    /** Set when the tab has a URL but no loaded WebView (restored at cold start or discarded to save memory). */
+    var needsReloadOnShow: Boolean = false
 
     val observedPageHosts = LinkedHashSet<String>()
     val blockedAdRuleIds = LinkedHashSet<String>()
@@ -186,8 +190,10 @@ class BrowserTabPool(
     var activeTabId: String?
         get() = selectedTabId
         set(value) {
-            if (value != selectedTabId) selectedTabId?.let { runtime.youtubeSubtitles.stopFor(it) }
+            val previousId = selectedTabId
+            if (value != previousId) previousId?.let { runtime.youtubeSubtitles.stopFor(it) }
             selectedTabId = value
+            if (value != previousId) onForegroundTabChanged(previousId, value)
         }
     var fullscreenCustomView by mutableStateOf<View?>(null)
     private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
@@ -210,6 +216,70 @@ class BrowserTabPool(
         get() = tabs.count {
             it.plane == TabPlane.AGENT && (it.awaitingHumanLogin || it.loadError != null || runtime.exploreController.hasPendingL3ForTab(it))
         }
+
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+
+    /**
+     * Pauses the WebView the user left and resumes the one now shown. `WebView.onPause()` stops
+     * media, animations and geolocation for that view only; JavaScript timers keep running, so
+     * background agent reads are unaffected (agent tabs are never paused here).
+     */
+    private fun onForegroundTabChanged(previousId: String?, newId: String?) {
+        tabs.firstOrNull { it.tabId == previousId }?.let { prev ->
+            prev.lastActiveAtMs = System.currentTimeMillis()
+            if (prev.plane == TabPlane.HUMAN) runCatching { prev.webView?.onPause() }
+        }
+        tabs.firstOrNull { it.tabId == newId }?.let { next ->
+            next.lastActiveAtMs = System.currentTimeMillis()
+            runCatching { next.webView?.onResume() }
+        }
+        enforceWebViewBudget()
+    }
+
+    /** Called when the browser leaves the foreground. */
+    fun pauseForegroundWebView() {
+        activeTab?.takeIf { it.plane == TabPlane.HUMAN }?.let { runCatching { it.webView?.onPause() } }
+    }
+
+    /** Called when the browser returns to the foreground. */
+    fun resumeForegroundWebView() {
+        activeTab?.let { runCatching { it.webView?.onResume() } }
+    }
+
+    /** Destroys the least recently used background WebViews beyond [keepLive]; they reload when shown. */
+    fun enforceWebViewBudget(keepLive: Int = WebViewRetentionPolicy.MAX_LIVE_BACKGROUND_WEBVIEWS): Int {
+        if (fullscreenCustomView != null) return 0
+        val currentActive = activeTab?.tabId
+        val candidates = tabs.map {
+            WebViewRetentionPolicy.Candidate(
+                tabId = it.tabId,
+                lastActiveAtMs = it.lastActiveAtMs,
+                eligible = WebViewRetentionPolicy.isEligible(it, currentActive)
+            )
+        }
+        val discards = WebViewRetentionPolicy.selectDiscards(candidates, keepLive)
+        discards.forEach { id -> tabs.firstOrNull { it.tabId == id }?.let(::discardWebView) }
+        return discards.size
+    }
+
+    /** Responds to `onTrimMemory`; returns how many WebViews were released. */
+    fun trimMemory(level: Int): Int {
+        val keep = WebViewRetentionPolicy.keepLiveForTrimLevel(level) ?: return 0
+        return enforceWebViewBudget(keep)
+    }
+
+    private fun discardWebView(tab: BrowserTabItem) {
+        val wv = tab.webView ?: return
+        tab.pendingRestoreScrollY = tab.lastScrollY
+        tab.needsReloadOnShow = true
+        runCatching {
+            wv.stopLoading()
+            (wv.parent as? ViewGroup)?.removeView(wv)
+            wv.destroy()
+        }
+        tab.webView = null
+        tab.contextWrapper = null
+    }
 
     fun attachActivity(activity: Activity) {
         currentActivity = activity
@@ -539,6 +609,7 @@ class BrowserTabPool(
         preserveRestoreScroll: Boolean
     ) {
         tab.url = url
+        tab.needsReloadOnShow = false
         if (!preserveRestoreScroll) {
             tab.pendingRestoreScrollY = 0
         }
@@ -905,6 +976,7 @@ class BrowserTabPool(
         url: String,
         isBackgroundAgentRead: Boolean
     ) {
+        tab.needsReloadOnShow = false
         val wv = ensureWebViewCreated(tab)
         if (tab.plane == TabPlane.AGENT && wv.parent == null) {
             // Offscreen standard mobile viewport (1080x2340) so responsive layout & lazy-load compute cleanly!
@@ -1601,6 +1673,14 @@ class BrowserTabPool(
         }
 
         tab.webView = wv
+        if (tab.needsReloadOnShow && tab.url.isNotBlank()) {
+            // Defer so the caller (often a Compose AndroidView update) finishes attaching the view first.
+            mainHandler.post {
+                if (tab.needsReloadOnShow && tab.webView === wv && tabs.any { it === tab }) {
+                    navigateTab(tab, tab.url, preserveRestoreScroll = true)
+                }
+            }
+        }
         applyUserAgentMode(tab)
         return wv
     }
