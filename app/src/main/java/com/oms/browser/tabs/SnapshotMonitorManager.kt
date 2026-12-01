@@ -31,25 +31,25 @@ class SnapshotMonitorManager(
     var isWorking by mutableStateOf(false)
         private set
 
-    init {
-        reloadFromDb()
-    }
-
-    fun reloadFromDb() {
-        runCatching {
-            val loaded = db.listSavedSnapshots()
-            baselines.clear()
-            baselines.addAll(loaded)
-        }
-    }
+    private var listRevision = 0L
 
     fun reloadFromDbAsync() {
         scope.launch {
-            val loaded = withContext(Dispatchers.IO) {
-                runCatching { db.listSavedSnapshots() }.getOrDefault(emptyList())
+            try {
+                withContext(Dispatchers.IO) { db.backfillSnapshotCounts() }
+                // A save or delete can finish before this background query returns.
+                do {
+                    val before = listRevision
+                    val loaded = withContext(Dispatchers.IO) { db.listSavedSnapshots() }
+                    if (before == listRevision) {
+                        baselines.clear()
+                        baselines.addAll(loaded)
+                        break
+                    }
+                } while (true)
+            } catch (error: android.database.sqlite.SQLiteException) {
+                android.util.Log.w("SnapshotMonitor", "Unable to load saved snapshot summaries", error)
             }
-            baselines.clear()
-            baselines.addAll(loaded)
         }
     }
 
@@ -70,6 +70,7 @@ class SnapshotMonitorManager(
             blockCount = normalized.blocks.size,
             tableCount = normalized.tables.size
         )
+        listRevision++
         baselines.removeAll { it.snapshotId == summary.snapshotId }
         baselines.add(0, summary)
         return summary
@@ -103,6 +104,7 @@ class SnapshotMonitorManager(
                 blockCount = snapshot.blocks.size,
                 tableCount = snapshot.tables.size
             )
+            listRevision++
             baselines.removeAll { it.snapshotId == summary.snapshotId }
             baselines.add(0, summary)
             summary
@@ -137,6 +139,7 @@ class SnapshotMonitorManager(
     fun deleteBaseline(baselineId: String) {
         if (baselineId.isBlank()) return
         db.deleteSavedSnapshot(baselineId)
+        listRevision++
         baselines.removeAll { it.snapshotId == baselineId }
         if (latestBaselineId == baselineId) {
             latestBaselineId = null

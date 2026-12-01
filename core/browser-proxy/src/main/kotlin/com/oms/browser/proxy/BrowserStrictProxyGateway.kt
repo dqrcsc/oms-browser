@@ -7,6 +7,7 @@ import com.oms.core.proxy.ProxyTunnelConnector
 import com.oms.core.proxy.SmartRegionRouter
 import okhttp3.Authenticator
 import okhttp3.Credentials
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.ByteArrayOutputStream
@@ -48,8 +49,11 @@ data class ControlledDownloadResult(
     val statusCode: Int,
     val contentType: String,
     val bytes: ByteArray,
-    val hopsVisited: List<RouteDecision>
+    val hopsVisited: List<RouteDecision>,
+    val contentDisposition: String = ""
 )
+
+class DownloadHttpException(val status: Int) : IOException("Download HTTP $status")
 
 /**
  * Browser-hardened loopback gateway built atop QingJian `:core:net-proxy`.
@@ -719,10 +723,13 @@ class BrowserStrictProxyGateway(
         initialUrl: String,
         maxRedirects: Int = 6,
         maxBytes: Int = 50 * 1024 * 1024,
-        client: OkHttpClient = createAuthenticatedGatewayClient()
+        client: OkHttpClient = createAuthenticatedGatewayClient(),
+        sessionCookies: ((String) -> String?)? = null
     ): ControlledDownloadResult {
         var currentUrl = initialUrl.trim()
         val hops = ArrayList<RouteDecision>()
+        val approvedOrigin = currentUrl.toHttpUrlOrNull()
+        var mayUseSession = sessionCookies != null
 
         for (hop in 0..maxRedirects) {
             val uri = URI(currentUrl)
@@ -737,7 +744,13 @@ class BrowserStrictProxyGateway(
             }
             hops.add(decision)
 
-            val req = Request.Builder().url(currentUrl).get().build()
+            val target = currentUrl.toHttpUrlOrNull() ?: throw IOException("Invalid download URL")
+            // Once a redirect leaves the approved origin, the rest of this request is anonymous.
+            mayUseSession = mayUseSession && approvedOrigin != null && target.scheme == approvedOrigin.scheme &&
+                target.host == approvedOrigin.host && target.port == approvedOrigin.port
+            val req = Request.Builder().url(target).apply {
+                if (mayUseSession) sessionCookies?.invoke(currentUrl)?.takeIf { it.isNotBlank() }?.let { header("Cookie", it) }
+            }.get().build()
             client.newCall(req).execute().use { resp ->
                 if (resp.code in listOf(301, 302, 303, 307, 308)) {
                     val loc = resp.header("Location")?.trim().takeIf { !it.isNullOrEmpty() }
@@ -746,7 +759,7 @@ class BrowserStrictProxyGateway(
                     return@use
                 }
                 if (!resp.isSuccessful) {
-                    throw IOException("Download HTTP ${resp.code}")
+                    throw DownloadHttpException(resp.code)
                 }
                 val bodyStream = resp.body?.byteStream() ?: ByteArray(0).inputStream()
                 val out = ByteArrayOutputStream()
@@ -766,7 +779,8 @@ class BrowserStrictProxyGateway(
                     statusCode = resp.code,
                     contentType = resp.header("Content-Type").orEmpty(),
                     bytes = out.toByteArray(),
-                    hopsVisited = hops
+                    hopsVisited = hops,
+                    contentDisposition = resp.header("Content-Disposition").orEmpty()
                 )
             }
         }

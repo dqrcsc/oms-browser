@@ -11,7 +11,14 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.Message
 import android.os.Messenger
+import android.os.ParcelFileDescriptor
 import android.os.RemoteException
+import android.os.TransactionTooLargeException
+import android.util.Base64
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.sync.Mutex
@@ -34,6 +41,8 @@ class OmsHostBridgeClient(context: Context) {
         const val ACTION_BIND_HOST_BRIDGE = "com.oms.client.action.BIND_HOST_BRIDGE"
         const val MSG_HOST_RPC = 301
         const val MSG_HOST_REPLY = 400
+        private const val MSG_HOST_FILE = 302
+        const val MAX_INBOX_BYTES = 25 * 1024 * 1024
         const val EXTRA_PAYLOAD = "payload"
         const val DEFAULT_TIMEOUT_MS = 5_000L
         private const val MAX_CONNECT_TIMEOUT_MS = 2_500L
@@ -82,7 +91,49 @@ class OmsHostBridgeClient(context: Context) {
         params: JSONObject = JSONObject(),
         timeoutMs: Long = DEFAULT_TIMEOUT_MS
     ): JSONObject {
-        val safeTimeout = timeoutMs.coerceIn(500L, 30_000L)
+        return send(method, params, timeoutMs.coerceIn(500L, 30_000L))
+    }
+
+    suspend fun pushInboxFile(
+        file: File, fileName: String, mimeType: String, sourceUrl: String, expectedMacId: String? = null
+    ): JSONObject =
+        withContext(Dispatchers.IO) {
+            val metadata = JSONObject()
+                .put("fileName", fileName)
+                .put("mimeType", mimeType)
+                .put("sourceUrl", sourceUrl)
+            if (expectedMacId != null) metadata.put("expectedMacId", expectedMacId)
+            try {
+                ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { fd ->
+                    val size = fd.statSize
+                    if (size <= 0L) return@withContext errorJson("EMPTY_CONTENT", false)
+                    if (size > MAX_INBOX_BYTES) return@withContext errorJson("FILE_TOO_LARGE", false, "文件超过 25 MiB 限制")
+                    val reply = send("mac.inbox.push_file", metadata, 120_000L, fd)
+                    if (reply.optString("code") !in setOf("UNSUPPORTED_MESSAGE", "UNSUPPORTED_VERSION")) {
+                        return@withContext reply
+                    }
+                    // Older companions accept only inline JSON. Keep small files working within a safe Binder budget.
+                    if (expectedMacId != null && reply.optString("code") == "UNSUPPORTED_MESSAGE") {
+                        return@withContext errorJson("UNSUPPORTED_VERSION", false, "请更新手机青简宿主以校验文件接收方")
+                    }
+                    if (size > 64 * 1024) return@withContext errorJson("UNSUPPORTED_VERSION", false, "请更新手机青简宿主和 Mac omsd 后传输大文件")
+                    val bytes = ParcelFileDescriptor.AutoCloseInputStream(ParcelFileDescriptor.dup(fd.fileDescriptor)).use { input ->
+                        input.channel.position(0)
+                        val data = ByteArray(size.toInt())
+                        java.io.DataInputStream(input).readFully(data)
+                        if (input.read() != -1) return@withContext errorJson("FILE_CHANGED", false)
+                        data
+                    }
+                    call("mac.inbox.push_file", metadata.put("contentBase64", Base64.encodeToString(bytes, Base64.NO_WRAP)), 20_000L)
+                }
+            } catch (e: IOException) {
+                errorJson("FILE_READ_FAILED", false, e.message)
+            }
+        }
+
+    private suspend fun send(
+        method: String, params: JSONObject, safeTimeout: Long, file: ParcelFileDescriptor? = null
+    ): JSONObject {
         val connectRes = ensureConnected(minOf(safeTimeout, MAX_CONNECT_TIMEOUT_MS))
         val bridge = when (connectRes) {
             is ConnectResult.Connected -> connectRes.bridge
@@ -112,26 +163,29 @@ class OmsHostBridgeClient(context: Context) {
             .put("params", params)
             .put("timeoutMs", safeTimeout)
 
-        val outbound = Message.obtain(null, MSG_HOST_RPC).apply {
+        val outbound = Message.obtain(null, if (file == null) MSG_HOST_RPC else MSG_HOST_FILE).apply {
             replyTo = replyMessenger
             data = Bundle().apply {
                 putString(EXTRA_PAYLOAD, envelope.toString())
+                if (file != null) putParcelable("file", file)
             }
         }
 
         return try {
             try {
                 bridge.messenger.send(outbound)
+            } catch (e: TransactionTooLargeException) {
+                return errorJson("IPC_PAYLOAD_TOO_LARGE", false, e.message)
             } catch (e: RemoteException) {
                 dropConnection(bridge, failWaitersWithOffline = false)
-                return errorJson("MAC_OFFLINE", retryable = true, message = e.message)
+                return errorJson(if (file == null) "MAC_OFFLINE" else "HOST_BRIDGE_UNAVAILABLE", retryable = true, message = e.message)
             } catch (e: SecurityException) {
                 dropConnection(bridge, failWaitersWithOffline = false)
                 return errorJson("SCOPE_DENIED", retryable = false, message = e.message)
             }
 
             withTimeoutOrNull(safeTimeout) { deferred.await() }
-                ?: errorJson("MAC_OFFLINE", retryable = true, message = "Host bridge RPC timed out")
+                ?: errorJson(if (file == null) "MAC_OFFLINE" else "TRANSFER_TIMEOUT", retryable = true, message = "Host bridge RPC timed out")
         } catch (cancel: CancellationException) {
             throw cancel
         } finally {

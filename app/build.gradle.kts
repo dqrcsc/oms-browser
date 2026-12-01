@@ -12,8 +12,8 @@ android {
         testInstrumentationRunner = "android.test.InstrumentationTestRunner"
         minSdk = 30
         targetSdk = 34
-        versionCode = 10
-        versionName = "1.0.0"
+        versionCode = 11
+        versionName = "1.0.1"
     }
 
     // Identical signing resolution to `com.oms.client` (OneMoreStep) so `protectionLevel="signature"`
@@ -107,6 +107,7 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("androidx.webkit:webkit:1.11.0")
+    implementation("com.tom-roush:pdfbox-android:2.0.27.0")
 
     // The platform test runner is available on every supported emulator image.
     val platformOptional = android.sdkDirectory.resolve("platforms/android-${android.compileSdk}/optional")

@@ -49,6 +49,7 @@ import com.oms.browser.page.RequestFilterVerdict
 import com.oms.browser.page.TextQuoteLocator
 import com.oms.browser.page.UaAndUrlSanitizer
 import com.oms.browser.pdf.PdfDocumentEngine
+import com.oms.browser.pdf.PdfPreviewFile
 import com.oms.browser.pdf.PdfTabState
 import com.oms.browser.protocol.PageActionCommand
 import com.oms.browser.proxy.ConnectionStage
@@ -135,7 +136,13 @@ class BrowserTabItem(
     var selectedText by mutableStateOf("")
     var selectedBlockAnchor by mutableStateOf("")
     var readerSnapshot by mutableStateOf<LReadSnapshot?>(null)
-    var pdfState by mutableStateOf<PdfTabState?>(null)
+    private var currentPdf by mutableStateOf<PdfTabState?>(null)
+    var pdfState: PdfTabState?
+        get() = currentPdf
+        internal set(value) {
+            if (currentPdf?.preview !== value?.preview) currentPdf?.preview?.close()
+            currentPdf = value
+        }
     var isPdfLoading by mutableStateOf(false)
     var pdfLoadJob: Job? = null
     var blockedAppHijack by mutableStateOf<BlockedHijackPrompt?>(null)
@@ -280,6 +287,7 @@ class BrowserTabPool(
         val idx = tabs.indexOfFirst { it.tabId == tabId }
         if (idx < 0) return
         val removed = tabs.removeAt(idx)
+        com.oms.browser.ui.CompanionChatSessionStore.release(tabId)
         removed.pdfLoadJob?.cancel()
         removed.pdfLoadJob = null
         removed.pdfState = null
@@ -423,19 +431,21 @@ class BrowserTabPool(
             try {
                 val parsedState = withContext(Dispatchers.IO) {
                     val bytes = file.readBytes()
-                    val pagesText = PdfDocumentEngine.extractPagesTextFromBytes(bytes)
-                    val pageCount = PdfDocumentEngine.openPdfPageCount(file)
+                    val extracted = PdfDocumentEngine.extractPagesTextFromBytes(appContext, bytes)
+                    val preview = PdfPreviewFile.Saved(file)
+                    val pageCount = PdfDocumentEngine.openPdfPageCount(preview)
                     val snapshot = PdfDocumentEngine.buildLReadSnapshotFromPdf(
                         url = fileUri,
                         title = file.name,
-                        pagesText = pagesText
+                        pagesText = extracted.pages,
+                        incomplete = extracted.incomplete || extracted.pages.size != pageCount
                     )
                     PdfTabState(
-                        file = file,
+                        preview = preview,
                         title = file.name,
                         sourceUrl = fileUri,
                         pageCount = pageCount,
-                        pagesText = pagesText,
+                        pagesText = extracted.pages,
                         snapshot = snapshot
                     )
                 }
@@ -546,7 +556,8 @@ class BrowserTabPool(
         val cleanUrl = pdfUrl.trim()
         if (cleanUrl.isBlank()) return
         tab.pdfLoadJob?.cancel()
-        tab.documentId = java.util.UUID.randomUUID().toString()
+        val documentId = java.util.UUID.randomUUID().toString()
+        tab.documentId = documentId
         tab.url = cleanUrl
         tab.title = PdfDocumentEngine.deriveTitleFromUrl(cleanUrl)
         tab.readerModeActive = false
@@ -577,6 +588,7 @@ class BrowserTabPool(
                 return@launch
             }
 
+            var unadopted: PdfPreviewFile? = null
             try {
                 val downloadResult = withContext(Dispatchers.IO) {
                     runtime.proxyGateway.executeControlledDownload(
@@ -584,6 +596,8 @@ class BrowserTabPool(
                         maxBytes = 60 * 1024 * 1024
                     )
                 }
+
+                if (tab.documentId != documentId) return@launch
 
                 // Fallback cleanly to WebView when an auth/captcha HTML interstitial was returned instead of PDF bytes.
                 if (downloadResult.contentType.contains("text/html", ignoreCase = true) &&
@@ -597,30 +611,38 @@ class BrowserTabPool(
 
                 tab.progress = 75
                 val parsedState = withContext(Dispatchers.IO) {
-                    val safeName = buildSafePdfFileName(downloadResult.finalUrl)
-                    val destFile = File(runtime.downloadsDir, safeName)
-                    destFile.writeBytes(downloadResult.bytes)
-                    val pagesText = PdfDocumentEngine.extractPagesTextFromBytes(downloadResult.bytes)
-                    val pageCount = PdfDocumentEngine.openPdfPageCount(destFile)
+                    val preview = if (tab.isIncognito) {
+                        PdfPreviewFile.Private.create(downloadResult.bytes)
+                    } else {
+                        val file = File(runtime.downloadsDir, buildSafePdfFileName(downloadResult.finalUrl))
+                        file.writeBytes(downloadResult.bytes)
+                        PdfPreviewFile.Saved(file)
+                    }
+                    unadopted = preview
+                    val extracted = PdfDocumentEngine.extractPagesTextFromBytes(appContext, downloadResult.bytes)
+                    val pageCount = PdfDocumentEngine.openPdfPageCount(preview)
                     val derivedTitle = PdfDocumentEngine.deriveTitleFromUrl(downloadResult.finalUrl)
                     val snapshot = PdfDocumentEngine.buildLReadSnapshotFromPdf(
                         url = downloadResult.finalUrl,
                         title = derivedTitle,
-                        pagesText = pagesText
+                        pagesText = extracted.pages,
+                        incomplete = extracted.incomplete || extracted.pages.size != pageCount
                     )
                     PdfTabState(
-                        file = destFile,
+                        preview = preview,
                         title = derivedTitle,
                         sourceUrl = downloadResult.finalUrl,
                         pageCount = pageCount,
-                        pagesText = pagesText,
+                        pagesText = extracted.pages,
                         snapshot = snapshot
                     )
                 }
 
+                if (tab.documentId != documentId) return@launch
                 tab.url = parsedState.sourceUrl
                 tab.title = parsedState.title
                 tab.pdfState = parsedState
+                unadopted = null
                 tab.isPdfLoading = false
                 tab.isLoading = false
                 tab.progress = 100
@@ -648,6 +670,7 @@ class BrowserTabPool(
             } catch (ce: CancellationException) {
                 throw ce
             } catch (err: Throwable) {
+                if (tab.documentId != documentId) return@launch
                 val failedHost = runCatching { Uri.parse(cleanUrl).host.orEmpty() }.getOrDefault("")
                 val decision = runtime.ruleEngine.decide(failedHost)
                 val latestDiag = runtime.proxyGateway.diagnostics.latestForHost(failedHost)
@@ -670,6 +693,8 @@ class BrowserTabPool(
                         tab.loadError?.gatewayDetail?.ifBlank { tab.loadError?.description.orEmpty() }.orEmpty()
                     )
                 }
+            } finally {
+                unadopted?.close()
             }
         }
     }
@@ -690,6 +715,13 @@ class BrowserTabPool(
             tab.title = "新标签页"
         }
         runtime.persistTabsState()
+    }
+
+    suspend fun savePrivatePdf(pdf: PdfTabState) {
+        val preview = pdf.preview as? PdfPreviewFile.Private ?: return
+        withContext(Dispatchers.IO) {
+            preview.saveCopy(File(runtime.downloadsDir, buildSafePdfFileName(pdf.sourceUrl)))
+        }
     }
 
     private fun buildSafePdfFileName(finalUrl: String): String {
@@ -1032,6 +1064,10 @@ class BrowserTabPool(
     }
 
     suspend fun highlightQuoteInTab(tab: BrowserTabItem, exactQuote: String, blockAnchor: String, expectedUrl: String? = null): String {
+        tab.pdfState?.let { pdf ->
+            if (expectedUrl != null && tab.url != expectedUrl) return "STALE"
+            return if (pdf.showCitation(blockAnchor, exactQuote)) "LOCATED_UNIQUE" else "NOT_FOUND"
+        }
         tab.readerModeActive = false
         val js = BrowserDocumentScripts.buildHighlightQuoteScript(
             escapedExact = JSONObject.quote(exactQuote),
@@ -1076,20 +1112,21 @@ class BrowserTabPool(
         }.getOrNull()
     }
 
-    suspend fun executePageActionOnTab(tab: BrowserTabItem, command: PageActionCommand): JSONObject? {
+    suspend fun executePageActionOnTab(tab: BrowserTabItem, command: PageActionCommand, confirmation: JSONObject? = null): JSONObject? {
         if (tab.webView == null) return null
         val actionObj = JSONObject()
             .put("actionType", command.actionType.name)
             .put("elementId", command.elementId)
             .put("inputValue", command.inputValue)
+            .put("confirmation", confirmation)
         val raw = evaluateJs(tab, BrowserDocumentScripts.buildExecutePageActionScript(actionObj.toString()))
         if (raw.isBlank()) return null
         return runCatching { JSONObject(raw) }.getOrNull()
     }
 
-    suspend fun highlightL3PrefillOnTab(tab: BrowserTabItem, elementId: String, label: String): Boolean {
+    suspend fun highlightL3PrefillOnTab(tab: BrowserTabItem, elementId: String, label: String, confirmation: JSONObject? = null): Boolean {
         if (tab.webView == null) return false
-        val js = BrowserDocumentScripts.buildHighlightL3PrefillScript(elementId, label)
+        val js = BrowserDocumentScripts.buildHighlightL3PrefillScript(elementId, label, confirmation?.toString())
         val raw = evaluateJs(tab, js)
         return runCatching { JSONObject(raw).optBoolean("ok", false) }.getOrDefault(false)
     }

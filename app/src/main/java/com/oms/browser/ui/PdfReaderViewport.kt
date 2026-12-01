@@ -62,14 +62,16 @@ import com.oms.browser.ui.theme.BrowserPrimaryButton
 import com.oms.browser.ui.theme.BrowserSecondaryButton
 import com.oms.browser.ui.theme.BrowserSurfaceCard
 import com.oms.browser.ui.theme.BrowserTheme
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import java.io.File
+import com.oms.browser.pdf.PdfPreviewFile
 import kotlin.math.roundToInt
 
-private class PdfRendererSession(file: File) {
+private class PdfRendererSession(preview: PdfPreviewFile) {
     private val mutex = Mutex()
     private var pfd: ParcelFileDescriptor? = null
     private var renderer: PdfRenderer? = null
@@ -84,7 +86,7 @@ private class PdfRendererSession(file: File) {
         var openedRenderer: PdfRenderer? = null
         var count = 0
         runCatching {
-            openedPfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+            openedPfd = preview.openForRead()
             openedRenderer = PdfRenderer(openedPfd!!)
             count = openedRenderer!!.pageCount
         }.onFailure {
@@ -124,10 +126,18 @@ private class PdfRendererSession(file: File) {
 
     fun close() {
         closed = true
-        runCatching { renderer?.close() }
-        runCatching { pfd?.close() }
-        renderer = null
-        pfd = null
+        // Dispose after any current render has closed its Page; the UI scope is already leaving.
+        CoroutineScope(Dispatchers.IO).launch {
+            mutex.withLock {
+                try {
+                    renderer?.close()
+                } finally {
+                    pfd?.close()
+                    renderer = null
+                    pfd = null
+                }
+            }
+        }
     }
 }
 
@@ -190,16 +200,17 @@ fun PdfReaderViewport(
     pdfState: PdfTabState,
     onAskCompanion: () -> Unit,
     onSaveToAmbient: () -> Unit,
+    onSavePrivateCopy: () -> Unit,
     onSendToMac: () -> Unit,
     onExitPdf: () -> Unit
 ) {
     val palette = BrowserTheme.colors
     val density = LocalDensity.current
-    var textMode by remember(pdfState.file.absolutePath) { mutableStateOf(false) }
-    var zoomFactor by remember(pdfState.file.absolutePath) { mutableFloatStateOf(1.0f) }
+    var textMode by remember(pdfState.preview) { mutableStateOf(false) }
+    var zoomFactor by remember(pdfState.preview) { mutableFloatStateOf(1.0f) }
 
-    val session = remember(pdfState.file.absolutePath) { PdfRendererSession(pdfState.file) }
-    val bitmapCache = remember(pdfState.file.absolutePath) {
+    val session = remember(pdfState.preview) { PdfRendererSession(pdfState.preview) }
+    val bitmapCache = remember(pdfState.preview) {
         object : LruCache<String, Bitmap>(6) {}
     }
 
@@ -211,15 +222,27 @@ fun PdfReaderViewport(
     }
 
     val totalVisualPages = if (session.pageCount > 0) session.pageCount else pdfState.pageCount
-    val totalTextPages = pdfState.snapshot.blocks.size.coerceAtLeast(1)
-    val totalPages = if (textMode) totalTextPages else totalVisualPages.coerceAtLeast(1)
+    val totalPages = totalVisualPages.coerceAtLeast(1)
 
     val visualListState = rememberLazyListState()
     val textListState = rememberLazyListState()
-    val currentPageIndex by remember(textMode) {
+    val requestedPage = pdfState.pendingCitationPage
+    LaunchedEffect(pdfState, requestedPage) {
+        if (requestedPage != null) {
+            textMode = false
+            visualListState.scrollToItem(requestedPage - 1)
+            pdfState.consumeCitation(requestedPage)
+        }
+    }
+    val currentPageNumber by remember(pdfState, textMode, totalPages) {
         derivedStateOf {
-            val raw = if (textMode) textListState.firstVisibleItemIndex else visualListState.firstVisibleItemIndex
-            raw.coerceIn(0, (totalPages - 1).coerceAtLeast(0))
+            if (textMode) {
+                val noticeCount = if (pdfState.snapshot.completeness == ContentCompleteness.PARTIAL_PREVIEW) 1 else 0
+                val index = (textListState.firstVisibleItemIndex - noticeCount).coerceAtLeast(0)
+                pdfState.snapshot.blocks.getOrNull(index)?.anchorId?.removePrefix("p")?.toIntOrNull() ?: 1
+            } else {
+                (visualListState.firstVisibleItemIndex + 1).coerceIn(1, totalPages)
+            }
         }
     }
 
@@ -269,7 +292,7 @@ fun PdfReaderViewport(
                             .padding(horizontal = 7.dp, vertical = 2.dp)
                     ) {
                         Text(
-                            text = "${currentPageIndex + 1} / $totalPages",
+                            text = "$currentPageNumber / $totalPages",
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Medium,
                             color = palette.textSecondary
@@ -322,6 +345,9 @@ fun PdfReaderViewport(
                     height = 30.dp,
                     onClick = onAskCompanion
                 )
+                if (pdfState.preview is PdfPreviewFile.Private) {
+                    BrowserSecondaryButton(label = "保存到下载", height = 30.dp, onClick = onSavePrivateCopy)
+                }
                 BrowserSecondaryButton(
                     label = "+ 待审箱",
                     height = 30.dp,
@@ -371,7 +397,7 @@ fun PdfReaderViewport(
                         }
                     }
 
-                    itemsIndexed(pdfState.snapshot.blocks, key = { idx, blk -> "${blk.anchorId}_$idx" }) { idx, blk ->
+                    itemsIndexed(pdfState.snapshot.blocks, key = { idx, blk -> "${blk.anchorId}_$idx" }) { _, blk ->
                         val fontSp = (15f * (0.9f + (zoomFactor - 1f) * 0.35f)).coerceIn(13.5f, 22f)
                         BrowserSurfaceCard(
                             cornerRadius = 14.dp,
@@ -379,7 +405,7 @@ fun PdfReaderViewport(
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text(
-                                text = "第 ${idx + 1} 页 · #${blk.anchorId}",
+                                text = "第 ${blk.anchorId.removePrefix("p").toIntOrNull()} 页 · #${blk.anchorId}",
                                 fontSize = 11.5.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = palette.accent

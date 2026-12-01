@@ -135,6 +135,22 @@ fun OmsBrowserScreen(
     val palette = BrowserTheme.colors
     val pool = runtime.tabPool
     val activeTab = pool.activeTab
+    runtime.sessionDownloads.pending?.let { request ->
+        LaunchedEffect(request.token) {
+            kotlinx.coroutines.delay((request.expiresAt - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0L))
+            runtime.sessionDownloads.decide(request.token, false)
+        }
+        if (!request.approved) {
+            AlertDialog(
+                onDismissRequest = { runtime.sessionDownloads.decide(request.token, false) },
+                title = { Text("使用网页登录态下载到 Mac？") },
+                text = { Text("配对的 Mac 请求从此页面下载一个文件。\n\n页面：${request.page}\n文件：${request.url}") },
+                confirmButton = { TextButton(onClick = { runtime.sessionDownloads.decide(request.token, true) }) { Text("允许这一次") } },
+                dismissButton = { TextButton(onClick = { runtime.sessionDownloads.decide(request.token, false) }) { Text("拒绝") } }
+            )
+        }
+    }
+
 
     var isEditingOmnibar by remember { mutableStateOf(false) }
     var omnibarInitialEngine by remember { mutableStateOf(SearchEngineTarget.AUTO_AI) }
@@ -821,6 +837,16 @@ fun OmsBrowserScreen(
                                     companionAutoStart = false
                                     showCompanionSheet = true
                                 },
+                                onSavePrivateCopy = {
+                                    scope.launch {
+                                        try {
+                                            pool.savePrivatePdf(pdf)
+                                            BrowserFeedbackController.show("已保存到下载", BrowserToastKind.SUCCESS)
+                                        } catch (err: java.io.IOException) {
+                                            BrowserFeedbackController.show("保存失败：${err.message}", BrowserToastKind.WARNING)
+                                        }
+                                    }
+                                },
                                 onSaveToAmbient = {
                                     runtime.ambientVault.captureArticleOrPaperSnapshot(
                                         snapshot = pdf.snapshot,
@@ -951,10 +977,14 @@ fun OmsBrowserScreen(
                                 modifier = Modifier.weight(1f),
                                 onClick = {
                                     scope.launch {
-                                        val res = runtime.exploreController.confirmL3ActionAsync(pendingL3.taskId)
+                                        val res = runtime.exploreController.confirmL3ActionAsync(pendingL3.taskId, pendingL3.confirmationId)
                                         val ok = res.optBoolean("ok", false)
                                         BrowserFeedbackController.show(
-                                            if (ok) "已按本人确认执行：${pendingL3.label}" else "执行失败：${res.optString("code")}",
+                                            when {
+                                                ok -> "已按本人确认执行：${pendingL3.label}"
+                                                res.optString("code") == "STALE_CONFIRMATION" -> "页面或控件已变化，请重新观察并确认"
+                                                else -> "执行失败：${res.optString("code")}"
+                                            },
                                             if (ok) BrowserToastKind.SUCCESS else BrowserToastKind.WARNING
                                         )
                                     }

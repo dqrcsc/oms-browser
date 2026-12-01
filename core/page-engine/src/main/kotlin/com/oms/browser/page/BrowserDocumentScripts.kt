@@ -1001,6 +1001,21 @@ object BrowserDocumentScripts {
         })();
     """.trimIndent()
 
+    private val confirmationMatchesJs = """
+        function __omsMatchesConfirmation(el, guard) {
+          if (!el || !el.isConnected || !guard || location.href !== guard.url ||
+              (window.__omsSnapshotRevision || 1) !== guard.revision) return false;
+          var tag = el.tagName.toLowerCase();
+          var role = el.getAttribute('role') || tag;
+          var label = (el.innerText || el.getAttribute('aria-label') || el.getAttribute('placeholder') ||
+            el.getAttribute('title') || el.name || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+          var value = (tag === 'input' && el.type === 'password') ?
+            '<REDACTED_PASSWORD>' : String(el.value || '').slice(0, 80);
+          return tag === guard.tag && role === guard.role && label === guard.label &&
+            (el.href || '') === guard.href && value === guard.value;
+        }
+    """.trimIndent()
+
     /**
      * Executes a validated L2/L3 DOM action (`CLICK`, React/Vue-safe `FILL`, `SELECT`, `SCROLL`)
      * locating `[data-oms-eid]` across document, open Shadow DOM, and same-origin iframes.
@@ -1012,6 +1027,16 @@ object BrowserDocumentScripts {
             return JSON.stringify({ ok: false, status: 'INVALID_COMMAND', currentUrl: location.href, snapshotRevision: window.__omsSnapshotRevision || 1 });
           }
           $crossRootDomHelperJs
+          $confirmationMatchesJs
+          if (cmd.confirmation) {
+            var stamp = window.__omsPendingConfirmation;
+            var current = __omsFindByEid(document, String(cmd.elementId || ''));
+            if (!stamp || stamp.id !== cmd.confirmation.id || stamp.element !== current ||
+                !__omsMatchesConfirmation(current, cmd.confirmation)) {
+              return JSON.stringify({ ok: false, status: 'STALE_CONFIRMATION' });
+            }
+            window.__omsPendingConfirmation = null;
+          }
           var actionType = String(cmd.actionType || '').toUpperCase();
           var eid = String(cmd.elementId || '');
           var inputValue = cmd.inputValue !== undefined && cmd.inputValue !== null ? String(cmd.inputValue) : '';
@@ -1119,12 +1144,14 @@ object BrowserDocumentScripts {
      * Highlights an L3 sensitive target element (`[data-oms-l3-target="1"]`) with a SuJian amber
      * ring and scrolls it into view for human inspection — NEVER clicks or submits the element!
      */
-    fun buildHighlightL3PrefillScript(escapedEid: String, escapedLabel: String): String {
+    fun buildHighlightL3PrefillScript(escapedEid: String, escapedLabel: String, confirmationJson: String? = null): String {
         val eidLiteral = ensureJsStringLiteral(escapedEid)
         val labelLiteral = ensureJsStringLiteral(escapedLabel)
         return """
             (function() {
               $crossRootDomHelperJs
+              $confirmationMatchesJs
+              var guard = ${confirmationJson ?: "null"};
               var targetEid = $eidLiteral;
               var targetLabel = $labelLiteral;
               var prev = document.querySelectorAll('[data-oms-l3-target="1"]');
@@ -1136,20 +1163,17 @@ object BrowserDocumentScripts {
               if (!el) {
                 return JSON.stringify({ ok: false, status: 'ELEMENT_NOT_FOUND', elementId: targetEid });
               }
-              var rootNode = (el.getRootNode && el.getRootNode()) || document;
-              var styleContainer = rootNode.host ? rootNode : ((el.ownerDocument && (el.ownerDocument.head || el.ownerDocument.documentElement)) || document.head || document.documentElement);
-              if (styleContainer && !styleContainer.querySelector('#__oms_l3_target_style')) {
-                var st = (el.ownerDocument || document).createElement('style');
-                st.id = '__oms_l3_target_style';
-                st.textContent = '[data-oms-l3-target="1"] {' +
-                  ' outline: 3px solid #D97706 !important;' +
-                  ' outline-offset: 2px !important;' +
-                  ' box-shadow: 0 0 0 6px rgba(217, 119, 6, 0.28) !important;' +
-                  ' background-color: rgba(251, 191, 36, 0.18) !important;' +
-                  ' border-radius: 6px !important;' +
-                  ' transition: all 0.2s ease !important;' +
-                  '}';
-                styleContainer.appendChild(st);
+              if (guard && !__omsMatchesConfirmation(el, guard)) {
+                return JSON.stringify({ ok: false, status: 'STALE_CONFIRMATION' });
+              }
+              window.__omsPendingConfirmation = guard ? { id: guard.id, element: el } : null;
+              // A DOM insertion here would advance the very revision being confirmed.
+              if (window.__omsL3Highlight) window.__omsL3Highlight.cancel();
+              if (el.animate) {
+                window.__omsL3Highlight = el.animate([
+                  { outline: '3px solid #D97706', outlineOffset: '2px' },
+                  { outline: '3px solid #D97706', outlineOffset: '2px' }
+                ], { duration: 1000, iterations: Infinity });
               }
               el.setAttribute('data-oms-l3-target', '1');
               el.setAttribute('data-oms-l3-label', targetLabel);

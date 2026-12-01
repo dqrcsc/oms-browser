@@ -105,6 +105,30 @@ class SnapshotMonitorTest {
     }
 
     @Test
+    fun versionTwoBackfillPreservesCountsAndListReadsOnlyMetadata() {
+        val app = RuntimeEnvironment.getApplication()
+        val name = "snapshot_v2_${System.nanoTime()}.db"
+        val file = app.getDatabasePath(name)
+        file.parentFile?.mkdirs()
+        SQLiteDatabase.openOrCreateDatabase(file, null).use { legacy ->
+            legacy.execSQL("CREATE TABLE saved_snapshots(snapshot_id TEXT PRIMARY KEY, canonical_url TEXT, title TEXT, captured_at_ms INTEGER, snapshot_json TEXT)")
+            legacy.execSQL("INSERT INTO saved_snapshots VALUES('old','https://example.test','saved',1,?)",
+                arrayOf("""{"blocks":[{},{}],"tables":[{}]}"""))
+            legacy.version = 2
+        }
+        OmsBrowserDb(app, dbName = name).use { db ->
+            db.backfillSnapshotCounts()
+            val old = db.listSavedSnapshots().single()
+            assertEquals(2, old.blockCount)
+            assertEquals(1, old.tableCount)
+            // A metadata-only list works even when the payload exceeds a CursorWindow.
+            db.writableDatabase.execSQL("UPDATE saved_snapshots SET snapshot_json = zeroblob(3000000)")
+            db.backfillSnapshotCounts()
+            assertEquals(old, db.listSavedSnapshots().single())
+        }
+    }
+
+    @Test
     fun upgradesExistingV1DatabaseWithoutLosingBookmarks() {
         val app = RuntimeEnvironment.getApplication()
         val dbName = "test_v1_upgrade_${System.nanoTime()}.db"
