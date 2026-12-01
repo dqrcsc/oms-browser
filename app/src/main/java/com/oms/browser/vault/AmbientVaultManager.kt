@@ -118,6 +118,22 @@ class AmbientVaultManager(
     private val draftSaveJobs = ConcurrentHashMap<String, Job>()
     private val flushMutex = Mutex()
 
+    /**
+     * Single ordered writer for ambient rows. Writes run one at a time in the order they were
+     * issued, so a delete can never overtake an earlier upsert (resurrecting a dismissed item)
+     * and a stale draft save can never land after the approved state.
+     */
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val dbWriter = Dispatchers.IO.limitedParallelism(1)
+
+    private fun enqueueDbWrite(block: () -> Unit): Job =
+        scope.launch(dbWriter) { runCatching(block) }
+
+    /** Suspends until every write issued before it has been applied. */
+    internal suspend fun awaitPendingDbWrites() {
+        withContext(dbWriter) { }
+    }
+
     val pendingItems: List<PendingVaultReviewItem>
         get() = items.filter { it.status == VaultReviewStatus.PENDING_REVIEW }
 
@@ -538,7 +554,7 @@ class AmbientVaultManager(
                         val oldId = items[existingIdx].captureId
                         items[existingIdx] = newItem
                         if (oldId != newItem.captureId) {
-                            scope.launch(Dispatchers.IO) { runCatching { db.deleteAmbientItem(oldId) } }
+                            enqueueDbWrite { db.deleteAmbientItem(oldId) }
                         }
                         persistItemAsync(newItem)
                     }
@@ -655,11 +671,9 @@ class AmbientVaultManager(
         val removed = items.removeAt(idx)
         dismissedCanonicalUrls.add(removed.canonicalUrl)
         draftSaveJobs.remove(removed.captureId)?.cancel()
-        scope.launch(Dispatchers.IO) {
-            runCatching {
-                db.deleteAmbientItem(removed.captureId)
-                db.addDismissedAmbientUrl(removed.canonicalUrl)
-            }
+        enqueueDbWrite {
+            db.deleteAmbientItem(removed.captureId)
+            db.addDismissedAmbientUrl(removed.canonicalUrl)
         }
     }
 
@@ -756,7 +770,7 @@ class AmbientVaultManager(
                 if (curIdx >= 0) {
                     items[curIdx] = updated
                 }
-                withContext(Dispatchers.IO) {
+                withContext(dbWriter) {
                     runCatching { db.upsertAmbientItem(updated) }
                 }
                 flushed++
@@ -778,7 +792,7 @@ class AmbientVaultManager(
         if (curIdx >= 0) {
             items[curIdx] = updated
         }
-        withContext(Dispatchers.IO) {
+        withContext(dbWriter) {
             runCatching { db.upsertAmbientItem(updated) }
         }
         onRecordLocalCuratedNote(updated.title, updated.canonicalUrl, summaryMarkdown)
@@ -913,17 +927,18 @@ class AmbientVaultManager(
 
     private fun persistItemAsync(item: PendingVaultReviewItem) {
         draftSaveJobs.remove(item.captureId)?.cancel()
-        scope.launch(Dispatchers.IO) {
-            runCatching { db.upsertAmbientItem(item) }
-        }
+        enqueueDbWrite { db.upsertAmbientItem(item) }
     }
 
     private fun scheduleDebouncedItemPersist(item: PendingVaultReviewItem) {
-        draftSaveJobs.remove(item.captureId)?.cancel()
-        draftSaveJobs[item.captureId] = scope.launch(Dispatchers.IO) {
+        // Debounce on the caller's dispatcher, then hand the write to the ordered writer. Once a
+        // write is enqueued it stays ahead of any later approve/dismiss write for the same item.
+        val job = scope.launch {
             delay(300L)
-            runCatching { db.upsertAmbientItem(item) }
-            draftSaveJobs.remove(item.captureId)
+            enqueueDbWrite { db.upsertAmbientItem(item) }
         }
+        draftSaveJobs.put(item.captureId, job)?.cancel()
+        // Remove only our own handle; a newer debounced save for the same item must stay cancellable.
+        job.invokeOnCompletion { draftSaveJobs.remove(item.captureId, job) }
     }
 }
