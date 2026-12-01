@@ -34,21 +34,46 @@ class BrowserAgentEngine(
     private val disk: BrowserPersistentDiskState = BrowserPersistentDiskState(),
     val faultController: FaultInjectionController = FaultInjectionController(),
     private val nowMs: () -> Long = { System.currentTimeMillis() },
-    private val persistenceFile: java.io.File? = null
+    private val persistenceFile: java.io.File? = null,
+    loadOnInit: Boolean = true,
+    private val persistScheduler: ((() -> Unit) -> Unit)? = null
 ) {
     private val lock = Any()
 
+    @Volatile
+    private var diskLoaded: Boolean = !loadOnInit && persistenceFile == null
+
     init {
-        if (persistenceFile != null) {
-            synchronized(lock) {
+        if (loadOnInit) {
+            ensureLoaded()
+        }
+    }
+
+    /** Loads persisted browser state once; safe to invoke from an IO or Binder thread. */
+    fun ensureLoaded() {
+        if (diskLoaded) return
+        synchronized(lock) {
+            if (diskLoaded) return
+            if (persistenceFile != null) {
                 DurableProtocolStoreIo.loadBrowserStateInto(disk, persistenceFile)
             }
+            diskLoaded = true
         }
     }
 
     fun flushToDisk() = synchronized(lock) {
         if (persistenceFile != null) {
             DurableProtocolStoreIo.saveBrowserStateAtomically(disk, persistenceFile)
+        }
+    }
+
+    internal fun scheduleFlushToDisk() {
+        if (persistenceFile == null) return
+        val scheduler = persistScheduler
+        if (scheduler != null) {
+            scheduler { flushToDisk() }
+        } else {
+            flushToDisk()
         }
     }
 
@@ -130,7 +155,7 @@ class BrowserAgentEngine(
             updatedAtMs = nowMs()
         )
         disk.pageRecords[key] = created
-        flushToDisk()
+        scheduleFlushToDisk()
 
         if (!bypassReceiptHold && faultController.holdStartReadReceipt) {
             return ProtocolCallResult.ReceiptHeldTimeout("Simulated startRead receipt timeout after registration")
@@ -159,7 +184,7 @@ class BrowserAgentEngine(
             updatedAtMs = nowMs()
         )
         disk.pageRecords[key] = updated
-        flushToDisk()
+        scheduleFlushToDisk()
         updated
     }
 
@@ -174,7 +199,7 @@ class BrowserAgentEngine(
             updatedAtMs = nowMs()
         )
         disk.pageRecords[key] = updated
-        flushToDisk()
+        scheduleFlushToDisk()
         updated
     }
 
@@ -224,7 +249,7 @@ class BrowserAgentEngine(
                 updatedAtMs = nowMs()
             )
             disk.pageRecords[key] = updatedRecord
-            flushToDisk()
+            scheduleFlushToDisk()
         }
 
         if (coordinatorHook != null) {
@@ -298,7 +323,7 @@ class BrowserAgentEngine(
                 affected.add(stopped)
             }
         }
-        flushToDisk()
+        scheduleFlushToDisk()
         affected
     }
 
@@ -313,13 +338,13 @@ class BrowserAgentEngine(
         if (coordinator == null || faultController.ipcChannelOffline) {
             synchronized(lock) {
                 disk.offlinePendingCancelTaskIds.add(taskId)
-                flushToDisk()
+                scheduleFlushToDisk()
             }
             return ProtocolCallResult.OfflinePendingSync("取消待同步")
         }
         synchronized(lock) {
             disk.offlinePendingCancelTaskIds.remove(taskId)
-            flushToDisk()
+            scheduleFlushToDisk()
         }
         return ProtocolCallResult.Ok(coordinator.cancelTask(taskId, "USER_CANCELLED_IN_BROWSER"))
     }
@@ -333,7 +358,7 @@ class BrowserAgentEngine(
         val pending = synchronized(lock) {
             val copy = disk.offlinePendingCancelTaskIds.toList()
             disk.offlinePendingCancelTaskIds.clear()
-            flushToDisk()
+            scheduleFlushToDisk()
             copy
         }
         return pending.map { tid ->
@@ -429,9 +454,19 @@ class BrowserAgentEngine(
                 purged++
             }
         }
-        disk.stoppedTaskTombstones.entries.removeIf { current - it.value.second > tombstoneTtlMs }
-        disk.purgedSnapshotTombstones.entries.removeIf { current - it.value > tombstoneTtlMs }
+        val removedStopped = disk.stoppedTaskTombstones.entries.removeIf { current - it.value.second > tombstoneTtlMs }
+        val removedPurged = disk.purgedSnapshotTombstones.entries.removeIf { current - it.value > tombstoneTtlMs }
+        val removedOldRecords = disk.pageRecords.entries.removeIf {
+            it.value.state == PageReadState.STOPPED && current - it.value.updatedAtMs > tombstoneTtlMs
+        }
+        if (purged > 0 || removedStopped || removedPurged || removedOldRecords) {
+            scheduleFlushToDisk()
+        }
         purged
+    }
+
+    fun purgedSnapshotIdsSnapshot(): Set<String> = synchronized(lock) {
+        disk.purgedSnapshotTombstones.keys.toSet()
     }
 }
 
@@ -443,21 +478,46 @@ class QingJianTaskCoordinator(
     private val browserEngine: BrowserAgentEngine,
     val faultController: FaultInjectionController = browserEngine.faultController,
     private val nowMs: () -> Long = { System.currentTimeMillis() },
-    private val persistenceFile: java.io.File? = null
+    private val persistenceFile: java.io.File? = null,
+    loadOnInit: Boolean = true,
+    private val persistScheduler: ((() -> Unit) -> Unit)? = null
 ) {
     private val lock = Any()
 
+    @Volatile
+    private var diskLoaded: Boolean = !loadOnInit && persistenceFile == null
+
     init {
-        if (persistenceFile != null) {
-            synchronized(lock) {
+        if (loadOnInit) {
+            ensureLoaded()
+        }
+    }
+
+    /** Loads persisted coordinator state once; safe to invoke from an IO thread. */
+    fun ensureLoaded() {
+        if (diskLoaded) return
+        synchronized(lock) {
+            if (diskLoaded) return
+            if (persistenceFile != null) {
                 DurableProtocolStoreIo.loadCoordinatorStateInto(disk, persistenceFile)
             }
+            diskLoaded = true
         }
     }
 
     fun flushToDisk() = synchronized(lock) {
         if (persistenceFile != null) {
             DurableProtocolStoreIo.saveCoordinatorStateAtomically(disk, persistenceFile)
+        }
+    }
+
+    private fun scheduleFlushToDisk() {
+        if (persistenceFile == null) return
+        val scheduler = persistScheduler
+        if (scheduler != null) {
+            scheduler { flushToDisk() }
+        } else {
+            flushToDisk()
         }
     }
 
@@ -490,7 +550,7 @@ class QingJianTaskCoordinator(
         }
 
         browserEngine.registerLocalSelectionOrPageSnapshot(snapshot)
-        browserEngine.flushToDisk()
+        browserEngine.scheduleFlushToDisk()
         val targets = linkedMapOf("P1" to snapshot.canonicalUrl)
         val adopted = linkedMapOf("P1" to snapshot)
         val created = TaskRecord(
@@ -507,7 +567,7 @@ class QingJianTaskCoordinator(
             updatedAtMs = nowMs()
         )
         disk.tasks[taskId] = created
-        flushToDisk()
+        scheduleFlushToDisk()
         ProtocolCallResult.Ok(created)
     }
 
@@ -550,7 +610,7 @@ class QingJianTaskCoordinator(
             updatedAtMs = nowMs()
         )
         disk.tasks[taskId] = created
-        flushToDisk()
+        scheduleFlushToDisk()
         ProtocolCallResult.Ok(created)
     }
 
@@ -621,7 +681,7 @@ class QingJianTaskCoordinator(
             adoptedSnapshots = nextAdopted,
             updatedAtMs = nowMs()
         )
-        flushToDisk()
+        scheduleFlushToDisk()
         true
     }
 
@@ -659,7 +719,7 @@ class QingJianTaskCoordinator(
                 updatedAtMs = nowMs()
             )
             disk.tasks[taskId] = generating
-            flushToDisk()
+            scheduleFlushToDisk()
             Triple(generating, LinkedHashMap(generating.adoptedSnapshots), missingPages)
         }
 
@@ -685,7 +745,7 @@ class QingJianTaskCoordinator(
                     )
                     disk.tasks[taskId] = done
                     disk.terminalTaskTombstones[taskId] = TaskState.COMPLETED to nowMs()
-                    flushToDisk()
+                    scheduleFlushToDisk()
                 }
             }
         }
@@ -724,7 +784,7 @@ class QingJianTaskCoordinator(
         )
         disk.tasks[taskId] = cancelled
         disk.terminalTaskTombstones[taskId] = TaskState.CANCELLED to nowMs()
-        flushToDisk()
+        scheduleFlushToDisk()
         cancelled
     }
 

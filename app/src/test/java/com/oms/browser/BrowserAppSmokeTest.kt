@@ -58,7 +58,7 @@ class BrowserAppSmokeTest {
     fun `zero-ADB redacted report generator and atomic tab session persistence work cleanly`() {
         val app = RuntimeEnvironment.getApplication() as OmsBrowserApplication
         app.runtime.tabPool.openHumanTab("https://docs.example.com/guide", switchToTab = true)
-        app.runtime.persistTabsState()
+        app.runtime.persistTabsStateNow()
 
         val tabsFile = java.io.File(java.io.File(app.filesDir, "state"), "tabs_state.json")
         assertTrue("Atomic tab state file should exist on disk", tabsFile.exists())

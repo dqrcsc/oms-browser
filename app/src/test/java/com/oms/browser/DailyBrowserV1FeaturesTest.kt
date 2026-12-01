@@ -49,7 +49,7 @@ class DailyBrowserV1FeaturesTest {
         assertTrue(incognitoTab.isIncognito)
 
         // Persist tabs state -> normal tab is saved, incognito tab MUST be excluded
-        runtime.persistTabsState()
+        runtime.persistTabsStateNow()
         val stateFile = File(app.filesDir, "state/tabs_state.json")
         assertTrue("tabs_state.json should exist", stateFile.exists())
         val parsed = JSONObject(stateFile.readText(Charsets.UTF_8))

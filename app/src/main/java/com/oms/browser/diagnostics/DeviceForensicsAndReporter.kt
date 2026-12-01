@@ -76,7 +76,7 @@ object DeviceForensicsAndReporter {
      */
     suspend fun flushAndSimulateProcessDeath(activity: Activity?, runtime: BrowserRuntimeHub) {
         runCatching { CookieManager.getInstance().flush() }
-        runtime.persistTabsState()
+        runtime.persistTabsStateNow()
         runtime.agentEngine.flushToDisk()
         runtime.localCoordinator.flushToDisk()
         activity?.moveTaskToBack(true)
