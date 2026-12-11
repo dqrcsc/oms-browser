@@ -39,6 +39,45 @@ class DailyBrowserV1FeaturesTest {
     }
 
     @Test
+    fun activeAndRecentlyReadTabsSurviveTheSessionLimit() {
+        val pool = runtime.tabPool
+        val privateTab = BrowserTabItem("private", TabPlane.HUMAN, "https://private.example/", isIncognito = true)
+        pool.tabs.add(privateTab)
+        pool.tabs.add(BrowserTabItem("home", TabPlane.HUMAN, ""))
+        for (n in 1..30) {
+            pool.tabs.add(BrowserTabItem("tab$n", TabPlane.HUMAN, "https://example.org/$n").apply {
+                lastSelectedAt = n.toLong()
+            })
+        }
+        pool.activeTabId = "tab1"
+        runtime.persistTabsState(captureNavigation = true)
+        val file = File(app.filesDir, "state/tabs_state.json")
+        val state = JSONObject(file.readText())
+        assertFalse(file.readText().contains("private.example"))
+        assertEquals("tab1", state.getString("activeTabId"))
+        val tabs = state.getJSONArray("tabs")
+        val ids = (0 until tabs.length()).map { tabs.getJSONObject(it).getString("tabId") }
+        assertEquals(listOf("tab1") + (8..30).map { "tab$it" }, ids)
+    }
+
+    @Test
+    fun oldUrlOnlySessionRestoresItsReadingOffsetAndDormantTabs() {
+        File(app.filesDir, "state/tabs_state.json").writeText(
+            """{"activeTabId":"b","tabs":[{"tabId":"a","url":"https://example.org/a"},
+                {"tabId":"b","url":"https://example.org/b","scrollY":640}]}"""
+        )
+        runtime.restoreTabsState()
+        assertEquals("b", runtime.tabPool.activeTabId)
+        val current = requireNotNull(runtime.tabPool.activeTab)
+        assertEquals(640, current.pendingRestoreScrollY)
+        assertNull(current.savedNavigation)
+        assertTrue(runtime.tabPool.tabs.first().awaitingRestore)
+        runtime.persistTabsState()
+        assertEquals(640, JSONObject(File(app.filesDir, "state/tabs_state.json").readText())
+            .getJSONArray("tabs").getJSONObject(1).getInt("scrollY"))
+    }
+
+    @Test
     fun incognitoTabSkipsHistoryPersistenceAndAmbientCapture() = runBlocking {
         val normalTab = runtime.tabPool.openHumanTab("https://example.com/normal", switchToTab = true, isIncognito = false)
         normalTab.title = "Normal Page"
