@@ -255,6 +255,7 @@ class BrowserRuntimeHub(private val appContext: Context) {
         loadPersistedState()
         refreshDefaultBrowserState()
         detectWebViewPackage()
+        restoreTabsState()
         registerNetworkSwitchCallback()
 
         val supported = WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)
@@ -267,7 +268,6 @@ class BrowserRuntimeHub(private val appContext: Context) {
                 proxyReadyStatus = "系统 WebView 不支持按站代理覆盖（当前仅无强制规则直连）"
                 proxyGateDeferred.complete(true)
             }
-            restoreTabsState()
             return
         }
 
@@ -286,7 +286,6 @@ class BrowserRuntimeHub(private val appContext: Context) {
                     if (!proxyGateDeferred.isCompleted) {
                         proxyGateDeferred.complete(true)
                     }
-                    restoreTabsState()
                     scope.launch {
                         delay(2200L)
                         otaManager.checkForUpdates(manual = false)
@@ -298,7 +297,6 @@ class BrowserRuntimeHub(private val appContext: Context) {
             if (!proxyGateDeferred.isCompleted) {
                 proxyGateDeferred.complete(!ruleEngine.hasAnyStrictProxyRules())
             }
-            restoreTabsState()
         }
     }
 
@@ -737,12 +735,14 @@ class BrowserRuntimeHub(private val appContext: Context) {
         return item
     }
 
-    fun persistTabsState() {
+    fun persistTabsState(captureNavigation: Boolean = false) {
         val arr = JSONArray()
         val persistedIds = HashSet<String>()
-        tabPool.tabs.take(24).forEach { t ->
-            if (t.isIncognito) return@forEach
-            if (t.url.isBlank() && t.plane == TabPlane.HUMAN) return@forEach
+        val keep = tabPool.tabs.filter { !it.isIncognito && (it.url.isNotBlank() || it.plane == TabPlane.AGENT) }
+            .sortedWith(compareByDescending<BrowserTabItem> { it.tabId == tabPool.activeTabId }.thenByDescending { it.lastSelectedAt })
+            .take(24).toSet()
+        tabPool.tabs.filter { it in keep }.forEach { t ->
+            if (captureNavigation) t.captureReadingNavigation()
             persistedIds.add(t.tabId)
             arr.put(
                 JSONObject()
@@ -750,7 +750,9 @@ class BrowserRuntimeHub(private val appContext: Context) {
                     .put("plane", t.plane.name)
                     .put("url", t.url)
                     .put("title", t.title)
-                    .put("scrollY", t.lastScrollY)
+                    .put("scrollY", t.pendingRestoreScrollY.takeIf { it > 0 } ?: t.lastScrollY)
+                    .put("lastSelectedAt", t.lastSelectedAt)
+                    .put("navigation", t.savedNavigation.takeIf { t.savedNavigationUrl == t.url })
                     .put("desktopMode", t.desktopMode)
                     .put("boundTaskId", t.boundTaskId ?: "")
                     .put("boundPageId", t.boundPageId ?: "")
@@ -761,26 +763,27 @@ class BrowserRuntimeHub(private val appContext: Context) {
         val root = JSONObject()
             .put("activeTabId", activeToSave)
             .put("tabs", arr)
-        val target = File(stateDir, "tabs_state.json")
-        val tmp = File(stateDir, "tabs_state.json.tmp")
+        val target = android.util.AtomicFile(File(stateDir, "tabs_state.json"))
         runCatching {
-            tmp.writeText(root.toString(), Charsets.UTF_8)
-            if (!tmp.renameTo(target)) {
-                target.writeText(root.toString(), Charsets.UTF_8)
-                tmp.delete()
+            val stream = target.startWrite()
+            try {
+                stream.write(root.toString().toByteArray(Charsets.UTF_8))
+                target.finishWrite(stream)
+            } catch (e: Exception) {
+                target.failWrite(stream)
+                throw e
             }
         }
     }
 
-    private fun restoreTabsState() {
+    internal fun restoreTabsState() {
         if (tabPool.tabs.isNotEmpty()) return
         val file = File(stateDir, "tabs_state.json")
-        if (!file.exists()) return
         runCatching {
-            val root = JSONObject(file.readText(Charsets.UTF_8))
+            val root = JSONObject(android.util.AtomicFile(file).readFully().toString(Charsets.UTF_8))
             val arr = root.optJSONArray("tabs") ?: return
             for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
+                val o = arr.optJSONObject(i) ?: continue
                 val url = o.optString("url")
                 if (url.isBlank()) continue
                 val plane = runCatching { TabPlane.valueOf(o.optString("plane", "HUMAN")) }.getOrDefault(TabPlane.HUMAN)
@@ -794,6 +797,10 @@ class BrowserRuntimeHub(private val appContext: Context) {
                     title = o.optString("title", url)
                     lastScrollY = o.optInt("scrollY", 0)
                     pendingRestoreScrollY = lastScrollY
+                    lastSelectedAt = o.optLong("lastSelectedAt")
+                    savedNavigation = o.optJSONObject("navigation")
+                    savedNavigationUrl = url
+                    awaitingRestore = true
                     desktopMode = o.optBoolean("desktopMode", false)
                     awaitingHumanLogin = o.optBoolean("awaitingLogin", false)
                 }
@@ -805,7 +812,7 @@ class BrowserRuntimeHub(private val appContext: Context) {
                 ?: tabPool.tabs.lastOrNull()
             if (active != null) {
                 tabPool.activeTabId = active.tabId
-                tabPool.navigateTab(active, active.url, preserveRestoreScroll = true)
+                tabPool.resumeRestoredTab(active)
             }
             // Reconcile any unfinished tasks in localCoordinator after cold restart!
             localCoordinator.allTasksSnapshot().forEach { task ->

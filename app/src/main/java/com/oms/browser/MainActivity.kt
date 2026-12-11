@@ -5,6 +5,10 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.setValue
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -23,6 +27,7 @@ import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
+    private var externalNavigation by mutableIntStateOf(0)
     private var roleRequestLaunchedAtMs: Long = 0L
     private var pendingVoiceGrantedCallback: (() -> Unit)? = null
 
@@ -83,7 +88,7 @@ class MainActivity : ComponentActivity() {
 
         BrowserThemeController.ensureLoaded(this)
         runtime.refreshDefaultBrowserState()
-        handleIncomingIntent(intent, runtime)
+        if (savedInstanceState == null) handleIncomingIntent(intent, runtime)
 
         setContent {
             BrowserThemeRoot(
@@ -93,12 +98,14 @@ class MainActivity : ComponentActivity() {
                     ctrl.isAppearanceLightNavigationBars = !isDark
                 }
             ) {
-                OmsBrowserScreen(
-                    runtime = runtime,
-                    onRequestSetDefaultBrowser = ::requestSetDefaultBrowser,
-                    onRequestVoicePermissionAndStart = ::ensureAudioPermissionAndRun,
-                    onExitToCallerApp = { finish() }
-                )
+                key(externalNavigation) {
+                    OmsBrowserScreen(
+                        runtime = runtime,
+                        onRequestSetDefaultBrowser = ::requestSetDefaultBrowser,
+                        onRequestVoicePermissionAndStart = ::ensureAudioPermissionAndRun,
+                        onExitToCallerApp = { finish() }
+                    )
+                }
             }
         }
     }
@@ -144,7 +151,7 @@ class MainActivity : ComponentActivity() {
         super.onPause()
         val runtime = (application as OmsBrowserApplication).runtime
         runtime.isAppInForeground = false
-        runtime.persistTabsState()
+        runtime.persistTabsState(captureNavigation = true)
     }
 
     override fun onDestroy() {
@@ -186,6 +193,12 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun openExternalLink(url: String, runtime: BrowserRuntimeHub) {
+        runtime.tabPool.exitFullscreenIfActive()
+        externalNavigation++
+        runtime.tabPool.openHumanTab(url, switchToTab = true)
+    }
+
     private fun handleIncomingIntent(intent: Intent?, runtime: BrowserRuntimeHub) {
         if (intent == null) return
         when (intent.action) {
@@ -194,7 +207,7 @@ class MainActivity : ComponentActivity() {
                 if (data.scheme == "oms-browser" && data.host == "handoff") {
                     handleQingJianHandoffUri(data, runtime)
                 } else if (data.scheme == "http" || data.scheme == "https") {
-                    runtime.tabPool.openHumanTab(data.toString(), switchToTab = true)
+                    openExternalLink(data.toString(), runtime)
                 }
             }
             Intent.ACTION_WEB_SEARCH -> {
@@ -209,7 +222,7 @@ class MainActivity : ComponentActivity() {
                     val extractedUrl = Regex("""https?://[^\s\u4e00-\u9fa5"<>]+""", RegexOption.IGNORE_CASE)
                         .find(sharedText)?.value
                     if (extractedUrl != null) {
-                        runtime.tabPool.openHumanTab(extractedUrl, switchToTab = true)
+                        openExternalLink(extractedUrl, runtime)
                     } else {
                         lifecycleScope.launch {
                             runtime.executeSmartSearch(sharedText, SearchEngineTarget.AUTO_AI, targetTab = null)

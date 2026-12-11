@@ -135,6 +135,7 @@ fun OmsBrowserScreen(
     val palette = BrowserTheme.colors
     val pool = runtime.tabPool
     val activeTab = pool.activeTab
+    LaunchedEffect(activeTab) { activeTab?.let(pool::resumeRestoredTab) }
     runtime.sessionDownloads.pending?.let { request ->
         LaunchedEffect(request.token) {
             kotlinx.coroutines.delay((request.expiresAt - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0L))
@@ -255,13 +256,7 @@ fun OmsBrowserScreen(
             activeTab != null && (activeTab.pdfState != null || activeTab.isPdfLoading) -> {
                 pool.exitPdfInTab(activeTab)
             }
-            activeTab?.webView?.canGoBack() == true -> activeTab.webView?.goBack()
-            activeTab != null && activeTab.url.isNotBlank() -> {
-                // Return cleanly to Start Home if opened from Start Home
-                activeTab.url = ""
-                activeTab.title = "新标签页"
-                activeTab.loadError = null
-            }
+            activeTab != null && pool.goBackOrHome(activeTab) -> Unit
             else -> onExitToCallerApp()
         }
     }
@@ -1311,13 +1306,7 @@ fun OmsBrowserScreen(
                         onBack = {
                             if (activeTab != null && (activeTab.pdfState != null || activeTab.isPdfLoading)) {
                                 pool.exitPdfInTab(activeTab)
-                            } else if (activeTab?.webView?.canGoBack() == true) {
-                                activeTab.webView?.goBack()
-                            } else if (activeTab != null && activeTab.url.isNotBlank()) {
-                                activeTab.url = ""
-                                activeTab.title = "新标签页"
-                                activeTab.loadError = null
-                            }
+                            } else if (activeTab != null) pool.goBackOrHome(activeTab)
                         },
                         onTapShield = {
                             proxySheetInitialTab = if (runtime.proxyNodeCount == 0) 1 else 0

@@ -101,7 +101,10 @@ data class ClosedTabMemento(
 )
 
 class TouchUnimpededWebView(context: Context) : WebView(context) {
+    var onTouchDown: (() -> Unit)? = null
+
     override fun dispatchTouchEvent(ev: MotionEvent?): Boolean {
+        if (ev?.actionMasked == MotionEvent.ACTION_DOWN) onTouchDown?.invoke()
         when (ev?.actionMasked) {
             MotionEvent.ACTION_DOWN,
             MotionEvent.ACTION_MOVE,
@@ -156,12 +159,24 @@ class BrowserTabItem(
     var maxScrollDeltaPx by mutableIntStateOf(0)
     var maxVideoWatchedSec by mutableIntStateOf(0)
     var pendingRestoreScrollY: Int = 0
+    internal var awaitingRestore = false
+    internal var savedNavigation: JSONObject? = null
+    internal var savedNavigationUrl: String? = null
+    internal var lastSelectedAt: Long = 0
 
     val observedPageHosts = LinkedHashSet<String>()
     val blockedAdRuleIds = LinkedHashSet<String>()
 
     var contextWrapper: MutableContextWrapper? = null
     var webView: TouchUnimpededWebView? = null
+
+    internal fun captureReadingNavigation() {
+        val view = webView ?: return
+        if (isIncognito || plane != TabPlane.HUMAN || isPdfLoading || pdfState != null ||
+            view.url != url || !(url.startsWith("https://") || url.startsWith("http://"))) return
+        savedNavigation = ReadingNavigationState.capture(view, url)
+        savedNavigationUrl = url
+    }
 }
 
 /**
@@ -188,6 +203,7 @@ class BrowserTabPool(
         set(value) {
             if (value != selectedTabId) selectedTabId?.let { runtime.youtubeSubtitles.stopFor(it) }
             selectedTabId = value
+            tabs.firstOrNull { it.tabId == value }?.lastSelectedAt = System.currentTimeMillis()
         }
     var fullscreenCustomView by mutableStateOf<View?>(null)
     private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
@@ -497,6 +513,42 @@ class BrowserTabPool(
         ).targetUrl
     }
 
+    fun resumeRestoredTab(tab: BrowserTabItem) {
+        if (!tab.awaitingRestore) return
+        runtime.scope.launch {
+            runtime.awaitProxyGateReady()
+            if (tab.awaitingRestore && tab in tabs) {
+                navigateTab(tab, tab.url, preserveRestoreScroll = true)
+            }
+        }
+    }
+
+    fun goBackOrHome(tab: BrowserTabItem): Boolean {
+        val view = tab.webView
+        if (view?.canGoBack() == true) {
+            view.goBack()
+            return true
+        }
+        if (tab.url.isBlank()) return false
+        runtime.youtubeSubtitles.stopFor(tab.tabId)
+        tab.webView = null
+        if (view != null) {
+            (view.parent as? ViewGroup)?.removeView(view)
+            view.stopLoading()
+            view.webViewClient = WebViewClient()
+            view.destroy()
+        }
+        tab.url = ""
+        tab.title = "新标签页"
+        tab.loadError = null
+        tab.savedNavigation = null
+        tab.awaitingRestore = false
+        tab.pendingRestoreScrollY = 0
+        tab.lastScrollY = 0
+        runtime.persistTabsState()
+        return true
+    }
+
     fun navigateTab(tab: BrowserTabItem, rawInput: String, preserveRestoreScroll: Boolean = false) {
         val plan = AiSearchRouter.resolveDeterministically(
             rawInput = rawInput,
@@ -539,7 +591,9 @@ class BrowserTabPool(
         preserveRestoreScroll: Boolean
     ) {
         tab.url = url
+        tab.awaitingRestore = false
         if (!preserveRestoreScroll) {
+            tab.savedNavigation = null
             tab.pendingRestoreScrollY = 0
         }
         tab.readerModeActive = false
@@ -884,6 +938,7 @@ class BrowserTabPool(
         }
         runtime.scope.launch {
             val gateOk = runtime.awaitProxyGateReady()
+            if (tab !in tabs || tab.url != url) return@launch
             if (!gateOk) {
                 val host = runCatching { Uri.parse(url).host.orEmpty() }.getOrDefault("")
                 tab.loadError = TabLoadErrorInfo(
@@ -914,7 +969,8 @@ class BrowserTabPool(
             )
             wv.layout(0, 0, 1080, 2340)
         }
-        wv.loadUrl(url)
+        val history = tab.savedNavigation.takeIf { tab.savedNavigationUrl == url && wv.url == null }
+        if (history == null || !ReadingNavigationState.restore(wv, history)) wv.loadUrl(url)
         if (isBackgroundAgentRead && tab.boundTaskId != null && tab.boundPageId != null) {
             awaitSpaReadinessAndSealAgentSnapshot(tab)
         }
@@ -1221,7 +1277,7 @@ class BrowserTabPool(
                     tab.loadError = null
                     tab.isLoading = true
                     tab.progress = 0
-                    loadTabUrlWhenGateReady(tab, tab.url)
+                    if (tab.awaitingRestore) resumeRestoredTab(tab) else loadTabUrlWhenGateReady(tab, tab.url)
                 }
                 true
             }.getOrDefault(false)
@@ -1250,6 +1306,7 @@ class BrowserTabPool(
 
         val firstLiveIncognito = tab.isIncognito && tabs.none { it !== tab && it.isIncognito && it.webView != null }
         val wv = TouchUnimpededWebView(wrapper).apply {
+            onTouchDown = { tab.pendingRestoreScrollY = 0 }
             // Profile binding must happen before the WebView is used for anything else.
             if (tab.isIncognito) IncognitoWebProfile.attach(this, firstLiveIncognito)
             layoutParams = FrameLayout.LayoutParams(
@@ -1434,6 +1491,7 @@ class BrowserTabPool(
                     tab.isPdfLoading = false
                     runtime.bilingualTranslator.cancelForTab(tab)
                     if (!url.isNullOrBlank()) {
+                        if (tab.url != url) tab.pendingRestoreScrollY = 0
                         tab.url = url
                         tab.observedPageHosts.clear()
                         Uri.parse(url).host?.let { tab.observedPageHosts.add(it.lowercase()) }
@@ -1457,6 +1515,7 @@ class BrowserTabPool(
                 }
 
                 override fun onPageFinished(view: WebView?, url: String?) {
+                    if (view !== tab.webView) return
                     tab.isLoading = false
                     runtime.adAndSchemeGuard.clearTemporaryRawLoadForTab(tab.tabId)
                     if (!url.isNullOrBlank()) {
@@ -1473,15 +1532,22 @@ class BrowserTabPool(
                     if (pageTitle.isNotBlank()) tab.title = pageTitle
                     if (tab.pendingRestoreScrollY > 0 && view != null) {
                         val targetY = tab.pendingRestoreScrollY
-                        tab.pendingRestoreScrollY = 0
-                        view.postDelayed({
+                        val document = tab.documentId
+                        fun applyScroll(attempt: Int) {
+                            if (tab.webView !== view || tab.documentId != document || tab.pendingRestoreScrollY != targetY) return
                             view.scrollTo(0, targetY)
-                            tab.maxScrollDeltaPx = 0
-                        }, 220L)
+                            if (view.scrollY >= targetY || attempt >= 12) {
+                                tab.pendingRestoreScrollY = 0
+                                tab.lastScrollY = view.scrollY
+                                tab.maxScrollDeltaPx = 0
+                            } else view.postDelayed({ applyScroll(attempt + 1) }, 100L)
+                        }
+                        view.post { applyScroll(0) }
                     }
                     if (!url.isNullOrBlank()) {
                         recordPageVisitIfAllowed(tab, url, tab.title)
                     }
+                    tab.captureReadingNavigation()
                     runtime.persistTabsState()
                     if (!tab.isIncognito) {
                         runCatching { CookieManager.getInstance().flush() }
