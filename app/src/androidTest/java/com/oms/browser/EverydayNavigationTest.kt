@@ -379,21 +379,22 @@ class EverydayNavigationTest : ActivityInstrumentationTestCase2<MainActivity>(Ma
         val pool = runtime.tabPool
         until("Session ready") { main { runtime.isPersistedStateLoaded } }
         val original = main { pool.activeTabId }
+        val group = "Test-${SystemClock.uptimeMillis()}"
         val first = BrowserTabItem("group-first", TabPlane.HUMAN, "").apply { title = "Group first" }
         val second = BrowserTabItem("group-other", TabPlane.HUMAN, "").apply { title = "Other topic" }
         try {
             main {
                 pool.tabs.addAll(listOf(first, second))
                 pool.activeTabId = first.tabId
-                pool.assignGroup(listOf(first), "Travel")
+                pool.assignGroup(listOf(first), group)
             }
             click(main { pool.humanTabs.size.toString() })
-            click("Travel")
+            click(group)
             until("Only selected group") { label("管理分组") != null && label("Other topic") == null }
             click("管理分组")
-            enter("Notes")
+            enter("R$group")
             click("重命名")
-            until("Renamed") { main { first.groupName == "Notes" } }
+            until("Renamed") { main { first.groupName == "R$group" } }
             click("管理分组")
             click("解散分组，保留标签页")
             until("Dissolved") { main { first.groupName.isEmpty() } }
@@ -416,10 +417,24 @@ class EverydayNavigationTest : ActivityInstrumentationTestCase2<MainActivity>(Ma
             try {
                 until("Page ready") { main { tab.webView?.title == "Long article" && !tab.isLoading } }
                 click(main { pool.humanTabs.size.toString() })
-                until("Visible thumbnail") { label("Long article") != null && main { pool.preview(tab)?.width == 280 } }
+                // The WebView has the same title while the sheet slides in. Wait for the
+                // card's own close control and stable bounds before injecting a swipe.
                 val rect = android.graphics.Rect()
-                label("Long article")!!.getBoundsInScreen(rect)
-                val dx = main { activity.window.decorView.width } * 0.30f
+                val screenWidth = main { activity.window.decorView.width }
+                until("Active tab card settled with a preview") {
+                    if (main { pool.preview(tab)?.width } != 280) return@until false
+                    var card = label("关闭标签：Long article")?.parent ?: return@until false
+                    val next = android.graphics.Rect()
+                    while (true) {
+                        card.getBoundsInScreen(next)
+                        if (card.isClickable && next.width() > screenWidth / 4 && next.height() > next.width() / 2) break
+                        card = card.parent ?: return@until false
+                    }
+                    val settled = next == rect && !next.isEmpty
+                    rect.set(next)
+                    settled
+                }
+                val dx = screenWidth * 0.30f
                 val start = SystemClock.uptimeMillis()
                 val sign = if (rect.centerX() > dx * 1.6f) -1 else 1
                 for (step in 0..13) {
