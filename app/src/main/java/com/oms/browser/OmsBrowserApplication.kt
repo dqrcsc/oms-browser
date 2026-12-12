@@ -576,13 +576,17 @@ class BrowserRuntimeHub(private val appContext: Context) {
         return outFile
     }
 
+    // Preserve the order of UI edits when writing bookmarks to SQLite.
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val bookmarkWrites = Dispatchers.IO.limitedParallelism(1)
+
     fun addBookmark(url: String, title: String) {
         val clean = url.trim()
         if (clean.isEmpty()) return
         val entry = BookmarkEntry(clean, title.ifBlank { clean })
         bookmarks.removeAll { it.url == clean }
         bookmarks.add(0, entry)
-        scope.launch(Dispatchers.IO) {
+        scope.launch(bookmarkWrites) {
             runCatching { db.upsertBookmark(entry.url, entry.title, addedAtMs = entry.addedAtMs) }
         }
     }
@@ -597,7 +601,7 @@ class BrowserRuntimeHub(private val appContext: Context) {
         } else {
             BookmarkEntry(cleanUrl, cleanTitle).also { bookmarks.add(0, it) }
         }
-        scope.launch(Dispatchers.IO) {
+        scope.launch(bookmarkWrites) {
             runCatching { db.upsertBookmark(updated.url, updated.title, addedAtMs = updated.addedAtMs) }
         }
     }
@@ -606,7 +610,7 @@ class BrowserRuntimeHub(private val appContext: Context) {
         val clean = url.trim()
         if (clean.isEmpty()) return
         bookmarks.removeAll { it.url == clean }
-        scope.launch(Dispatchers.IO) {
+        scope.launch(bookmarkWrites) {
             runCatching { db.deleteBookmark(clean) }
         }
     }
