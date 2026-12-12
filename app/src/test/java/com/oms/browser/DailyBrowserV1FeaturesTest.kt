@@ -39,6 +39,33 @@ class DailyBrowserV1FeaturesTest {
     }
 
     @Test
+    fun readerSettingsAreBoundedAndPersistAcrossInstances() {
+        runtime.settings.updateReaderStyle(21, 200)
+        val reloaded = com.oms.browser.settings.BrowserSettingsStore(app)
+        assertEquals(21, reloaded.readerSize)
+        assertEquals(200, reloaded.readerSpacing)
+        reloaded.updateReaderStyle(99, 0)
+        assertEquals(26, reloaded.readerSize)
+        assertEquals(135, reloaded.readerSpacing)
+    }
+
+    @Test
+    fun readingDragRequiresDistanceAndReversingOrReachingTopRestoresDock() {
+        val tab = BrowserTabItem("a", TabPlane.HUMAN, "https://docs.test/")
+        tab.trackReadingDrag(24f, 36f)
+        tab.trackReadingDrag(-8f, 36f)
+        tab.trackReadingDrag(20f, 36f)
+        assertFalse(tab.dockCollapsed)
+        tab.trackReadingDrag(17f, 36f)
+        assertTrue(tab.dockCollapsed)
+        tab.trackReadingDrag(-40f, 36f)
+        assertFalse(tab.dockCollapsed)
+        tab.trackReadingDrag(40f, 36f)
+        tab.updateReadingProgress(0, 4000, 1000)
+        assertFalse(tab.dockCollapsed)
+    }
+
+    @Test
     fun activeAndRecentlyReadTabsSurviveTheSessionLimit() {
         val pool = runtime.tabPool
         val privateTab = BrowserTabItem("private", TabPlane.HUMAN, "https://private.example/", isIncognito = true)

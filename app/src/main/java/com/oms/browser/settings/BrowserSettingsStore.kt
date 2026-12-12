@@ -26,6 +26,17 @@ class BrowserSettingsStore(context: Context) {
     var defaultSearchEngine by mutableStateOf(loadEngine())
         private set
 
+    var readerSize by mutableIntStateOf(prefs.getInt("reader_size", 17).coerceIn(14, 26))
+        private set
+    var readerSpacing by mutableIntStateOf(prefs.getInt("reader_spacing", 170).coerceIn(135, 210))
+        private set
+
+    fun updateReaderStyle(size: Int, spacing: Int) {
+        readerSize = size.coerceIn(14, 26)
+        readerSpacing = spacing.coerceIn(135, 210)
+        prefs.edit().putInt("reader_size", readerSize).putInt("reader_spacing", readerSpacing).apply()
+    }
+
     var adBlockEnabled by mutableStateOf(prefs.getBoolean("ad_block_enabled", true))
         private set
 

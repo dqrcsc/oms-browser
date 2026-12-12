@@ -175,6 +175,8 @@ def check(device, origin):
     print(f"Reading position before restart: {offset} CSS pixels", flush=True)
     print("PASS warm Back returns to the list", flush=True)
 
+    if any(n.get("content-desc") == "显示工具栏" for n in scrolled.iter("node")):
+        device.tap("显示工具栏")
     count = next(n.get("text") for n in device.screen().iter("node") if n.get("text", "").isdigit())
     device.tap(count)
     device.tap("关闭标签：Reading C " + origin.rsplit(":", 1)[1])

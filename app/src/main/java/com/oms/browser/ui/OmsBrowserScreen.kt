@@ -65,7 +65,6 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableLongStateOf
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -82,6 +81,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -112,6 +115,7 @@ import com.oms.browser.pdf.PdfDocumentEngine
 import com.oms.browser.protocol.CapabilityLevel
 import com.oms.browser.protocol.ScopePolicy
 import com.oms.browser.proxy.RouteAction
+import com.oms.browser.settings.BrowserSettingsStore
 import com.oms.browser.tabs.BrowserTabItem
 import com.oms.browser.tabs.StoppedLoad
 import com.oms.browser.tabs.TabPlane
@@ -277,7 +281,10 @@ fun OmsBrowserScreen(
                 activeTab?.webView?.clearMatches()
                 showFindBar = false
             }
-            activeTab?.readerModeActive == true -> activeTab.readerModeActive = false
+            activeTab?.readerModeActive == true -> {
+                activeTab.showDock()
+                activeTab.readerModeActive = false
+            }
             activeTab != null && (activeTab.pdfState != null || activeTab.isPdfLoading) -> {
                 pool.exitPdfInTab(activeTab)
             }
@@ -891,13 +898,9 @@ fun OmsBrowserScreen(
                             )
                         }
                         activeTab.readerModeActive && activeTab.readerSnapshot != null -> {
-                            ReaderModeViewport(
-                                snapshot = activeTab.readerSnapshot!!,
-                                bilingualActive = activeTab.bilingualActive,
-                                bilingualTranslations = activeTab.bilingualTranslations,
-                                onToggleBilingual = { runtime.bilingualTranslator.toggleForTab(activeTab) },
-                                onExitReader = { activeTab.readerModeActive = false }
-                            )
+                            key(activeTab.documentId) {
+                                ReaderModeViewport(activeTab, runtime.settings, activeTab.readerSnapshot!!)
+                            }
                         }
                         activeTab.stoppedLoad == StoppedLoad.BEFORE_CONTENT -> {
                             Column(
@@ -1156,7 +1159,7 @@ fun OmsBrowserScreen(
                     !activeTab.isLoading &&
                     activeTab.aiSearchSummaryBadge != null &&
                     !activeTab.resultDigestDismissed &&
-                    activeTab.selectedText.isBlank() &&
+                    activeTab.selectedText.isBlank() && !activeTab.readerModeActive &&
                     !showFindBar
                 ) {
                     Row(
@@ -1210,7 +1213,7 @@ fun OmsBrowserScreen(
                 if (activeTab != null &&
                     activeTab.url.isNotBlank() &&
                     (activeTab.bilingualActive || activeTab.bilingualStatusText.isNotBlank()) &&
-                    activeTab.selectedText.isBlank() &&
+                    activeTab.selectedText.isBlank() && !activeTab.readerModeActive &&
                     !showFindBar
                 ) {
                     Row(
@@ -1314,7 +1317,7 @@ fun OmsBrowserScreen(
                 }
 
                 // Selection-Triggered AI Floating Bar vs Sleek Bottom Capsule Dock
-                if (activeTab != null && activeTab.selectedText.isNotBlank()) {
+                if (activeTab != null && activeTab.selectedText.isNotBlank() && !activeTab.readerModeActive) {
                     SelectionFloatingActionBar(
                         selectedLength = activeTab.selectedText.length,
                         onAskQingJian = {
@@ -1340,6 +1343,19 @@ fun OmsBrowserScreen(
                         },
                         onDismiss = { activeTab.selectedText = "" }
                     )
+                } else if (activeTab != null && activeTab.dockCollapsed && !showFindBar &&
+                    activeTab.url.isNotBlank() && activeTab.loadError == null && !activeTab.isLoading &&
+                    activeTab.pdfState == null && activeTab.stoppedLoad == null
+                ) {
+                    Box(Modifier.fillMaxWidth().height(26.dp).background(palette.barSurface)
+                        .clickable { activeTab.showDock() }.semantics { contentDescription = "显示工具栏" },
+                        contentAlignment = Alignment.Center) {
+                        Box(Modifier.width(40.dp).height(4.dp).background(palette.textTertiary, CircleShape))
+                    }
+                } else if (activeTab?.readerModeActive == true) {
+                    ReaderBar(runtime.settings, activeTab,
+                        onToggleBilingual = { runtime.bilingualTranslator.toggleForTab(activeTab) },
+                        onTabs = { showTabsSheet = true })
                 } else {
                     FloatingCapsuleBottomDock(
                         runtime = runtime,
@@ -2929,49 +2945,83 @@ private fun FindInPageBar(
 }
 
 @Composable
-private fun ReaderModeViewport(
-    snapshot: LReadSnapshot,
-    bilingualActive: Boolean = false,
-    bilingualTranslations: Map<String, String> = emptyMap(),
-    onToggleBilingual: () -> Unit = {},
-    onExitReader: () -> Unit
+private fun ReaderBar(
+    settings: BrowserSettingsStore,
+    tab: BrowserTabItem,
+    onToggleBilingual: () -> Unit,
+    onTabs: () -> Unit
 ) {
     val palette = BrowserTheme.colors
-    var fontScale by remember { mutableFloatStateOf(1.0f) }
+    var editing by remember(tab) { mutableStateOf(false) }
+    Column(Modifier.fillMaxWidth().background(palette.barSurface)) {
+        HorizontalDivider(color = palette.hairline)
+        if (editing) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("字号 ${settings.readerSize}", Modifier.weight(1f), color = palette.textPrimary)
+                TextButton(enabled = settings.readerSize > 14,
+                    onClick = { settings.updateReaderStyle(settings.readerSize - 1, settings.readerSpacing) }) { Text("减小") }
+                TextButton(enabled = settings.readerSize < 26,
+                    onClick = { settings.updateReaderStyle(settings.readerSize + 1, settings.readerSpacing) }) { Text("增大") }
+                TextButton(onClick = { settings.updateReaderStyle(17, 170) }) { Text("重置") }
+            }
+            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("行距", Modifier.weight(1f), color = palette.textPrimary)
+                for ((label, spacing) in listOf("紧凑" to 140, "标准" to 170, "宽松" to 200)) {
+                    TextButton(onClick = { settings.updateReaderStyle(settings.readerSize, spacing) },
+                        modifier = Modifier.background(if (spacing == settings.readerSpacing) palette.accentSoft else Color.Transparent, CircleShape)) {
+                        Text(label, color = if (spacing == settings.readerSpacing) palette.accent else palette.textSecondary)
+                    }
+                }
+            }
+        }
+        Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp), horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = { editing = !editing }) { Text(if (editing) "完成" else "排版") }
+            TextButton(onClick = onToggleBilingual) { Text(if (tab.bilingualActive) "原文" else "双语") }
+            TextButton(onClick = { tab.readerModeActive = false }) { Text("退出阅读") }
+            BrowserCircleIconButton(icon = BrowserIcons.Layers, contentDescription = "切换标签页", onClick = onTabs)
+        }
+    }
+}
+
+@Composable
+private fun ReaderModeViewport(tab: BrowserTabItem, settings: BrowserSettingsStore, snapshot: LReadSnapshot) {
+    val palette = BrowserTheme.colors
+    val fontScale = settings.readerSize / 15.5f
+    val spacing = settings.readerSpacing / 100f
+    val threshold = with(LocalDensity.current) { 36.dp.toPx() }
+    val scroll = remember(tab, threshold) {
+        object : NestedScrollConnection {
+            override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+                tab.trackReadingDrag(-consumed.y, threshold)
+                return Offset.Zero
+            }
+        }
+    }
+    val state = rememberLazyListState(tab.readerIndex, tab.readerOffset)
+    DisposableEffect(state) {
+        onDispose {
+            tab.readerIndex = state.firstVisibleItemIndex
+            tab.readerOffset = state.firstVisibleItemScrollOffset
+        }
+    }
     val tablesByAnchor = remember(snapshot) { snapshot.tables.associateBy { it.anchorId } }
+    val content = remember(snapshot) {
+        val heading = snapshot.blocks.firstOrNull()
+        if (heading?.tag == "h1" && heading.plainText.trim() == snapshot.title.trim()) snapshot.blocks.drop(1)
+        else snapshot.blocks
+    }
 
     LazyColumn(
+        state = state,
         modifier = Modifier
-            .fillMaxSize()
+            .fillMaxSize().nestedScroll(scroll)
             .background(palette.canvas)
             .padding(horizontal = 20.dp),
         contentPadding = PaddingValues(vertical = 18.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Icon(BrowserIcons.BookOpen, contentDescription = null, tint = palette.accent, modifier = Modifier.size(16.dp))
-                    Text("素笺清爽阅读", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = palette.accent)
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    BrowserSecondaryButton(
-                        label = if (bilingualActive) "原文" else "双语",
-                        icon = BrowserIcons.Translate,
-                        contentColor = if (bilingualActive) palette.accent else palette.textPrimary,
-                        height = 30.dp,
-                        onClick = onToggleBilingual
-                    )
-                    BrowserSecondaryButton(label = "A-", height = 30.dp, onClick = { fontScale = (fontScale - 0.1f).coerceAtLeast(0.85f) })
-                    BrowserSecondaryButton(label = "A+", height = 30.dp, onClick = { fontScale = (fontScale + 0.1f).coerceAtMost(1.4f) })
-                    BrowserSecondaryButton(label = "退出阅读", height = 30.dp, onClick = onExitReader)
-                }
-            }
-            Spacer(Modifier.height(10.dp))
             Text(
                 snapshot.title,
                 fontSize = (21 * fontScale).sp,
@@ -2985,7 +3035,7 @@ private fun ReaderModeViewport(
             }
             HorizontalDivider(modifier = Modifier.padding(top = 12.dp), color = palette.hairline)
         }
-        items(snapshot.blocks, key = { it.anchorId }) { blk ->
+        items(content, key = { it.anchorId }) { blk ->
             val tbl = tablesByAnchor[blk.anchorId]
             if (tbl != null) {
                 BrowserSurfaceCard(containerColor = palette.subtleSurface) {
@@ -2994,7 +3044,7 @@ private fun ReaderModeViewport(
                             Text(tbl.caption, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = palette.textPrimary)
                             Spacer(Modifier.height(4.dp))
                         }
-                        Text(tbl.toMarkdownTable(), fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = palette.textPrimary)
+                        Text(tbl.toMarkdownTable(), fontFamily = FontFamily.Monospace, fontSize = (12 * fontScale).sp, lineHeight = (12 * fontScale * spacing).sp, color = palette.textPrimary)
                     }
                 }
             } else {
@@ -3004,12 +3054,12 @@ private fun ReaderModeViewport(
                     "h3" -> 16f
                     else -> 15.5f
                 } * fontScale
-                val translated = if (bilingualActive) bilingualTranslations[blk.anchorId] else null
+                val translated = if (tab.bilingualActive) tab.bilingualTranslations[blk.anchorId] else null
                 Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                     Text(
                         text = blk.plainText,
                         fontSize = baseSp.sp,
-                        lineHeight = (baseSp * 1.68f).sp,
+                        lineHeight = (baseSp * spacing).sp,
                         fontWeight = if (blk.tag.startsWith("h")) FontWeight.SemiBold else FontWeight.Normal,
                         fontFamily = if (blk.tag == "pre") FontFamily.Monospace else FontFamily.Default,
                         color = palette.textPrimary
@@ -3025,13 +3075,13 @@ private fun ReaderModeViewport(
                                     .width(2.5.dp)
                                     .height(18.dp)
                                     .padding(top = 3.dp)
-                                    .background(Color(0xFF0F766E), RoundedCornerShape(2.dp))
+                                    .background(palette.accent, RoundedCornerShape(2.dp))
                             )
                             Spacer(Modifier.width(8.dp))
                             Text(
                                 text = translated,
                                 fontSize = (baseSp * 0.94f).sp,
-                                lineHeight = (baseSp * 1.6f).sp,
+                                lineHeight = (baseSp * spacing * 0.94f).sp,
                                 color = palette.textSecondary
                             )
                         }

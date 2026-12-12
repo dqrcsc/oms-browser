@@ -141,6 +141,10 @@ class EverydayNavigationTest : ActivityInstrumentationTestCase2<MainActivity>(Ma
             val body = if (delayed) {
                 val content = org.json.JSONObject.quote("""{"directUrl":"$origin/late-result"}""")
                 """{"choices":[{"message":{"content":$content}}]}"""
+            } else if (request.startsWith("GET /reading ")) {
+                val paragraphs = (1..60).joinToString("") { "<p>Section $it. A quiet morning by the river with tall trees lining the edge of the path.</p>" }
+                """<meta name="viewport" content="width=device-width"><title>Long article</title>
+                    <article><h1>Long article</h1>$paragraphs</article>"""
             } else if (request.startsWith("GET /linked-image ")) {
                 """<meta name="viewport" content="width=device-width"><title>Cover</title>
                     <body style="margin:0"><a href="/story"><img src="/cover.svg" style="width:100vw;height:100vh"></a></body>"""
@@ -368,6 +372,40 @@ class EverydayNavigationTest : ActivityInstrumentationTestCase2<MainActivity>(Ma
                 pool.tabs.removeAll(tabs.toSet())
                 pool.activeTabId = original
             }
+        }
+    }
+
+    fun testReaderStyleAndExitKeepOriginalPage() {
+        val hub = runtime
+        val pool = hub.tabPool
+        until("Session ready") { main { hub.isPersistedStateLoaded } }
+        val original = main { hub.settings.readerSize to hub.settings.readerSpacing }
+        Pages().use { pages ->
+            val tab = main { pool.openHumanTab(pages.origin + "/reading") }
+            try {
+                until("Article ready") { main { !tab.isLoading && tab.webView?.title == "Long article" } }
+                main {
+                    tab.webView!!.scrollTo(0, 500)
+                    hub.settings.updateReaderStyle(17, 170)
+                }
+                until("Scroll offset") { main { tab.webView!!.scrollY == 500 } }
+                val document = main { tab.documentId }
+                click("更多功能与主题")
+                click("清爽阅读")
+                click("排版")
+                click("增大")
+                click("宽松")
+                until("Reading style applied") { main { hub.settings.readerSize == 18 && hub.settings.readerSpacing == 200 } }
+                click("完成")
+                click("退出阅读")
+                until("Webpage restored") { main {
+                    !tab.readerModeActive && tab.webView?.isAttachedToWindow == true && tab.webView?.scrollY == 500
+                } }
+                assertEquals(document, main { tab.documentId })
+            } finally { main {
+                hub.settings.updateReaderStyle(original.first, original.second)
+                pool.closeTab(tab.tabId)
+            } }
         }
     }
 

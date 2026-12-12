@@ -127,6 +127,8 @@ class TouchUnimpededWebView(context: Context) : WebView(context) {
     internal fun verticalScrollLimit(): Int = (computeVerticalScrollRange() - height).coerceAtLeast(0)
 
     var onTouchDown: (() -> Unit)? = null
+    var onVerticalDrag: ((Float) -> Unit)? = null
+    private var lastTouchY = 0f
     internal var skipEmptyRestoreFrame = false
 
     override fun onDraw(canvas: Canvas) {
@@ -142,7 +144,13 @@ class TouchUnimpededWebView(context: Context) : WebView(context) {
     }
 
     override fun dispatchTouchEvent(ev: MotionEvent?): Boolean {
-        if (ev?.actionMasked == MotionEvent.ACTION_DOWN) onTouchDown?.invoke()
+        if (ev != null) {
+            if (ev.actionMasked == MotionEvent.ACTION_DOWN) onTouchDown?.invoke()
+            if (ev.actionMasked == MotionEvent.ACTION_MOVE && ev.pointerCount == 1) {
+                onVerticalDrag?.invoke(lastTouchY - ev.y)
+            }
+            lastTouchY = ev.y
+        }
         when (ev?.actionMasked) {
             MotionEvent.ACTION_DOWN,
             MotionEvent.ACTION_MOVE,
@@ -178,6 +186,8 @@ class BrowserTabItem(
     var desktopMode by mutableStateOf(false)
     var selectedText by mutableStateOf("")
     var selectedBlockAnchor by mutableStateOf("")
+    internal var readerIndex = 0
+    internal var readerOffset = 0
     var readerSnapshot by mutableStateOf<LReadSnapshot?>(null)
     private var currentPdf by mutableStateOf<PdfTabState?>(null)
     var pdfState: PdfTabState?
@@ -197,9 +207,28 @@ class BrowserTabItem(
     var resultDigestDismissed by mutableStateOf(false)
     var lastScrollY: Int = 0
     internal var readingPercent by mutableIntStateOf(0)
+    internal var dockCollapsed by mutableStateOf(false)
+    private var dragged = 0f
+
+    internal fun trackReadingDrag(delta: Float, threshold: Float) {
+        if (delta == 0f) return
+        if (delta * dragged < 0f) dragged = 0f
+        dragged += delta
+        if (kotlin.math.abs(dragged) >= threshold) {
+            dockCollapsed = dragged > 0
+            dragged = 0f
+        }
+    }
+
+    internal fun showDock() {
+        dockCollapsed = false
+        dragged = 0f
+    }
+
     internal var canJumpToTop by mutableStateOf(false)
 
     internal fun updateReadingProgress(y: Int, limit: Int, viewport: Int) {
+        if (y <= 0) showDock()
         val longPage = viewport > 0 && limit / viewport >= 2
         readingPercent = if (longPage) (y.toLong() * 100 / limit).coerceIn(0, 100).toInt() else 0
         canJumpToTop = longPage && y >= viewport
@@ -258,6 +287,7 @@ class BrowserTabPool(
             selectedTabId = value
             tabs.firstOrNull { it.tabId == value }?.let {
                 lastSelectionTime = maxOf(System.currentTimeMillis(), lastSelectionTime + 1)
+                it.showDock()
                 it.lastSelectedAt = lastSelectionTime
             }
         }
@@ -631,6 +661,7 @@ class BrowserTabPool(
     }
 
     fun goBackOrHome(tab: BrowserTabItem): Boolean {
+        tab.showDock()
         val view = tab.webView
         if (view?.canGoBack() == true) {
             view.goBack()
@@ -1303,6 +1334,7 @@ class BrowserTabPool(
     }
 
     suspend fun toggleReaderMode(tab: BrowserTabItem) {
+        tab.showDock()
         if (tab.readerModeActive) {
             tab.readerModeActive = false
             return
@@ -1311,6 +1343,8 @@ class BrowserTabPool(
         val snap = captureLReadSnapshotFromTab(tab)
         if (tab !== activeTab || tab.documentId != document) return
         if (snap != null && snap.blocks.isNotEmpty()) {
+            tab.readerIndex = 0
+            tab.readerOffset = 0
             tab.readerSnapshot = snap
             tab.readerModeActive = true
         } else {
@@ -1510,6 +1544,14 @@ class BrowserTabPool(
                 touchSequence++
                 tab.pendingRestoreScrollY = 0
             }
+            val threshold = resources.displayMetrics.density * 36f
+            onVerticalDrag = { delta ->
+                if (tab === activeTab && tab.plane == TabPlane.HUMAN && !tab.isLoading &&
+                    tab.selectedText.isBlank() && verticalScrollLimit() > height
+                ) {
+                    if (delta < 0 || scrollY > threshold) tab.trackReadingDrag(delta, threshold)
+                }
+            }
             // Profile binding must happen before the WebView is used for anything else.
             val cm = if (tab.isIncognito) {
                 try {
@@ -1699,6 +1741,8 @@ class BrowserTabPool(
                     tab.loadError = null
                     tab.progress = 0
                     tab.isLoading = true
+                    tab.readerModeActive = false
+                    tab.readerSnapshot = null
                     tab.updateReadingProgress(0, 0, 0)
                     tab.selectedText = ""
                     tab.maxScrollDeltaPx = 0
@@ -1722,6 +1766,9 @@ class BrowserTabPool(
                         url.substringBefore('#') != tab.url.substringBefore('#')
                     ) {
                         runtime.youtubeSubtitles.stopFor(tab.tabId)
+                        tab.showDock()
+                        tab.readerModeActive = false
+                        tab.readerSnapshot = null
                         tab.url = url
                         tab.documentId = java.util.UUID.randomUUID().toString()
                         tab.selectedText = ""
