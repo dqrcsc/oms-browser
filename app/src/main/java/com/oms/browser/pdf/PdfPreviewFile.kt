@@ -26,27 +26,19 @@ sealed class PdfPreviewFile : Closeable {
         @Synchronized
         override fun close() = backing.close()
 
-        fun saveCopy(destination: File) {
+        fun writeTo(output: java.io.OutputStream) {
             openForRead().use { source ->
-                if (!destination.createNewFile()) throw IOException("同名文件已存在")
-                try {
-                    destination.outputStream().use { output ->
-                        val buffer = ByteArray(64 * 1024)
-                        var offset = 0L
-                        while (true) {
-                            val count = try {
-                                Os.pread(source.fileDescriptor, buffer, 0, buffer.size, offset)
-                            } catch (err: ErrnoException) {
-                                throw IOException("无法读取 PDF 预览", err)
-                            }
-                            if (count == 0) break
-                            output.write(buffer, 0, count)
-                            offset += count
-                        }
+                val buffer = ByteArray(64 * 1024)
+                var offset = 0L
+                while (true) {
+                    val count = try {
+                        Os.pread(source.fileDescriptor, buffer, 0, buffer.size, offset)
+                    } catch (err: ErrnoException) {
+                        throw IOException("无法读取 PDF 预览", err)
                     }
-                } catch (error: Throwable) {
-                    destination.delete()
-                    throw error
+                    if (count == 0) break
+                    output.write(buffer, 0, count)
+                    offset += count
                 }
             }
         }

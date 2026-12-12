@@ -144,6 +144,72 @@ class DailyBrowserV1FeaturesTest {
     }
 
     @Test
+    fun reopenSpecificClosedPageOnceAndForgetClosedPagesWhenClearingHistory() {
+        val pool = runtime.tabPool
+        for (offset in listOf(900, 1800)) {
+            val tab = pool.openHumanTab("https://docs.example.com/guide")
+            tab.lastScrollY = offset
+            pool.closeTab(tab.tabId)
+        }
+        val older = pool.recentlyClosedTabs.last()
+        val newer = pool.lastUndoableClosedTab
+        assertEquals(900, pool.reopenClosedTab(older)?.pendingRestoreScrollY)
+        assertNull(pool.reopenClosedTab(older))
+        assertEquals(newer, pool.lastUndoableClosedTab)
+        runtime.clearHistory()
+        assertTrue(pool.recentlyClosedTabs.isEmpty())
+        assertNull(pool.lastUndoableClosedTab)
+        assertNull(pool.undoCloseLastTab())
+    }
+
+    @Test
+    fun groupCloseTargetsOnlyConfirmedTabsAndLeavesActivePageFirstForUndo() {
+        val pool = runtime.tabPool
+        val first = pool.openHumanTab("https://first.example.test")
+        val second = pool.openHumanTab("https://second.example.test", switchToTab = false)
+        val privateTab = BrowserTabItem("private", TabPlane.HUMAN, "https://private.example.test", isIncognito = true)
+        val agent = BrowserTabItem("agent", TabPlane.AGENT, "https://agent.example.test")
+        pool.tabs.addAll(listOf(privateTab, agent))
+        val confirmed = pool.tabs.toList()
+        val incoming = pool.openHumanTab("", switchToTab = false)
+        pool.closeConfirmedGroup(confirmed, incognito = false)
+        assertEquals(listOf(privateTab, agent, incoming), pool.tabs.toList())
+        assertEquals(incoming.tabId, pool.activeTabId)
+        assertEquals(listOf(first.url, second.url), pool.recentlyClosedTabs.map { it.url })
+        pool.closeConfirmedGroup(confirmed, incognito = true)
+        assertEquals(listOf(agent, incoming), pool.tabs.toList())
+        assertEquals(2, pool.recentlyClosedTabs.size)
+    }
+
+    @Test
+    fun swipingStaysWithinTheCurrentPrivacyGroup() {
+        val pool = runtime.tabPool
+        val a = pool.openHumanTab("")
+        val privateTab = BrowserTabItem("private", TabPlane.HUMAN, "", isIncognito = true)
+        pool.tabs.add(privateTab)
+        val b = pool.openHumanTab("", switchToTab = false)
+        assertEquals(b, pool.switchAdjacentHumanTab(1))
+        assertEquals(a, pool.switchAdjacentHumanTab(-1))
+        pool.activeTabId = privateTab.tabId
+        assertEquals(privateTab, pool.switchAdjacentHumanTab(1))
+    }
+
+    @Test
+    fun readingProgressUsesScrollableDistanceAndStaysOffShortPages() {
+        val tab = BrowserTabItem("read", TabPlane.HUMAN, "")
+        tab.updateReadingProgress(600, 1200, 600)
+        assertEquals(50, tab.readingPercent)
+        assertTrue(tab.canJumpToTop)
+        tab.updateReadingProgress(3000, 2600, 600)
+        assertEquals(100, tab.readingPercent)
+        tab.updateReadingProgress(400, 800, 600)
+        assertEquals(0, tab.readingPercent)
+        assertFalse(tab.canJumpToTop)
+        tab.updateReadingProgress(0, 0, 0)
+        assertFalse(tab.canJumpToTop)
+    }
+
+    @Test
     fun closingActiveTabSelectsLastReadNormalTab() {
         val pool = runtime.tabPool
         val first = pool.openHumanTab("")

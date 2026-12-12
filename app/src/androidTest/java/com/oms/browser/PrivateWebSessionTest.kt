@@ -3,6 +3,7 @@ package com.oms.browser
 import android.test.ActivityInstrumentationTestCase2
 import android.webkit.WebView
 import androidx.webkit.WebViewFeature
+import com.oms.browser.settings.SitePermission
 import com.oms.browser.tabs.BrowserTabItem
 import kotlinx.coroutines.*
 import java.net.InetAddress
@@ -82,9 +83,13 @@ class PrivateWebSessionTest : ActivityInstrumentationTestCase2<MainActivity>(Mai
                     assertTrue(second.isIncognito)
                     assertEquals("\"$account=B\"", account(ready(second)))
                     assertEquals("\"B\"", script(ready(second), "localStorage.getItem('$account')"))
+                    runtime.settings.sitePermissions(true).setAllowed(origin, SitePermission.FILE_PICKER, false)
                     pool.closeTab(first.tabId)
+                    assertFalse(runtime.settings.sitePermissions(true).allows(origin, SitePermission.FILE_PICKER))
+                    assertTrue(runtime.settings.sitePermissions(false).allows(origin, SitePermission.FILE_PICKER))
                     assertEquals("\"$account=B\"", account(ready(second)))
                     pool.closeTab(second.tabId)
+                    assertTrue(runtime.settings.sitePermissions(true).allows(origin, SitePermission.FILE_PICKER))
                     val fresh = requireNotNull(pool.openPrivateTab(origin)).also(tabs::add)
                     assertEquals("\"\"", account(ready(fresh)))
                     assertEquals("null", script(ready(fresh), "localStorage.getItem('$account')"))

@@ -727,7 +727,8 @@ class BrowserStrictProxyGateway(
         sessionCookies: ((String) -> String?)? = null,
         /** Remote (desktop-initiated) downloads must stay on the public internet at every hop. */
         denyPrivateNetwork: Boolean = false,
-        hostResolver: PublicDownloadTargetGuard.HostResolver = PublicDownloadTargetGuard.systemResolver
+        hostResolver: PublicDownloadTargetGuard.HostResolver = PublicDownloadTargetGuard.systemResolver,
+        onProgress: ((received: Int, expected: Long) -> Unit)? = null
     ): ControlledDownloadResult {
         var currentUrl = initialUrl.trim()
         val hops = ArrayList<RouteDecision>()
@@ -771,6 +772,8 @@ class BrowserStrictProxyGateway(
                 if (!resp.isSuccessful) {
                     throw DownloadHttpException(resp.code)
                 }
+                val expected = resp.body?.contentLength() ?: -1L
+                var lastReported = 0
                 val bodyStream = resp.body?.byteStream() ?: ByteArray(0).inputStream()
                 val out = ByteArrayOutputStream()
                 val buf = ByteArray(16384)
@@ -783,7 +786,12 @@ class BrowserStrictProxyGateway(
                         throw IOException("Download exceeds maximum allowed size ($maxBytes bytes)")
                     }
                     out.write(buf, 0, r)
+                    if (lastReported == 0 || total - lastReported >= 256 * 1024) {
+                        onProgress?.invoke(total, expected)
+                        lastReported = total
+                    }
                 }
+                if (total != lastReported) onProgress?.invoke(total, expected)
                 return ControlledDownloadResult(
                     finalUrl = currentUrl,
                     statusCode = resp.code,

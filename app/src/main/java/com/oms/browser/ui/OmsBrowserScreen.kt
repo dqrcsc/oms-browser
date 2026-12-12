@@ -180,7 +180,7 @@ fun OmsBrowserScreen(
     var showTabComparison by remember { mutableStateOf(false) }
     var showTabsSheet by remember { mutableStateOf(false) }
     var showQuickMenuSheet by remember { mutableStateOf(false) }
-    var showSettingsSheet by remember { mutableStateOf(false) }
+    var settingsSection by remember { mutableStateOf<SettingsSection?>(null) }
     var showBookmarksHistorySheet by remember { mutableStateOf(false) }
     var showDownloadsSheet by remember { mutableStateOf(false) }
     var showDiagnosticsLabSheet by remember { mutableStateOf(false) }
@@ -819,7 +819,7 @@ fun OmsBrowserScreen(
                                 },
                                 onStartVoiceSearch = openVoiceSearchWithEngine,
                                 onRequestSetDefaultBrowser = onRequestSetDefaultBrowser,
-                                onOpenSettings = { showSettingsSheet = true },
+                                onOpenSettings = { settingsSection = SettingsSection.BROWSING },
                                 onOpenProxyHub = {
                                     proxySheetInitialTab = 1
                                     showProxySheet = true
@@ -938,6 +938,9 @@ fun OmsBrowserScreen(
                                     }
                                 }
                             )
+                            if (activeTab.plane == TabPlane.HUMAN && !activeTab.isLoading && activeTab.selectedText.isBlank()) {
+                                ReadingPositionControls(activeTab, Modifier.align(Alignment.BottomEnd))
+                            }
                         }
                     }
                 }
@@ -1234,7 +1237,7 @@ fun OmsBrowserScreen(
                 }
 
                 // Compact floating Undo Close Tab bar (auto-dismisses in 5s)
-                pool.lastUndoableClosedTab?.let { closed ->
+                pool.lastUndoableClosedTab?.takeUnless { activeTab?.isIncognito == true }?.let { closed ->
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1323,7 +1326,7 @@ fun OmsBrowserScreen(
                             } else if (activeTab != null) pool.goBackOrHome(activeTab)
                         },
                         onTapShield = {
-                            proxySheetInitialTab = if (runtime.proxyNodeCount == 0) 1 else 0
+                            proxySheetInitialTab = 0
                             showProxySheet = true
                         },
                         onTapOmnibar = {
@@ -1349,8 +1352,12 @@ fun OmsBrowserScreen(
                         },
                         onOpenTabs = { showTabsSheet = true },
                         onLongPressTabsNewTab = {
-                            pool.openHumanTab("", switchToTab = true)
-                            BrowserFeedbackController.show("已新建标签页")
+                            if (activeTab?.isIncognito == true) {
+                                if (pool.openPrivateTab("") != null) BrowserFeedbackController.show("已新建无痕标签页")
+                            } else {
+                                pool.openHumanTab("")
+                                BrowserFeedbackController.show("已新建标签页")
+                            }
                         },
                         onOpenQuickMenu = { showQuickMenuSheet = true }
                     )
@@ -1370,6 +1377,17 @@ fun OmsBrowserScreen(
                 initialEngine = omnibarInitialEngine,
                 isRoutingAi = pendingSearch != null,
                 onEdit = ::cancelSearch,
+                onSwitchTab = { suggestion ->
+                    val target = pool.humanTabs.firstOrNull {
+                        it.tabId == suggestion.tabId && it.url == suggestion.url &&
+                            it.isIncognito == (activeTab?.isIncognito == true)
+                    }
+                    if (target != null) {
+                        dismissOmnibar()
+                        pool.activeTabId = target.tabId
+                        runtime.persistTabsState()
+                    }
+                },
                 onSwitchToVoice = { chosenEngine ->
                     dismissOmnibar()
                     openVoiceSearchWithEngine(chosenEngine)
@@ -1482,7 +1500,7 @@ fun OmsBrowserScreen(
                     }
                     ContextMenuActionRow(BrowserIcons.Download, "安全保存图片（严格遵循按站代理）") {
                         activeTab.longPressTarget = null
-                        pool.downloadUrlControlled(img)
+                        pool.downloadUrlControlled(img, activeTab)
                     }
                 }
                 Spacer(Modifier.height(12.dp))
@@ -1503,7 +1521,7 @@ fun OmsBrowserScreen(
                 pageUrl = visionPageUrl,
                 onOpenSettings = {
                     visionImageUrl = null
-                    showSettingsSheet = true
+                    settingsSection = SettingsSection.AI
                 },
                 onDismiss = { visionImageUrl = null }
             )
@@ -1541,7 +1559,7 @@ fun OmsBrowserScreen(
                     proxySheetInitialTab = if (runtime.proxyNodeCount == 0) 1 else 0
                     showProxySheet = true
                 },
-                onOpenSettings = { showSettingsSheet = true },
+                onOpenSettings = { settingsSection = SettingsSection.BROWSING },
                 onRequestSetDefaultBrowser = onRequestSetDefaultBrowser,
                 onOpenDiagnosticsLab = { showDiagnosticsLabSheet = true },
                 onDismiss = { showQuickMenuSheet = false }
@@ -1549,13 +1567,14 @@ fun OmsBrowserScreen(
         }
     }
 
-    if (showSettingsSheet) {
+    settingsSection?.let { initialSection ->
         ModalBottomSheet(
-            onDismissRequest = { showSettingsSheet = false },
+            onDismissRequest = { settingsSection = null },
             containerColor = palette.sheetSurface,
             contentColor = palette.textPrimary
         ) {
             BrowserSettingsSheet(
+                initialSection = initialSection,
                 runtime = runtime,
                 onRequestSetDefaultBrowser = onRequestSetDefaultBrowser,
                 onOpenProxyHub = {
@@ -1563,7 +1582,7 @@ fun OmsBrowserScreen(
                     showProxySheet = true
                 },
                 onOpenDiagnosticsLab = { showDiagnosticsLabSheet = true },
-                onDismiss = { showSettingsSheet = false }
+                onDismiss = { settingsSection = null }
             )
         }
     }
@@ -1616,7 +1635,7 @@ fun OmsBrowserScreen(
                 onOpenSettings = {
                     showCompanionSheet = false
                     companionAutoStart = false
-                    showSettingsSheet = true
+                    settingsSection = SettingsSection.AI
                 },
                 onDismiss = {
                     showCompanionSheet = false
@@ -1711,9 +1730,9 @@ private fun StartHomeScreen(
     val palette = BrowserTheme.colors
     val proxyVer = runtime.proxyStateVersion
     val nodeCount = remember(proxyVer) { runtime.proxyNodeCount }
+    val privateMode = runtime.tabPool.activeTab?.isIncognito == true
     val proxyDesc = remember(proxyVer) { runtime.router.describeSelection() }
     val otaState = runtime.otaManager.uiState
-    val isAiConfigured = remember(runtime.ambientVault.pendingCount) { runtime.aiClient.loadConfig().isLiveModelConfigured }
 
     Column(
         modifier = Modifier
@@ -1750,14 +1769,14 @@ private fun StartHomeScreen(
                 }
                 Column {
                     Text(
-                        "青简浏览器",
+                        if (privateMode) "无痕浏览" else "青简浏览器",
                         fontSize = 21.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = palette.textPrimary,
                         letterSpacing = (-0.3).sp
                     )
                     Text(
-                        "素笺静读 · 按站分流 · 语音直搜",
+                        if (privateMode) "关闭所有无痕页后结束会话" else "素笺静读 · 按站分流 · 语音直搜",
                         fontSize = 11.5.sp,
                         color = palette.textTertiary
                     )
@@ -1767,12 +1786,11 @@ private fun StartHomeScreen(
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 BrowserCircleIconButton(
                     icon = BrowserIcons.Settings,
-                    contentDescription = "浏览器设置与 Gemini 配置",
+                    contentDescription = "浏览器设置",
                     size = 36.dp,
                     iconSize = 18.dp,
                     containerColor = palette.subtleSurface,
                     borderColor = palette.hairline,
-                    badgeColor = if (!isAiConfigured) palette.warning else null,
                     onClick = onOpenSettings
                 )
                 BrowserCircleIconButton(
@@ -2253,7 +2271,7 @@ private fun StartHomeScreen(
         }
 
         // Recent History Chips (Clean editorial list when history exists)
-        if (runtime.history.isNotEmpty()) {
+        if (!privateMode && runtime.history.isNotEmpty()) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("最近访问", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.textSecondary)
                 runtime.history.take(4).forEach { item ->
@@ -2541,6 +2559,53 @@ private fun FloatingCapsuleBottomDock(
     }
 }
 
+@Composable
+private fun ReadingPositionControls(tab: BrowserTabItem, modifier: Modifier) {
+    val palette = BrowserTheme.colors
+    val progress = tab.readingPercent
+    var returnY by remember(tab, tab.documentId, tab.url) { mutableIntStateOf(0) }
+    var visible by remember(tab, tab.documentId) { mutableStateOf(false) }
+    LaunchedEffect(tab, tab.documentId, progress, tab.canJumpToTop, returnY) {
+        if (returnY > 0) {
+            if (progress == 0) delay(8_000)
+            returnY = 0
+        } else {
+            visible = tab.canJumpToTop
+            if (visible) {
+                delay(4_000)
+                visible = false
+            }
+        }
+    }
+    if (progress > 0) {
+        Box(modifier.fillMaxWidth().height(2.dp)) {
+            Box(Modifier.fillMaxWidth(progress / 100f).height(2.dp).background(palette.accent))
+        }
+    }
+    if (visible || returnY > 0) {
+        val returning = returnY > 0
+        Row(
+            modifier = modifier.padding(12.dp).shadow(3.dp, CircleShape)
+                .background(palette.pillSurface, CircleShape)
+                .clickable {
+                    val view = tab.webView ?: return@clickable
+                    tab.pendingRestoreScrollY = 0
+                    val target = if (returning) returnY.coerceAtMost(view.verticalScrollLimit()) else 0
+                    returnY = if (returning) 0 else view.scrollY
+                    view.scrollTo(view.scrollX, target)
+                }.height(44.dp).padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Icon(
+                if (returning) BrowserIcons.ArrowDown else BrowserIcons.ArrowUp,
+                if (returning) null else "回到顶部", tint = palette.accent, modifier = Modifier.size(16.dp)
+            )
+            Text(if (returning) "回到刚才位置" else "$progress%", color = palette.textPrimary, fontSize = 12.sp)
+        }
+    }
+}
+
 /**
  * Focused Full-Screen Omnibar Input Overlay (Auto-select, 1-tap Clear, Clipboard Paste-and-Go)
  */
@@ -2551,6 +2616,7 @@ private fun FocusedOmnibarOverlay(
     initialEngine: SearchEngineTarget = SearchEngineTarget.AUTO_AI,
     isRoutingAi: Boolean,
     onEdit: () -> Unit,
+    onSwitchTab: (AddressSuggestion) -> Unit,
     onSwitchToVoice: (SearchEngineTarget) -> Unit,
     onSubmit: (String, SearchEngineTarget) -> Unit,
     onDismiss: () -> Unit
@@ -2573,7 +2639,9 @@ private fun FocusedOmnibarOverlay(
             )
         )
     }
-    val clipboardPreview = remember {
+    val currentTab = runtime.tabPool.activeTab
+    val clipboardPreview = remember(currentTab) {
+        if (currentTab?.isIncognito == true || currentTab?.plane == TabPlane.AGENT) return@remember null
         val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         cm?.primaryClip?.getItemAt(0)?.coerceToText(ctx)?.toString()?.trim()?.takeIf { it.isNotEmpty() && it.length < 240 }
     }
@@ -2740,7 +2808,7 @@ private fun FocusedOmnibarOverlay(
             }
         }
 
-        if (!clipboardPreview.isNullOrBlank() && clipboardPreview != initialUrl) {
+        if (!isRoutingAi && (tfv.text.isBlank() || tfv.text == seedText) && !clipboardPreview.isNullOrBlank() && clipboardPreview != initialUrl) {
             BrowserSurfaceCard(
                 cornerRadius = 14.dp,
                 containerColor = palette.accentSoft,
@@ -2764,20 +2832,47 @@ private fun FocusedOmnibarOverlay(
             }
         }
 
-        val query = tfv.text.trim().lowercase()
-        val matchedHistory = remember(query, runtime.history.size) {
-            if (query.isEmpty()) runtime.history.take(6)
-            else runtime.history.filter { it.title.lowercase().contains(query) || it.url.lowercase().contains(query) }.take(6)
+        val suggestions by remember(currentTab, initialEngine) {
+            derivedStateOf {
+                addressSuggestions(tfv.text, currentTab, runtime.tabPool.tabs, runtime.bookmarks, runtime.quickSites, runtime.history)
+            }
         }
-        LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.weight(1f)) {
-            items(matchedHistory, key = { it.url }) { h ->
-                BrowserSurfaceCard(
-                    cornerRadius = 13.dp,
-                    contentPadding = PaddingValues(horizontal = 13.dp, vertical = 9.dp),
-                    onClick = { submit(h.url, SearchEngineTarget.AUTO_AI) }
-                ) {
-                    Text(h.title, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(h.url, fontSize = 11.5.sp, color = palette.textTertiary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (!isRoutingAi) {
+            LazyColumn(modifier = Modifier.weight(1f)) {
+                items(suggestions, key = { it.url }) { item ->
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth().clickable {
+                            if (item.tabId != null) {
+                                keyboard?.hide()
+                                onSwitchTab(item)
+                            } else submit(item.url, SearchEngineTarget.AUTO_AI)
+                        }.padding(vertical = 6.dp)
+                    ) {
+                        val icon = when (item.source) {
+                            AddressSource.OPEN -> BrowserIcons.Layers
+                            AddressSource.BOOKMARK -> BrowserIcons.Bookmark
+                            AddressSource.QUICK_SITE -> BrowserIcons.Globe
+                            AddressSource.HISTORY -> BrowserIcons.History
+                        }
+                        Icon(icon, null, tint = palette.textSecondary, modifier = Modifier.size(18.dp))
+                        Column(Modifier.weight(1f).padding(horizontal = 10.dp)) {
+                            Text(item.title, fontSize = 14.sp, color = palette.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(item.url, fontSize = 12.sp, color = palette.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        Text(item.source.label, fontSize = 12.sp, color = palette.accent)
+                        BrowserCircleIconButton(
+                            icon = BrowserIcons.ArrowUp,
+                            contentDescription = "填入地址：${item.title}",
+                            size = 44.dp,
+                            onClick = {
+                                onEdit()
+                                tfv = TextFieldValue(item.url, selection = TextRange(item.url.length))
+                                focusRequester.requestFocus()
+                                keyboard?.show()
+                            }
+                        )
+                    }
                 }
             }
         }

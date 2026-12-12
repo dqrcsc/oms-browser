@@ -34,6 +34,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import com.oms.browser.settings.SitePermission
 import com.oms.browser.system.WebFilePicker
 import com.oms.browser.BrowserRuntimeHub
 import com.oms.browser.ai.AiSearchRouter
@@ -106,6 +107,8 @@ data class ClosedTabMemento(
 )
 
 class TouchUnimpededWebView(context: Context) : WebView(context) {
+    internal fun verticalScrollLimit(): Int = (computeVerticalScrollRange() - height).coerceAtLeast(0)
+
     var onTouchDown: (() -> Unit)? = null
     internal var skipEmptyRestoreFrame = false
 
@@ -174,6 +177,15 @@ class BrowserTabItem(
     var aiSearchSummaryBadge by mutableStateOf<String?>(null)
     var resultDigestDismissed by mutableStateOf(false)
     var lastScrollY: Int = 0
+    internal var readingPercent by mutableIntStateOf(0)
+    internal var canJumpToTop by mutableStateOf(false)
+
+    internal fun updateReadingProgress(y: Int, limit: Int, viewport: Int) {
+        val longPage = viewport > 0 && limit / viewport >= 2
+        readingPercent = if (longPage) (y.toLong() * 100 / limit).coerceIn(0, 100).toInt() else 0
+        canJumpToTop = longPage && y >= viewport
+    }
+
     var maxScrollDeltaPx by mutableIntStateOf(0)
     var maxVideoWatchedSec by mutableIntStateOf(0)
     var pendingRestoreScrollY: Int = 0
@@ -355,7 +367,23 @@ class BrowserTabPool(
         }
     }
 
-    fun closeTab(tabId: String) {
+    // Only close the exact objects presented for confirmation, even if new tabs arrived meanwhile.
+    internal fun closeConfirmedGroup(confirmed: List<BrowserTabItem>, incognito: Boolean) {
+        val targets = confirmed.filter { it in tabs && it.plane == TabPlane.HUMAN && it.isIncognito == incognito }
+        if (targets.isEmpty()) return
+        val selected = activeTab
+        targets.sortedBy { it === selected }.forEach { closeTab(it.tabId, batch = true) }
+        if (!incognito) runCatching { CookieManager.getInstance().flush() }
+        if (humanTabs.isEmpty() || (!incognito && selected in targets && humanTabs.none { !it.isIncognito })) {
+            openHumanTab("")
+        } else {
+            runtime.persistTabsState()
+        }
+    }
+
+    fun closeTab(tabId: String) = closeTab(tabId, batch = false)
+
+    private fun closeTab(tabId: String, batch: Boolean) {
         val idx = tabs.indexOfFirst { it.tabId == tabId }
         if (idx < 0) return
         runtime.youtubeSubtitles.stopFor(tabId)
@@ -402,11 +430,12 @@ class BrowserTabPool(
             val previous = humans.filter { it.isIncognito == removed.isIncognito }.maxByOrNull { it.lastSelectedAt }
             activeTabId = previous?.tabId ?: humans.maxByOrNull { it.lastSelectedAt }?.tabId ?: tabs.lastOrNull()?.tabId
         }
-        runtime.persistTabsState()
+        if (!batch) runtime.persistTabsState()
         if (removed.isIncognito && tabs.none { it.isIncognito }) {
             // Last incognito tab gone: drop its cookies/storage instead of keeping them for next time.
+            runtime.settings.endPrivateSession()
             IncognitoWebProfile.endSession()
-        } else if (!removed.isIncognito) {
+        } else if (!removed.isIncognito && !batch) {
             runCatching { CookieManager.getInstance().flush() }
         }
     }
@@ -416,13 +445,20 @@ class BrowserTabPool(
             lastUndoableClosedTab = null
             return null
         }
-        val memento = recentlyClosedTabs.removeAt(0)
-        lastUndoableClosedTab = null
+        return reopenClosedTab(recentlyClosedTabs.first())
+    }
+
+    fun reopenClosedTab(memento: ClosedTabMemento): BrowserTabItem? {
+        val index = recentlyClosedTabs.indexOfFirst { it === memento }
+        if (index < 0) return null
+        recentlyClosedTabs.removeAt(index)
+        if (lastUndoableClosedTab === memento) lastUndoableClosedTab = null
         return createHumanTab(memento.url, switchToTab = true, isIncognito = false, closed = memento)
     }
 
     fun switchAdjacentHumanTab(delta: Int): BrowserTabItem? {
-        val list = humanTabs
+        val privateMode = activeTab?.isIncognito == true
+        val list = humanTabs.filter { it.isIncognito == privateMode }
         if (list.isEmpty()) return null
         if (list.size == 1 || delta == 0) {
             val only = list.first()
@@ -737,8 +773,8 @@ class BrowserTabPool(
                     val preview = if (tab.isIncognito) {
                         PdfPreviewFile.Private.create(downloadResult.bytes)
                     } else {
-                        val file = File(runtime.downloadsDir, buildSafePdfFileName(downloadResult.finalUrl))
-                        file.writeBytes(downloadResult.bytes)
+                        val name = buildSafePdfFileName(downloadResult.finalUrl)
+                        val file = runtime.downloadFiles.savePreview(name, downloadResult.bytes)
                         PdfPreviewFile.Saved(file)
                     }
                     unadopted = preview
@@ -843,7 +879,7 @@ class BrowserTabPool(
     suspend fun savePrivatePdf(pdf: PdfTabState) {
         val preview = pdf.preview as? PdfPreviewFile.Private ?: return
         withContext(Dispatchers.IO) {
-            preview.saveCopy(File(runtime.downloadsDir, buildSafePdfFileName(pdf.sourceUrl)))
+            runtime.downloadFiles.save(buildSafePdfFileName(pdf.sourceUrl), preview::writeTo)
         }
     }
 
@@ -861,21 +897,51 @@ class BrowserTabPool(
         return "${sanitizedBase}_$shortHash.pdf"
     }
 
-    fun downloadUrlControlled(rawUrl: String) {
-        runtime.scope.launch(Dispatchers.IO) {
-            runCatching {
-                val res = runtime.proxyGateway.executeControlledDownload(rawUrl)
-                val fileName = Uri.parse(res.finalUrl).lastPathSegment?.takeIf { it.isNotBlank() }
-                    ?: "saved_${System.currentTimeMillis()}.bin"
-                val dest = java.io.File(runtime.downloadsDir, fileName)
-                dest.writeBytes(res.bytes)
-                withContext(Dispatchers.Main) {
-                    lastToastMessage = "已按站规则安全保存: ${dest.name} (${res.bytes.size / 1024} KB)"
+    class DownloadTask(val url: String) {
+        var received by mutableIntStateOf(0)
+        var expected by mutableStateOf(-1L)
+        var failed by mutableStateOf(false)
+    }
+
+    val downloadTasks = mutableStateListOf<DownloadTask>()
+
+    fun downloadUrlControlled(rawUrl: String, source: BrowserTabItem) {
+        if (!rawUrl.startsWith("https://", true) && !rawUrl.startsWith("http://", true)) {
+            lastToastMessage = "暂不支持保存此类链接"
+            return
+        }
+        val task = DownloadTask(rawUrl)
+        if (!source.isIncognito) downloadTasks.add(0, task)
+        startDownload(task)
+    }
+
+    fun retryDownload(task: DownloadTask) {
+        if (task.failed && task in downloadTasks) startDownload(task)
+    }
+
+    private fun startDownload(task: DownloadTask) {
+        task.received = 0
+        task.expected = -1L
+        task.failed = false
+        lastToastMessage = "正在下载"
+        runtime.scope.launch {
+            try {
+                val saved = withContext(Dispatchers.IO) {
+                    val result = runtime.proxyGateway.executeControlledDownload(task.url, onProgress = { size, total ->
+                        task.received = size
+                        task.expected = total
+                    })
+                    val name = Uri.parse(result.finalUrl).lastPathSegment.orEmpty()
+                    runtime.downloadFiles.save(name) { it.write(result.bytes) }
                 }
-            }.onFailure { err ->
-                withContext(Dispatchers.Main) {
-                    lastToastMessage = "受控保存已拦截或失败: ${err.message}"
-                }
+                downloadTasks.remove(task)
+                lastToastMessage = "已保存 ${saved.name}"
+            } catch (cancelled: CancellationException) {
+                downloadTasks.remove(task)
+                throw cancelled
+            } catch (_: Exception) {
+                task.failed = true
+                lastToastMessage = if (task in downloadTasks) "下载失败，可在下载管理中重试" else "下载失败，请在原网页重试"
             }
         }
     }
@@ -1551,6 +1617,7 @@ class BrowserTabPool(
                     runtime.youtubeSubtitles.stopFor(tab.tabId)
                     tab.documentId = java.util.UUID.randomUUID().toString()
                     tab.isLoading = true
+                    tab.updateReadingProgress(0, 0, 0)
                     tab.selectedText = ""
                     tab.maxScrollDeltaPx = 0
                     tab.maxVideoWatchedSec = 0
@@ -1663,10 +1730,15 @@ class BrowserTabPool(
                     isUserGesture: Boolean,
                     resultMsg: Message?
                 ): Boolean {
-                    if (!isUserGesture) return false
+                    if (!isUserGesture || view !== tab.webView || tab !== activeTab) return false
+                    val permissions = runtime.settings.sitePermissions(tab.isIncognito)
+                    if (!permissions.allows(view?.url ?: tab.url, SitePermission.NEW_WINDOW)) {
+                        lastToastMessage = "已阻止新窗口，可在网站权限中开启"
+                        return false
+                    }
+                    val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
                     val popupTab = openLinkFrom(tab, "", switchToTab = true) ?: return false
                     val childWv = ensureWebViewCreated(popupTab)
-                    val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
                     transport.webView = childWv
                     resultMsg.sendToTarget()
                     return true
@@ -1685,10 +1757,17 @@ class BrowserTabPool(
                         callback.onReceiveValue(null)
                         return true
                     }
+                    val permissions = runtime.settings.sitePermissions(tab.isIncognito)
+                    val page = webView?.url ?: tab.url
+                    if (!permissions.allows(page, SitePermission.FILE_PICKER)) {
+                        lastToastMessage = "已阻止文件选择，可在网站权限中开启"
+                        callback.onReceiveValue(null)
+                        return true
+                    }
                     val document = tab.documentId
                     pendingFileChooser = { code, data ->
                         val sameDocument = tab === activeTab && tab.webView === webView && tab.documentId == document
-                        callback.onReceiveValue(if (sameDocument) picker.selected(appContext, code, data) else null)
+                        callback.onReceiveValue(if (sameDocument && permissions.allows(page, SitePermission.FILE_PICKER)) picker.selected(appContext, code, data) else null)
                     }
                     try {
                         launch(picker.intent())
@@ -1714,9 +1793,18 @@ class BrowserTabPool(
                 }
             }
 
+            addOnLayoutChangeListener { _, _, top, _, bottom, _, oldTop, _, oldBottom ->
+                if (tab.plane == TabPlane.HUMAN && scrollY > 0 && bottom - top != oldBottom - oldTop) {
+                    tab.updateReadingProgress(scrollY, verticalScrollLimit(), height)
+                }
+            }
+
             // Track scroll offset for cold-restart tab recovery & active reading engagement
             setOnScrollChangeListener { _, _, scrollY, _, oldScrollY ->
                 tab.lastScrollY = scrollY
+                if (tab.plane == TabPlane.HUMAN) {
+                    tab.updateReadingProgress(scrollY, verticalScrollLimit(), height)
+                }
                 val delta = kotlin.math.abs(scrollY - oldScrollY)
                 if (delta > 0) {
                     tab.maxScrollDeltaPx = (tab.maxScrollDeltaPx + delta).coerceAtMost(100_000)
@@ -1752,7 +1840,7 @@ class BrowserTabPool(
                 ) {
                     openPdfInTab(tab, dlUrl)
                 } else {
-                    downloadUrlControlled(dlUrl)
+                    downloadUrlControlled(dlUrl, tab)
                 }
             }
         }

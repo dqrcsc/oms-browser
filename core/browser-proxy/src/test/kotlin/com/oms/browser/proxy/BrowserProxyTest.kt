@@ -379,7 +379,9 @@ class BrowserProxyTest {
         ).use { gw ->
             val redirectTarget = "http://a.direct.test:${originA.port}/file.pdf"
             val startUrl = "http://b.protected.test:${originB.port}/redirect-to-direct?u=$redirectTarget"
-            val dl = gw.executeControlledDownload(startUrl)
+            val progress = mutableListOf<Pair<Int, Long>>()
+            val dl = gw.executeControlledDownload(startUrl, onProgress = { size, total -> progress.add(size to total) })
+            assertEquals(dl.bytes.size to dl.bytes.size.toLong(), progress.last())
             assertEquals(200, dl.statusCode)
             assertEquals(2, dl.hopsVisited.size)
             assertEquals(RouteAction.STRICT_PROXY, dl.hopsVisited[0].action)

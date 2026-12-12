@@ -14,6 +14,15 @@ import com.oms.browser.ai.SearchEngineTarget
 class BrowserSettingsStore(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences("oms_browser_user_settings_v1", Context.MODE_PRIVATE)
 
+    private val regularSites = SitePermissions(prefs)
+    private var privateSites = SitePermissions()
+
+    internal fun sitePermissions(incognito: Boolean) = if (incognito) privateSites else regularSites
+
+    internal fun endPrivateSession() {
+        privateSites = SitePermissions()
+    }
+
     var defaultSearchEngine by mutableStateOf(loadEngine())
         private set
 
