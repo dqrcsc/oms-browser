@@ -10,7 +10,7 @@
 | `:core:browser-proxy` | 浏览器专用 **`STRICT_PER_HOST` 按站分流规则引擎**、`407` 进程内随机凭证回环网关隔离、强制关闭 `skipCertVerify`、按目标主机精准切断旧直连/代理连接池，以及 `ConnectionDiagnosticRing` 阶段诊断环（覆盖 P1） |
 | `:core:page-engine` | 保守可解释广告拦截、**外部 App 自定义 Scheme / `intent://` 唤起劫持门禁**、标准 Chrome UA 净化、WebRTC UDP 冻结脚本、预打块锚点 `L-Read` / `L-Search` / `L-Interact` 提取，以及跨 `<code>/<a>` 节点的 `TextQuoteSelector` 定位算法（覆盖 P2 & P3 定位） |
 | `:core:agent-protocol` | `com.oms.browser ⇄ com.oms.client ⇄ Mac omsd` L0–L3 统一权限护栏、双端持久化状态机、幂等防重、取消与完成单事务裁决、部分材料作答冻结，以及内置故障注入控制器（100% 确定性覆盖 G0 / P4 竞态测试） |
-| `:app` (`com.oms.browser`) | 与 `com.oms.client` 同签名构建的 Jetpack Compose AI 原生主力浏览器（`v1.2.2`）：**手机→Mac Chrome 同步打开（在线置前/后台 + 离线通知队列）**、**SQLite + FTS5 本地全文记忆与 Vault 双向感知**、**YouTube 点播双语字幕（✦ 青简伴读 → 双语字幕）**、**沉浸式块级双语对照翻译**、**按站代理保护的原生 PDF 阅读与提取**、**长按多模态识图提表**、**流式多轮伴读与统一「素笺」多标签查证工作台**、**L2/L3 真实 WebView 执行与单次域名授权 / 敏感拍板确认条**、**网页快照重访 Diff**、**无痕标签 / 下载管理器（可推 Mac Inbox）/ 自定义快捷站 / 横滑切标签**、默认浏览器接管、AI 语音直搜与双源验签 OTA |
+| `:app` (`com.oms.browser`) | 与 `com.oms.client` 同签名构建的 Jetpack Compose AI 原生主力浏览器（`v1.2.3`）：**手机→Mac Chrome 同步打开（在线置前/后台 + 离线通知队列）**、**SQLite + FTS5 本地全文记忆与 Vault 双向感知**、**YouTube 点播双语字幕（✦ 青简伴读 → 双语字幕）**、**沉浸式块级双语对照翻译**、**按站代理保护的原生 PDF 阅读与提取**、**长按多模态识图提表**、**流式多轮伴读与统一「素笺」多标签查证工作台**、**L2/L3 真实 WebView 执行与单次域名授权 / 敏感拍板确认条**、**网页快照重访 Diff**、**无痕标签 / 下载管理器（可推 Mac Inbox）/ 自定义快捷站 / 横滑切标签**、默认浏览器接管、AI 语音直搜与双源验签 OTA |
 
 ## 免 USB 安装与应用内自动更新工作流
 
