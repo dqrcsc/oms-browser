@@ -1423,12 +1423,12 @@ fun OmsBrowserScreen(
                 hit.linkUrl?.let { link ->
                     ContextMenuActionRow(BrowserIcons.Plus, "在后台新标签页打开") {
                         activeTab.longPressTarget = null
-                        pool.openHumanTab(link, switchToTab = false)
-                        BrowserFeedbackController.show("已在后台新标签打开", BrowserToastKind.SUCCESS)
+                        if (pool.openLinkFrom(activeTab, link, switchToTab = false) != null)
+                            BrowserFeedbackController.show("已在后台新标签打开", BrowserToastKind.SUCCESS)
                     }
                     ContextMenuActionRow(BrowserIcons.ExternalLink, "立即在新标签页查看") {
                         activeTab.longPressTarget = null
-                        pool.openHumanTab(link, switchToTab = true)
+                        pool.openLinkFrom(activeTab, link, switchToTab = true)
                     }
                     if (MacChromeHandoffManager.isValidHttpUrl(link)) {
                         ContextMenuActionRow(BrowserIcons.Desktop, "发给 Mac Chrome 同步打开", tint = palette.accent) {

@@ -5,52 +5,50 @@ import android.webkit.WebView
 import androidx.webkit.ProfileStore
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import java.util.UUID
 
-/**
- * Gives incognito tabs their own WebView profile (cookies, storage, service workers), so a login
- * made in an incognito tab never leaks into normal tabs or [com.oms.browser.ipc.SessionDownloads],
- * and normal-tab sessions are not visible inside incognito.
- *
- * Requires a WebView that supports [WebViewFeature.MULTI_PROFILE] (WebView 110+). On older
- * WebViews tabs fall back to the shared default profile; [isolationAvailable] reports that.
- */
+/** Main-thread only. Concurrent private tabs share a profile until the last one closes. */
 internal object IncognitoWebProfile {
-    const val NAME = "oms_incognito"
+    private const val PREFIX = "oms_incognito_"
+    private var sessionName: String? = null
+
+    class Unavailable(cause: Throwable? = null) : IllegalStateException("Private WebView profile unavailable", cause)
 
     val isolationAvailable: Boolean
         get() = runCatching { WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE) }.getOrDefault(false)
 
-    /**
-     * Binds [webView] to the incognito profile. Must run before the WebView is otherwise used.
-     * When [firstLiveIncognito] is true, leftover data (e.g. from a crash) is wiped first.
-     */
-    fun attach(webView: WebView, firstLiveIncognito: Boolean): Boolean {
-        if (!isolationAvailable) return false
-        return runCatching {
-            if (firstLiveIncognito) wipe()
-            ProfileStore.getInstance().getOrCreateProfile(NAME)
-            WebViewCompat.setProfile(webView, NAME)
-            true
-        }.getOrDefault(false)
+    fun attach(view: WebView): CookieManager {
+        if (!isolationAvailable) throw Unavailable()
+        try {
+            val name = sessionName ?: run {
+                // A previous process may have died before close. Never reuse its profile.
+                val store = ProfileStore.getInstance()
+                store.allProfileNames.filter { it == "oms_incognito" || it.startsWith(PREFIX) }
+                    .forEach { runCatching { store.deleteProfile(it) } }
+                PREFIX + UUID.randomUUID()
+            }
+            WebViewCompat.setProfile(view, name)
+            val profile = WebViewCompat.getProfile(view)
+            check(profile.name == name)
+            val cookies = profile.cookieManager
+            sessionName = name
+            return cookies
+        } catch (e: RuntimeException) {
+            throw Unavailable(e)
+        }
     }
 
-    fun cookieManagerFor(webView: WebView, isIncognito: Boolean): CookieManager {
-        if (!isIncognito || !isolationAvailable) return CookieManager.getInstance()
-        return runCatching { WebViewCompat.getProfile(webView).cookieManager }.getOrNull()
-            ?: CookieManager.getInstance()
-    }
-
-    /** Clears all incognito cookies and storage. Call when no incognito WebView is alive. */
-    fun wipe() {
-        if (!isolationAvailable) return
+    fun endSession() {
+        val name = sessionName ?: return
+        sessionName = null
+        val store = ProfileStore.getInstance()
+        if (runCatching { store.deleteProfile(name) }.getOrDefault(false)) return
+        // Some providers keep a recently destroyed profile loaded until process exit.
         runCatching {
-            val store = ProfileStore.getInstance()
-            val profile = store.getProfile(NAME) ?: return
-            profile.cookieManager.removeAllCookies(null)
-            profile.cookieManager.flush()
-            profile.webStorage.deleteAllData()
-            // Deleting fails while the profile is still loaded in this process; data is already cleared.
-            runCatching { store.deleteProfile(NAME) }
+            store.getProfile(name)?.let {
+                it.cookieManager.removeAllCookies(null)
+                it.webStorage.deleteAllData()
+            }
         }
     }
 }

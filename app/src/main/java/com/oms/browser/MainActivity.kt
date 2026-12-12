@@ -34,12 +34,9 @@ class MainActivity : ComponentActivity() {
     private var pendingVoiceGrantedCallback: (() -> Unit)? = null
 
     private val fileChooserLauncher = registerForActivityResult(
-        ActivityResultContracts.GetMultipleContents()
-    ) { uris: List<Uri> ->
-        val pool = OmsBrowserApplication.instance?.runtime?.tabPool
-        val cb = pool?.pendingFileChooserCallback
-        pool?.pendingFileChooserCallback = null
-        cb?.onReceiveValue(uris.toTypedArray())
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        (application as OmsBrowserApplication).runtime.tabPool.finishFileChooser(result.resultCode, result.data)
     }
 
     private val defaultBrowserRoleLauncher = registerForActivityResult(
@@ -80,13 +77,7 @@ class MainActivity : ComponentActivity() {
         WindowCompat.setDecorFitsSystemWindows(window, false)
         val runtime = (application as OmsBrowserApplication).runtime
         runtime.tabPool.attachActivity(this)
-        runtime.tabPool.onRequestOpenFileChooser = {
-            runCatching { fileChooserLauncher.launch("*/*") }
-                .onFailure {
-                    runtime.tabPool.pendingFileChooserCallback?.onReceiveValue(null)
-                    runtime.tabPool.pendingFileChooserCallback = null
-                }
-        }
+        runtime.tabPool.onRequestOpenFileChooser = { fileChooserLauncher.launch(it) }
 
         BrowserThemeController.ensureLoaded(this)
         runtime.refreshDefaultBrowserState()

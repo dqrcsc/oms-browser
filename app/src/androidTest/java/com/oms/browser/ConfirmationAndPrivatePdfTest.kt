@@ -76,6 +76,10 @@ class ConfirmationAndPrivatePdfTest : ActivityInstrumentationTestCase2<MainActiv
     fun testPrivatePdfHasNoDownloadUntilExplicitSave() {
         val runtime = (activity.application as OmsBrowserApplication).runtime
         val pool = runtime.tabPool
+        if (!com.oms.browser.tabs.IncognitoWebProfile.isolationAvailable) {
+            runBlocking(Dispatchers.Main) { assertNull(pool.openPrivateTab("")) }
+            return
+        }
         val bytes = ByteArrayOutputStream().also { output ->
             val document = PdfDocument()
             try {
@@ -106,7 +110,7 @@ class ConfirmationAndPrivatePdfTest : ActivityInstrumentationTestCase2<MainActiv
             runBlocking(Dispatchers.Main) {
                 fun copies() = runtime.downloadsDir.listFiles().orEmpty().filter { it.name.contains(name.removeSuffix(".pdf")) }
                 for (save in listOf(false, true)) {
-                    val tab = pool.openHumanTab("", isIncognito = true)
+                    val tab = requireNotNull(pool.openPrivateTab(""))
                     var saved: File? = null
                     try {
                         pool.openPdfInTab(tab, "http://127.0.0.1:${server.localPort}/$name")

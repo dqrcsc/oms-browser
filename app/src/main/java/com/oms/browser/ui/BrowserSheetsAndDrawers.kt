@@ -1696,8 +1696,9 @@ fun DualPlaneTabGridSheet(
                 icon = BrowserIcons.Lock,
                 modifier = Modifier.weight(1f),
                 onClick = {
-                    pool.openHumanTab("", switchToTab = true, isIncognito = true)
-                    BrowserFeedbackController.show("已开启无痕标签（不记录历史与沉淀）", BrowserToastKind.INFO)
+                    if (pool.openPrivateTab("") != null) {
+                        BrowserFeedbackController.show("已开启独立无痕标签", BrowserToastKind.INFO)
+                    }
                     onDismiss()
                 }
             )
