@@ -370,8 +370,9 @@ class BrowserRuntimeHub(private val appContext: Context) {
         } else {
             preferredEngine
         }
+        // An explicit address in automatic mode always wins over the default search engine.
         val plan = withContext(Dispatchers.IO) {
-            AiSearchRouter.resolveSmartTextBlocking(
+            AiSearchRouter.tryResolveDirectUrl(rawInput, preferredEngine) ?: AiSearchRouter.resolveSmartTextBlocking(
                 rawInput = rawInput,
                 preferredEngine = effectiveEngine,
                 hasProxyNodes = proxyNodeCount > 0,
@@ -756,6 +757,8 @@ class BrowserRuntimeHub(private val appContext: Context) {
 
     fun clearHistory() {
         history.clear()
+        tabPool.recentlyClosedTabs.clear()
+        tabPool.lastUndoableClosedTab = null
         scope.launch(Dispatchers.IO) {
             runCatching { db.clearHistory() }
         }

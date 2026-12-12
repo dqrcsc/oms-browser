@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -52,6 +53,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -1438,9 +1441,8 @@ private fun QuickActionTile(
     }
 }
 
-/**
- * 3. Modern 2-Column Browser Tab Card Grid (`我的标签` vs `✦ 青简协作`)
- */
+private enum class TabGroup { NORMAL, PRIVATE, AGENT }
+
 @Composable
 fun DualPlaneTabGridSheet(
     runtime: BrowserRuntimeHub,
@@ -1450,35 +1452,105 @@ fun DualPlaneTabGridSheet(
     val palette = BrowserTheme.colors
     val pool = runtime.tabPool
     val scope = rememberCoroutineScope()
-    var selectedPlane by remember {
-        mutableStateOf(pool.activeTab?.plane ?: TabPlane.HUMAN)
+    var group by remember {
+        mutableStateOf(when {
+            pool.activeTab?.plane == TabPlane.AGENT -> TabGroup.AGENT
+            pool.activeTab?.isIncognito == true -> TabGroup.PRIVATE
+            else -> TabGroup.NORMAL
+        })
     }
-    val list = if (selectedPlane == TabPlane.HUMAN) pool.humanTabs else pool.agentTabs
-    val httpHumanTabs = pool.humanTabs.filter { !it.isIncognito && MacChromeHandoffManager.isValidHttpUrl(it.url) }
+    val ordinary = pool.humanTabs.filterNot { it.isIncognito }
+    val privateTabs = pool.humanTabs.filter { it.isIncognito }
+    val all = when (group) {
+        TabGroup.NORMAL -> ordinary
+        TabGroup.PRIVATE -> privateTabs
+        TabGroup.AGENT -> pool.agentTabs
+    }
+    var searching by remember(group) { mutableStateOf(false) }
+    var query by remember(group, searching) { mutableStateOf("") }
+    var showClosed by remember { mutableStateOf(false) }
+    var pendingClose by remember { mutableStateOf<List<BrowserTabItem>>(emptyList()) }
+    val filter = query.trim()
+    val list = all.filter { it.title.contains(filter, true) || it.url.contains(filter, true) }
+    val httpHumanTabs = ordinary.filter { MacChromeHandoffManager.isValidHttpUrl(it.url) }
     var batchSendingToMac by remember { mutableStateOf(false) }
 
+    if (showClosed) {
+        AlertDialog(
+            onDismissRequest = { showClosed = false },
+            title = { Text("最近关闭") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    pool.recentlyClosedTabs.forEach { page ->
+                        Column(Modifier.fillMaxWidth().clickable {
+                            if (pool.reopenClosedTab(page) != null) onDismiss()
+                        }.padding(vertical = 10.dp)) {
+                            Text(page.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(page.url, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showClosed = false }) { Text("关闭") } }
+        )
+    }
+    if (pendingClose.isNotEmpty()) {
+        val privateGroup = group == TabGroup.PRIVATE
+        AlertDialog(
+            onDismissRequest = { pendingClose = emptyList() },
+            title = { Text("关闭 ${pendingClose.size} 个${if (privateGroup) "无痕" else "普通"}标签页？") },
+            text = { Text(if (privateGroup) "关闭最后一个无痕页会结束本次会话，无法恢复。" else "最近关闭中最多保留 10 个普通网页，未提交的内容可能丢失。") },
+            dismissButton = { TextButton(onClick = { pendingClose = emptyList() }) { Text("取消") } },
+            confirmButton = {
+                TextButton(onClick = {
+                    pool.closeConfirmedGroup(pendingClose, privateGroup)
+                    pendingClose = emptyList()
+                    onDismiss()
+                }) { Text("确认关闭") }
+            }
+        )
+    }
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .navigationBarsPadding()
+            .imePadding()
             .padding(horizontal = 18.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        BrowserSlidingSegmentedBar(
-            items = listOf(
-                BrowserSegmentItem(TabPlane.HUMAN, "我的标签 (${pool.humanTabs.size})"),
-                BrowserSegmentItem(
-                    TabPlane.AGENT,
-                    "✦ 青简协作 (${pool.agentTabs.size})",
-                    dotColor = if (pool.agentAttentionCount > 0) palette.warning else null
-                )
-            ),
-            selected = selectedPlane,
-            onSelect = { selectedPlane = it },
-            modifier = Modifier.fillMaxWidth()
-        )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            BrowserSlidingSegmentedBar(
+                items = buildList {
+                    add(BrowserSegmentItem(TabGroup.NORMAL, "普通 (${ordinary.size})"))
+                    if (privateTabs.isNotEmpty() || group == TabGroup.PRIVATE) {
+                        add(BrowserSegmentItem(TabGroup.PRIVATE, "无痕 (${privateTabs.size})"))
+                    }
+                    add(BrowserSegmentItem(TabGroup.AGENT, "青简协作 (${pool.agentTabs.size})",
+                        dotColor = if (pool.agentAttentionCount > 0) palette.warning else null))
+                },
+                selected = group,
+                onSelect = { group = it },
+                modifier = Modifier.weight(1f)
+            )
+            BrowserCircleIconButton(
+                icon = if (searching) BrowserIcons.Close else BrowserIcons.Search,
+                contentDescription = if (searching) "结束搜索" else "搜索标签页",
+                onClick = { searching = !searching }
+            )
+        }
+        if (searching) {
+            val focus = remember { FocusRequester() }
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it },
+                singleLine = true,
+                placeholder = { Text("搜索本组标题或网址") },
+                modifier = Modifier.fillMaxWidth().focusRequester(focus)
+            )
+            LaunchedEffect(Unit) { focus.requestFocus() }
+        }
 
-        if (selectedPlane == TabPlane.HUMAN) {
+        if (group == TabGroup.NORMAL && !searching) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1527,16 +1599,23 @@ fun DualPlaneTabGridSheet(
                 }
             }
         }
-        if (selectedPlane == TabPlane.HUMAN && pool.lastUndoableClosedTab != null) {
-            TextButton(onClick = {
-                pool.undoCloseLastTab()
-                onDismiss()
-            }) { Text("撤销关闭标签") }
+        if (group == TabGroup.NORMAL && !searching && pool.recentlyClosedTabs.isNotEmpty()) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (pool.lastUndoableClosedTab != null) {
+                    TextButton(onClick = {
+                        pool.undoCloseLastTab()
+                        onDismiss()
+                    }) { Text("撤销关闭标签") }
+                }
+                TextButton(onClick = { showClosed = true }) { Text("最近关闭") }
+            }
         }
         if (list.isEmpty()) {
             BrowserSurfaceCard(modifier = Modifier.fillMaxWidth()) {
                 Text(
-                    if (selectedPlane == TabPlane.HUMAN) "当前没有打开的浏览标签"
+                    if (filter.isNotEmpty()) "本组没有匹配的标签页"
+                    else if (group == TabGroup.NORMAL) "没有打开的普通标签页"
+                    else if (group == TabGroup.PRIVATE) "本次无痕会话已结束"
                     else "青简后台静默查证网页时，协作标签会独立收纳于此，绝不打断或污染你的日常标签。",
                     fontSize = 13.sp,
                     color = palette.textSecondary
@@ -1544,13 +1623,13 @@ fun DualPlaneTabGridSheet(
             }
         } else {
             val activeIndex = list.indexOfFirst { it.tabId == pool.activeTabId }.coerceAtLeast(0)
-            val gridState = androidx.compose.runtime.key(selectedPlane) {
+            val gridState = androidx.compose.runtime.key(group, filter) {
                 androidx.compose.foundation.lazy.grid.rememberLazyGridState(initialFirstVisibleItemIndex = (activeIndex - 2).coerceAtLeast(0))
             }
             LazyVerticalGrid(
                 state = gridState,
                 columns = GridCells.Fixed(2),
-                modifier = Modifier.fillMaxWidth().heightIn(max = 390.dp),
+                modifier = Modifier.fillMaxWidth().weight(1f, fill = false).heightIn(max = 390.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
@@ -1648,7 +1727,6 @@ fun DualPlaneTabGridSheet(
                                         .size(22.dp)
                                         .browserBounceClick(scaleDown = 0.85f, shape = CircleShape) {
                                             pool.closeTab(tab.tabId)
-                                            runtime.persistTabsState()
                                         }
                                 ) {
                                     Icon(BrowserIcons.Close, contentDescription = "关闭标签：${tab.title.ifBlank { tab.url }}", tint = palette.textTertiary, modifier = Modifier.size(13.dp))
@@ -1680,20 +1758,15 @@ fun DualPlaneTabGridSheet(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            if (selectedPlane == TabPlane.HUMAN && list.size > 1) {
+            if (group != TabGroup.AGENT && !searching && all.size > 1) {
                 BrowserCircleIconButton(
                     icon = BrowserIcons.Trash,
-                    contentDescription = "清理全部并新建空白页",
+                    contentDescription = "关闭本组全部标签页",
                     size = 38.dp,
                     iconSize = 17.dp,
                     containerColor = palette.subtleSurface,
                     borderColor = palette.hairline,
-                    onClick = {
-                        list.map { it.tabId }.forEach { pool.closeTab(it) }
-                        pool.openHumanTab("", switchToTab = true)
-                        runtime.persistTabsState()
-                        onDismiss()
-                    }
+                    onClick = { pendingClose = all.toList() }
                 )
             }
             BrowserSecondaryButton(

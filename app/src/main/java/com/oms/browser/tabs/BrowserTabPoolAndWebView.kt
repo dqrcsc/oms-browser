@@ -107,6 +107,8 @@ data class ClosedTabMemento(
 )
 
 class TouchUnimpededWebView(context: Context) : WebView(context) {
+    internal fun verticalScrollLimit(): Int = (computeVerticalScrollRange() - height).coerceAtLeast(0)
+
     var onTouchDown: (() -> Unit)? = null
     internal var skipEmptyRestoreFrame = false
 
@@ -175,6 +177,15 @@ class BrowserTabItem(
     var aiSearchSummaryBadge by mutableStateOf<String?>(null)
     var resultDigestDismissed by mutableStateOf(false)
     var lastScrollY: Int = 0
+    internal var readingPercent by mutableIntStateOf(0)
+    internal var canJumpToTop by mutableStateOf(false)
+
+    internal fun updateReadingProgress(y: Int, limit: Int, viewport: Int) {
+        val longPage = viewport > 0 && limit / viewport >= 2
+        readingPercent = if (longPage) (y.toLong() * 100 / limit).coerceIn(0, 100).toInt() else 0
+        canJumpToTop = longPage && y >= viewport
+    }
+
     var maxScrollDeltaPx by mutableIntStateOf(0)
     var maxVideoWatchedSec by mutableIntStateOf(0)
     var pendingRestoreScrollY: Int = 0
@@ -356,7 +367,23 @@ class BrowserTabPool(
         }
     }
 
-    fun closeTab(tabId: String) {
+    // Only close the exact objects presented for confirmation, even if new tabs arrived meanwhile.
+    internal fun closeConfirmedGroup(confirmed: List<BrowserTabItem>, incognito: Boolean) {
+        val targets = confirmed.filter { it in tabs && it.plane == TabPlane.HUMAN && it.isIncognito == incognito }
+        if (targets.isEmpty()) return
+        val selected = activeTab
+        targets.sortedBy { it === selected }.forEach { closeTab(it.tabId, batch = true) }
+        if (!incognito) runCatching { CookieManager.getInstance().flush() }
+        if (humanTabs.isEmpty() || (!incognito && selected in targets && humanTabs.none { !it.isIncognito })) {
+            openHumanTab("")
+        } else {
+            runtime.persistTabsState()
+        }
+    }
+
+    fun closeTab(tabId: String) = closeTab(tabId, batch = false)
+
+    private fun closeTab(tabId: String, batch: Boolean) {
         val idx = tabs.indexOfFirst { it.tabId == tabId }
         if (idx < 0) return
         runtime.youtubeSubtitles.stopFor(tabId)
@@ -403,12 +430,12 @@ class BrowserTabPool(
             val previous = humans.filter { it.isIncognito == removed.isIncognito }.maxByOrNull { it.lastSelectedAt }
             activeTabId = previous?.tabId ?: humans.maxByOrNull { it.lastSelectedAt }?.tabId ?: tabs.lastOrNull()?.tabId
         }
-        runtime.persistTabsState()
+        if (!batch) runtime.persistTabsState()
         if (removed.isIncognito && tabs.none { it.isIncognito }) {
             // Last incognito tab gone: drop its cookies/storage instead of keeping them for next time.
             runtime.settings.endPrivateSession()
             IncognitoWebProfile.endSession()
-        } else if (!removed.isIncognito) {
+        } else if (!removed.isIncognito && !batch) {
             runCatching { CookieManager.getInstance().flush() }
         }
     }
@@ -418,13 +445,20 @@ class BrowserTabPool(
             lastUndoableClosedTab = null
             return null
         }
-        val memento = recentlyClosedTabs.removeAt(0)
-        lastUndoableClosedTab = null
+        return reopenClosedTab(recentlyClosedTabs.first())
+    }
+
+    fun reopenClosedTab(memento: ClosedTabMemento): BrowserTabItem? {
+        val index = recentlyClosedTabs.indexOfFirst { it === memento }
+        if (index < 0) return null
+        recentlyClosedTabs.removeAt(index)
+        if (lastUndoableClosedTab === memento) lastUndoableClosedTab = null
         return createHumanTab(memento.url, switchToTab = true, isIncognito = false, closed = memento)
     }
 
     fun switchAdjacentHumanTab(delta: Int): BrowserTabItem? {
-        val list = humanTabs
+        val privateMode = activeTab?.isIncognito == true
+        val list = humanTabs.filter { it.isIncognito == privateMode }
         if (list.isEmpty()) return null
         if (list.size == 1 || delta == 0) {
             val only = list.first()
@@ -1583,6 +1617,7 @@ class BrowserTabPool(
                     runtime.youtubeSubtitles.stopFor(tab.tabId)
                     tab.documentId = java.util.UUID.randomUUID().toString()
                     tab.isLoading = true
+                    tab.updateReadingProgress(0, 0, 0)
                     tab.selectedText = ""
                     tab.maxScrollDeltaPx = 0
                     tab.maxVideoWatchedSec = 0
@@ -1758,9 +1793,18 @@ class BrowserTabPool(
                 }
             }
 
+            addOnLayoutChangeListener { _, _, top, _, bottom, _, oldTop, _, oldBottom ->
+                if (tab.plane == TabPlane.HUMAN && scrollY > 0 && bottom - top != oldBottom - oldTop) {
+                    tab.updateReadingProgress(scrollY, verticalScrollLimit(), height)
+                }
+            }
+
             // Track scroll offset for cold-restart tab recovery & active reading engagement
             setOnScrollChangeListener { _, _, scrollY, _, oldScrollY ->
                 tab.lastScrollY = scrollY
+                if (tab.plane == TabPlane.HUMAN) {
+                    tab.updateReadingProgress(scrollY, verticalScrollLimit(), height)
+                }
                 val delta = kotlin.math.abs(scrollY - oldScrollY)
                 if (delta > 0) {
                     tab.maxScrollDeltaPx = (tab.maxScrollDeltaPx + delta).coerceAtMost(100_000)

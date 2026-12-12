@@ -182,6 +182,108 @@ class EverydayNavigationTest : ActivityInstrumentationTestCase2<MainActivity>(Ma
         }
     }
 
+    fun testAddressSuggestionSwitchesWithoutReloadAndRoundTripsReadingPosition() {
+        val pool = runtime.tabPool
+        until("Session ready") { main { runtime.isPersistedStateLoaded } }
+        Pages().use { pages ->
+            val url = pages.origin + "/unique-long-guide"
+            val article = main { pool.openHumanTab(url) }
+            var other: BrowserTabItem? = null
+            try {
+                until("Long page rendered") { main {
+                    val view = article.webView
+                    view != null && !article.isLoading && view.height > 0 && view.verticalScrollLimit() > view.height * 2
+                } }
+                val documentId = main { article.documentId }
+                val offset = main { article.webView!!.height + 200 }
+                main { article.webView!!.scrollTo(0, offset) }
+                until("Scrolled past one screen") { main { article.webView!!.scrollY == offset } }
+                click("回到顶部")
+                until("At top") { main { article.webView!!.scrollY == 0 } }
+                click("回到刚才位置")
+                until("Returned to exact reading offset") { main { article.webView!!.scrollY == offset } }
+                other = main { pool.openHumanTab(pages.origin + "/another-page") }
+                until("Other tab ready") { main { !other.isLoading && other.webView?.title == "Fixture" } }
+                val count = main { pool.humanTabs.size }
+                click("127.0.0.1")
+                enter("unique-long-guide")
+                click("切换标签")
+                until("Original tab selected") { main { pool.activeTab === article } }
+                assertEquals(count, main { pool.humanTabs.size })
+                assertEquals(documentId, main { article.documentId })
+                assertEquals(offset, main { article.webView!!.scrollY })
+            } finally {
+                main {
+                    other?.let { pool.closeTab(it.tabId) }
+                    pool.closeTab(article.tabId)
+                }
+            }
+        }
+    }
+
+    fun testFillAddressWithoutNavigatingAndUseUrlWithNonAiDefault() {
+        val hub = runtime
+        val pool = hub.tabPool
+        until("Session ready") { main { hub.isPersistedStateLoaded } }
+        Pages().use { pages ->
+            val source = pages.origin + "/source"
+            val destination = pages.origin + "/target"
+            val tab = main { pool.openHumanTab(source) }
+            val original = main { hub.settings.defaultSearchEngine }
+            val bookmark = BookmarkEntry(destination, "UniqueSavedLink")
+            try {
+                until("Source page ready") { main { tab.webView?.title == "Fixture" && !tab.isLoading } }
+                main {
+                    hub.settings.updateDefaultSearchEngine(com.oms.browser.ai.SearchEngineTarget.BING)
+                    hub.bookmarks.add(0, bookmark)
+                }
+                click("127.0.0.1")
+                enter("uniquesaved")
+                click("填入地址：UniqueSavedLink")
+                until("Filled URL in input") {
+                    find(instrumentation.uiAutomation.rootInActiveWindow) { it.isEditable && it.text.toString() == destination } != null
+                }
+                assertEquals(source, main { tab.url })
+                click("前往")
+                until("URL opened directly") { main { tab.webView?.url == destination && !tab.isLoading } }
+            } finally {
+                main {
+                    hub.settings.updateDefaultSearchEngine(original)
+                    hub.bookmarks.remove(bookmark)
+                    pool.closeTab(tab.tabId)
+                }
+            }
+        }
+    }
+
+    fun testGridSearchAndCancelCloseGroup() {
+        val pool = runtime.tabPool
+        until("Session ready") { main { runtime.isPersistedStateLoaded } }
+        val original = main { pool.activeTabId }
+        val tabs = (1..3).map { BrowserTabItem("search-$it", TabPlane.HUMAN, "").apply { title = "Find tab $it" } }
+        try {
+            main {
+                pool.tabs.addAll(tabs)
+                pool.activeTabId = tabs.last().tabId
+            }
+            click(main { pool.humanTabs.size.toString() })
+            click("关闭本组全部标签页")
+            click("取消")
+            assertTrue(main { pool.tabs.containsAll(tabs) })
+            click("搜索标签页")
+            enter("TAB 1")
+            until("Only matching tab is shown") { label("Find tab 1") != null && label("Find tab 2") == null }
+            assertNull(label("关闭本组全部标签页"))
+            click("Find tab 1")
+            until("Matching tab selected") { main { pool.activeTab === tabs.first() } }
+        } finally {
+            main {
+                pool.tabs.removeAll(tabs.toSet())
+                pool.activeTabId = original
+            }
+        }
+    }
+
     fun testReloadAfterNetworkFailureKeepsRoute() {
         val hub = runtime
         Pages().use { pages ->
