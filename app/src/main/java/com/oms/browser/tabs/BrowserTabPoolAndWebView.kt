@@ -2,6 +2,7 @@ package com.oms.browser.tabs
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.Intent
 import android.content.Context
 import android.graphics.Canvas
 import android.content.MutableContextWrapper
@@ -33,6 +34,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import com.oms.browser.system.WebFilePicker
 import com.oms.browser.BrowserRuntimeHub
 import com.oms.browser.ai.AiSearchRouter
 import com.oms.browser.ai.ResolvedSearchPlan
@@ -227,8 +229,14 @@ class BrowserTabPool(
         }
     var fullscreenCustomView by mutableStateOf<View?>(null)
     private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
-    var pendingFileChooserCallback: ValueCallback<Array<Uri>>? = null
-    var onRequestOpenFileChooser: (() -> Unit)? = null
+    private var pendingFileChooser: ((Int, Intent?) -> Unit)? = null
+    var onRequestOpenFileChooser: ((Intent) -> Unit)? = null
+
+    fun finishFileChooser(code: Int, data: Intent?) {
+        val finish = pendingFileChooser
+        pendingFileChooser = null
+        finish?.invoke(code, data)
+    }
     var lastToastMessage by mutableStateOf("")
 
     private var currentActivity: Activity? = null
@@ -255,16 +263,26 @@ class BrowserTabPool(
     fun detachActivity(activity: Activity) {
         if (currentActivity === activity) {
             currentActivity = null
+            onRequestOpenFileChooser = null
+            if (activity.isFinishing) finishFileChooser(Activity.RESULT_CANCELED, null)
             tabs.forEach { it.contextWrapper?.baseContext = appContext }
             runCatching { CookieManager.getInstance().flush() }
         }
     }
 
-    fun openHumanTab(
-        url: String,
-        switchToTab: Boolean = true,
-        isIncognito: Boolean = false
-    ): BrowserTabItem = createHumanTab(url, switchToTab, isIncognito, null)
+    fun openHumanTab(url: String, switchToTab: Boolean = true): BrowserTabItem =
+        createHumanTab(url, switchToTab, false, null)
+
+    fun openPrivateTab(url: String, switchToTab: Boolean = true): BrowserTabItem? =
+        try {
+            createHumanTab(url, switchToTab, true, null)
+        } catch (_: IncognitoWebProfile.Unavailable) {
+            lastToastMessage = "无法建立独立无痕会话，请更新 Android 系统 WebView 后重试"
+            null
+        }
+
+    fun openLinkFrom(source: BrowserTabItem, url: String, switchToTab: Boolean): BrowserTabItem? =
+        if (source.isIncognito) openPrivateTab(url, switchToTab) else openHumanTab(url, switchToTab)
 
     private fun createHumanTab(
         url: String, switchToTab: Boolean, isIncognito: Boolean, closed: ClosedTabMemento?
@@ -276,6 +294,7 @@ class BrowserTabPool(
             initialUrl = clean,
             isIncognito = isIncognito
         )
+        if (isIncognito) ensureWebViewCreated(tab)
         if (closed != null) {
             tab.title = closed.title
             tab.lastScrollY = closed.scrollY
@@ -372,7 +391,7 @@ class BrowserTabPool(
                     wv.clearHistory()
                     wv.clearFormData()
                 }
-                wv.loadUrl("about:blank")
+                if (!removed.isIncognito) wv.loadUrl("about:blank")
                 (wv.parent as? ViewGroup)?.removeView(wv)
                 wv.destroy()
             }
@@ -386,7 +405,7 @@ class BrowserTabPool(
         runtime.persistTabsState()
         if (removed.isIncognito && tabs.none { it.isIncognito }) {
             // Last incognito tab gone: drop its cookies/storage instead of keeping them for next time.
-            IncognitoWebProfile.wipe()
+            IncognitoWebProfile.endSession()
         } else if (!removed.isIncognito) {
             runCatching { CookieManager.getInstance().flush() }
         }
@@ -424,25 +443,28 @@ class BrowserTabPool(
         }
     }
 
-    fun clearSiteDataForHost(host: String) {
-        val cleanHost = host.trim()
-            .lowercase()
-            .removePrefix("https://")
-            .removePrefix("http://")
-            .substringBefore('/')
-            .substringBefore(':')
-        if (cleanHost.isEmpty()) return
-
-        runCatching {
-            val ws = WebStorage.getInstance()
-            ws.deleteOrigin("https://$cleanHost")
-            ws.deleteOrigin("http://$cleanHost")
-            ws.deleteOrigin("https://$cleanHost/")
-            ws.deleteOrigin("http://$cleanHost/")
-        }
-        runCatching {
-            val cm = CookieManager.getInstance()
+    fun clearSiteDataForHost(tab: BrowserTabItem, host: String): Boolean {
+        val cleanHost = host.trim().lowercase()
+        if (tab !== activeTab || cleanHost.isEmpty() ||
+            !Uri.parse(tab.url).host.equals(cleanHost, ignoreCase = true)
+        ) return false
+        return runCatching {
+            val cm: CookieManager
+            val ws: WebStorage
+            if (tab.isIncognito) {
+                val view = tab.webView ?: return false
+                val profile = IncognitoWebProfile.currentProfile(view) ?: return false
+                cm = profile.cookieManager
+                ws = profile.webStorage
+            } else {
+                cm = CookieManager.getInstance()
+                ws = WebStorage.getInstance()
+            }
             val origins = listOf("https://$cleanHost", "http://$cleanHost")
+            for (origin in origins) {
+                ws.deleteOrigin(origin)
+                ws.deleteOrigin("$origin/")
+            }
             val rootDomain = cleanHost.removePrefix("www.")
             for (origin in origins) {
                 val raw = cm.getCookie(origin) ?: continue
@@ -458,13 +480,8 @@ class BrowserTabPool(
                 }
             }
             cm.flush()
-        }
-        tabs.forEach { t ->
-            val tabHost = runCatching { Uri.parse(t.url).host?.lowercase().orEmpty() }.getOrDefault("")
-            if (tabHost == cleanHost || tabHost.endsWith(".$cleanHost")) {
-                runCatching { t.webView?.clearCache(true) }
-            }
-        }
+            tab.webView?.clearCache(true)
+        }.isSuccess
     }
 
     fun openLocalPdfFile(file: File): BrowserTabItem? {
@@ -577,6 +594,14 @@ class BrowserTabPool(
         tab.awaitingRestore = false
         tab.pendingRestoreScrollY = 0
         tab.lastScrollY = 0
+        if (tab.isIncognito) {
+            try {
+                ensureWebViewCreated(tab)
+            } catch (_: IncognitoWebProfile.Unavailable) {
+                closeTab(tab.tabId)
+                lastToastMessage = "无法继续独立无痕会话，已关闭该标签"
+            }
+        }
         runtime.persistTabsState()
         return true
     }
@@ -1340,11 +1365,18 @@ class BrowserTabPool(
         val wrapper = MutableContextWrapper(currentActivity ?: appContext)
         tab.contextWrapper = wrapper
 
-        val firstLiveIncognito = tab.isIncognito && tabs.none { it !== tab && it.isIncognito && it.webView != null }
+        if (tab.isIncognito && !IncognitoWebProfile.isolationAvailable) throw IncognitoWebProfile.Unavailable()
         val wv = TouchUnimpededWebView(wrapper).apply {
             onTouchDown = { tab.pendingRestoreScrollY = 0 }
             // Profile binding must happen before the WebView is used for anything else.
-            if (tab.isIncognito) IncognitoWebProfile.attach(this, firstLiveIncognito)
+            val cm = if (tab.isIncognito) {
+                try {
+                    IncognitoWebProfile.attach(this)
+                } catch (e: IncognitoWebProfile.Unavailable) {
+                    destroy()
+                    throw e
+                }
+            } else CookieManager.getInstance()
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -1352,7 +1384,7 @@ class BrowserTabPool(
             importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_YES
             settings.apply {
                 javaScriptEnabled = true
-                domStorageEnabled = !tab.isIncognito
+                domStorageEnabled = true // Private tabs already have their own verified profile.
                 databaseEnabled = !tab.isIncognito
                 if (tab.isIncognito) {
                     @Suppress("DEPRECATION")
@@ -1367,7 +1399,6 @@ class BrowserTabPool(
                 allowContentAccess = true
             }
 
-            val cm = IncognitoWebProfile.cookieManagerFor(this, tab.isIncognito)
             cm.setAcceptCookie(true)
             cm.setAcceptThirdPartyCookies(this, !tab.isIncognito)
 
@@ -1633,7 +1664,7 @@ class BrowserTabPool(
                     resultMsg: Message?
                 ): Boolean {
                     if (!isUserGesture) return false
-                    val popupTab = openHumanTab("", switchToTab = true, isIncognito = tab.isIncognito)
+                    val popupTab = openLinkFrom(tab, "", switchToTab = true) ?: return false
                     val childWv = ensureWebViewCreated(popupTab)
                     val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
                     transport.webView = childWv
@@ -1647,9 +1678,27 @@ class BrowserTabPool(
                     filePathCallback: ValueCallback<Array<Uri>>?,
                     fileChooserParams: FileChooserParams?
                 ): Boolean {
-                    pendingFileChooserCallback?.onReceiveValue(null)
-                    pendingFileChooserCallback = filePathCallback
-                    onRequestOpenFileChooser?.invoke()
+                    val callback = filePathCallback ?: return false
+                    val picker = fileChooserParams?.let { WebFilePicker.from(it.mode, it.acceptTypes) }
+                    val launch = onRequestOpenFileChooser
+                    if (picker == null || launch == null || pendingFileChooser != null || webView !== tab.webView || tab !== activeTab) {
+                        callback.onReceiveValue(null)
+                        return true
+                    }
+                    val document = tab.documentId
+                    pendingFileChooser = { code, data ->
+                        val sameDocument = tab === activeTab && tab.webView === webView && tab.documentId == document
+                        callback.onReceiveValue(if (sameDocument) picker.selected(appContext, code, data) else null)
+                    }
+                    try {
+                        launch(picker.intent())
+                    } catch (_: android.content.ActivityNotFoundException) {
+                        finishFileChooser(Activity.RESULT_CANCELED, null)
+                        lastToastMessage = "系统文件选择器不可用"
+                    } catch (_: SecurityException) {
+                        finishFileChooser(Activity.RESULT_CANCELED, null)
+                        lastToastMessage = "系统限制了文件选择，请检查设备设置"
+                    }
                     return true
                 }
 

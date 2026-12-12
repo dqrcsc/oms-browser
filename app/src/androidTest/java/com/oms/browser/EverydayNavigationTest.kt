@@ -4,6 +4,7 @@ import android.os.Bundle
 import android.os.SystemClock
 import android.test.ActivityInstrumentationTestCase2
 import android.view.KeyEvent
+import android.view.WindowInsets
 import android.view.accessibility.AccessibilityNodeInfo
 import com.oms.browser.ai.AiEndpointConfig
 import com.oms.browser.ai.AiProviderKind
@@ -157,6 +158,13 @@ class EverydayNavigationTest : ActivityInstrumentationTestCase2<MainActivity>(Ma
                         click("前往")
                         until("New address opened") { main { tab.webView?.url == b } }
                     } else {
+                        // The server can receive the request before the IME finishes hiding.
+                        // Send one Back to the pending search once it owns the input again.
+                        until("Pending search visible with keyboard dismissed") {
+                            label("AI 正在优化检索词并直达目标站点…") != null && main {
+                                activity.window.decorView.rootWindowInsets?.isVisible(WindowInsets.Type.ime()) == false
+                            }
+                        }
                         instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
                         until("Pending search dismissed") { label("取消") == null }
                     }

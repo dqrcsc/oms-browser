@@ -79,9 +79,10 @@ class DailyBrowserV1FeaturesTest {
 
     @Test
     fun incognitoTabSkipsHistoryPersistenceAndAmbientCapture() = runBlocking {
-        val normalTab = runtime.tabPool.openHumanTab("https://example.com/normal", switchToTab = true, isIncognito = false)
+        val normalTab = runtime.tabPool.openHumanTab("https://example.com/normal", switchToTab = true)
         normalTab.title = "Normal Page"
-        val incognitoTab = runtime.tabPool.openHumanTab("https://secret.example.com/private", switchToTab = true, isIncognito = true)
+        val incognitoTab = BrowserTabItem("private", TabPlane.HUMAN, "https://secret.example.com/private", isIncognito = true)
+        runtime.tabPool.tabs.add(incognitoTab)
         incognitoTab.title = "Private Page"
 
         assertFalse(normalTab.isIncognito)
@@ -114,7 +115,7 @@ class DailyBrowserV1FeaturesTest {
 
     @Test
     fun undoCloseTabRestoresNormalTabAndSkipsIncognitoTab() {
-        val t1 = runtime.tabPool.openHumanTab("https://docs.example.com/guide", switchToTab = true, isIncognito = false)
+        val t1 = runtime.tabPool.openHumanTab("https://docs.example.com/guide", switchToTab = true)
         t1.title = "Developer Guide"
         t1.pendingRestoreScrollY = 512
 
@@ -134,7 +135,8 @@ class DailyBrowserV1FeaturesTest {
         assertNull(runtime.tabPool.lastUndoableClosedTab)
 
         // Closing an incognito tab must NOT push onto recentlyClosedTabs
-        val inc = runtime.tabPool.openHumanTab("https://private.example.com/secret", switchToTab = true, isIncognito = true)
+        val inc = BrowserTabItem("private", TabPlane.HUMAN, "https://private.example.com/secret", isIncognito = true)
+        runtime.tabPool.tabs.add(inc)
         inc.title = "Secret"
         runtime.tabPool.closeTab(inc.tabId)
         assertTrue("Closing incognito tab must not push to recentlyClosedTabs", runtime.tabPool.recentlyClosedTabs.isEmpty())
