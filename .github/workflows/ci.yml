@@ -46,6 +46,10 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Test reading benchmark observer
+        working-directory: browser_for_ai
+        run: node --test scripts/reading-benchmark/observer.test.mjs
+
       - name: Run JVM tests and build Debug/Release APKs
         working-directory: browser_for_ai
         # Release falls back to the debug signing config on CI; no secrets are needed or used.
