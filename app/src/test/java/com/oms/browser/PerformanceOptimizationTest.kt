@@ -106,6 +106,32 @@ class PerformanceOptimizationTest {
     }
 
     @Test
+    fun coldExternalTabStaysActiveAndDoesNotOverwriteUnloadedSession() {
+        val app = RuntimeEnvironment.getApplication() as OmsBrowserApplication
+        val fresh = BrowserRuntimeHub(app)
+        val file = File(app.filesDir, "state/tabs_state.json")
+        val previous = """{"activeTabId":"old","tabs":[{"tabId":"old","url":"https://example.org/old","scrollY":88}]}"""
+        file.writeText(previous)
+        fresh.initializeAsync()
+        val incoming = fresh.tabPool.openHumanTab("https://example.org/new", switchToTab = true)
+        fresh.flushTabsStateAsync()
+        assertEquals(previous, file.readText())
+
+        val deadline = System.currentTimeMillis() + 5_000L
+        while (!fresh.isPersistedStateLoaded && System.currentTimeMillis() < deadline) {
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            Thread.sleep(20L)
+        }
+        assertTrue(fresh.isPersistedStateLoaded)
+        assertEquals(incoming.tabId, fresh.tabPool.activeTabId)
+        val restored = fresh.tabPool.tabs.single { it.tabId == "old" }
+        assertTrue(restored.awaitingRestore)
+        assertEquals(88, restored.pendingRestoreScrollY)
+        fresh.persistTabsStateNow()
+        assertEquals(2, JSONObject(file.readText()).getJSONArray("tabs").length())
+    }
+
+    @Test
     fun coldStartAsyncLoadMergesNewEntriesAndPurgesExpiredSnapshotFiles() = runBlocking {
         val app = RuntimeEnvironment.getApplication() as OmsBrowserApplication
         app.getSharedPreferences("oms_browser_prefs", Context.MODE_PRIVATE).edit().clear().commit()

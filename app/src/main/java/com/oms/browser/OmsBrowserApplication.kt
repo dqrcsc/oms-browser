@@ -153,6 +153,8 @@ class BrowserRuntimeHub(private val appContext: Context) {
     val faultController = FaultInjectionController()
     val browserDisk = BrowserPersistentDiskState()
     val localCoordinatorDisk = QingJianPersistentDiskState()
+    private var loadingTabSession = false
+    private var deferredTabWrite = false
     private val tabsFileLock = Any()
     private val protocolFlushLock = Any()
 
@@ -283,6 +285,7 @@ class BrowserRuntimeHub(private val appContext: Context) {
         loadFastSyncRulesFromPrefs()
         refreshDefaultBrowserState()
         detectWebViewPackage()
+        loadingTabSession = true
         registerNetworkSwitchCallback()
 
         startAsyncPersistedStateLoad()
@@ -817,12 +820,18 @@ class BrowserRuntimeHub(private val appContext: Context) {
         return purged
     }
 
-    private fun captureTabsStateJson(): String {
+    private fun captureTabsStateJson(captureNavigation: Boolean = false): String? {
+        if (loadingTabSession) {
+            deferredTabWrite = true
+            return null
+        }
         val arr = JSONArray()
         val persistedIds = HashSet<String>()
-        tabPool.tabs.take(24).forEach { t ->
-            if (t.isIncognito) return@forEach
-            if (t.url.isBlank() && t.plane == TabPlane.HUMAN) return@forEach
+        val keep = tabPool.tabs.filter { !it.isIncognito && (it.url.isNotBlank() || it.plane == TabPlane.AGENT) }
+            .sortedWith(compareByDescending<BrowserTabItem> { it.tabId == tabPool.activeTabId }.thenByDescending { it.lastSelectedAt })
+            .take(24).toSet()
+        tabPool.tabs.filter { it in keep }.forEach { t ->
+            if (captureNavigation) t.captureReadingNavigation()
             persistedIds.add(t.tabId)
             arr.put(
                 JSONObject()
@@ -830,7 +839,9 @@ class BrowserRuntimeHub(private val appContext: Context) {
                     .put("plane", t.plane.name)
                     .put("url", t.url)
                     .put("title", t.title)
-                    .put("scrollY", t.lastScrollY)
+                    .put("scrollY", t.pendingRestoreScrollY.takeIf { it > 0 } ?: t.lastScrollY)
+                    .put("lastSelectedAt", t.lastSelectedAt)
+                    .put("navigation", t.savedNavigation.takeIf { t.savedNavigationUrl == t.url })
                     .put("desktopMode", t.desktopMode)
                     .put("boundTaskId", t.boundTaskId ?: "")
                     .put("boundPageId", t.boundPageId ?: "")
@@ -857,7 +868,7 @@ class BrowserRuntimeHub(private val appContext: Context) {
      * [Dispatchers.IO] so rapid tab/navigation callbacks never block the UI thread.
      */
     fun persistTabsState() {
-        val snapshot = captureTabsStateJson()
+        val snapshot = captureTabsStateJson() ?: return
         tabsPersistJob?.cancel()
         tabsPersistJob = scope.launch(Dispatchers.IO) {
             delay(tabsPersistDebounceMs)
@@ -867,7 +878,7 @@ class BrowserRuntimeHub(private val appContext: Context) {
 
     /** Writes the latest tab snapshot off the main thread without debounce (for onPause). */
     fun flushTabsStateAsync() {
-        val snapshot = captureTabsStateJson()
+        val snapshot = captureTabsStateJson(captureNavigation = true) ?: return
         tabsPersistJob?.cancel()
         tabsPersistJob = scope.launch(Dispatchers.IO) {
             writeTabsStateAtomically(snapshot)
@@ -876,14 +887,14 @@ class BrowserRuntimeHub(private val appContext: Context) {
 
     /** Writes the latest tab snapshot synchronously (for simulated process death and tests). */
     fun persistTabsStateNow() {
-        val snapshot = captureTabsStateJson()
+        val snapshot = captureTabsStateJson(captureNavigation = true) ?: return
         tabsPersistJob?.cancel()
         tabsPersistJob = null
         writeTabsStateAtomically(snapshot)
     }
 
-    private fun restoreTabsStateFromCandidates(candidates: List<String>) {
-        if (tabPool.tabs.isEmpty() && candidates.isNotEmpty()) {
+    internal fun restoreTabsStateFromCandidates(candidates: List<String>) {
+        if (candidates.isNotEmpty()) {
             val root = candidates.firstNotNullOfOrNull { raw ->
                 runCatching { JSONObject(raw) }.getOrNull()
             }
@@ -894,8 +905,10 @@ class BrowserRuntimeHub(private val appContext: Context) {
                     val url = o.optString("url")
                     if (url.isBlank()) continue
                     val plane = runCatching { TabPlane.valueOf(o.optString("plane", "HUMAN")) }.getOrDefault(TabPlane.HUMAN)
+                    val tabId = o.optString("tabId", "restored_$i")
+                    if (tabPool.tabs.any { it.tabId == tabId }) continue
                     val item = BrowserTabItem(
-                        tabId = o.optString("tabId", "restored_$i"),
+                        tabId = tabId,
                         plane = plane,
                         initialUrl = url,
                         boundTaskId = o.optString("boundTaskId").takeIf { it.isNotEmpty() },
@@ -904,6 +917,10 @@ class BrowserRuntimeHub(private val appContext: Context) {
                         title = o.optString("title", url)
                         lastScrollY = o.optInt("scrollY", 0)
                         pendingRestoreScrollY = lastScrollY
+                        lastSelectedAt = o.optLong("lastSelectedAt")
+                        savedNavigation = o.optJSONObject("navigation")
+                        savedNavigationUrl = url
+                        awaitingRestore = true
                         desktopMode = o.optBoolean("desktopMode", false)
                         awaitingHumanLogin = o.optBoolean("awaitingLogin", false)
                     }
@@ -913,9 +930,9 @@ class BrowserRuntimeHub(private val appContext: Context) {
                 val active = tabPool.tabs.firstOrNull { it.tabId == savedActive }
                     ?: tabPool.humanTabs.lastOrNull()
                     ?: tabPool.tabs.lastOrNull()
-                if (active != null) {
+                if (tabPool.activeTab == null && active != null) {
                     tabPool.activeTabId = active.tabId
-                    tabPool.navigateTab(active, active.url, preserveRestoreScroll = true)
+                    tabPool.resumeRestoredTab(active)
                 }
             }
         }
@@ -1033,15 +1050,18 @@ class BrowserRuntimeHub(private val appContext: Context) {
             mergeUniquePreservingNew(curatedVaultNotes, loaded.vaultNotes) { it.id }
             ambientVault.applyLoadedFromDb(loaded.ambientItems, loaded.ambientDismissed)
 
+            // A cold VIEW intent may already have opened a tab during the disk read.
+            restoreTabsStateFromCandidates(loaded.tabStateCandidates)
+            loadingTabSession = false
+            if (deferredTabWrite) {
+                deferredTabWrite = false
+                flushTabsStateAsync()
+            }
             isPersistedStateLoaded = true
             if (!persistedStateDeferred.isCompleted) {
                 persistedStateDeferred.complete(true)
             }
             snapshotMonitor.reloadFromDbAsync()
-
-            // Wait for proxy gate before navigating restored tabs so no protected URL leaks direct.
-            proxyGateDeferred.await()
-            restoreTabsStateFromCandidates(loaded.tabStateCandidates)
         }
     }
 

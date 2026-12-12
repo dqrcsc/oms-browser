@@ -12,7 +12,7 @@ android {
         testInstrumentationRunner = "android.test.InstrumentationTestRunner"
         minSdk = 30
         targetSdk = 34
-        versionCode = 14
+        versionCode = 16
         versionName = "1.2.0"
     }
 
