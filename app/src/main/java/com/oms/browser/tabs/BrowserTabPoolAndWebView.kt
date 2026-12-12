@@ -69,6 +69,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -120,7 +121,8 @@ data class ClosedTabMemento(
     val title: String,
     val closedAtMs: Long = System.currentTimeMillis(),
     val scrollY: Int = 0,
-    val navigation: JSONObject? = null
+    val navigation: JSONObject? = null,
+    val groupName: String = ""
 )
 
 class TouchUnimpededWebView(context: Context) : WebView(context) {
@@ -174,6 +176,7 @@ class BrowserTabItem(
     var comparisonDocument: String? = null
     var comparisonReturnTaskId: String? = null
     var url by mutableStateOf(initialUrl)
+    internal var groupName by mutableStateOf("")
     var title by mutableStateOf(initialUrl)
     var progress by mutableIntStateOf(0)
     var isLoading by mutableStateOf(false)
@@ -273,7 +276,70 @@ class BrowserTabPool(
     }
 
     val tabs = mutableStateListOf<BrowserTabItem>()
-    val recentlyClosedTabs = mutableStateListOf<ClosedTabMemento>()
+    private val closedStore by lazy { appContext.getSharedPreferences("oms_browser_prefs", Context.MODE_PRIVATE) }
+    val recentlyClosedTabs by lazy {
+        val records = runCatching { JSONArray(closedStore.getString("closed_pages", "[]")) }.getOrElse { JSONArray() }
+        mutableStateListOf<ClosedTabMemento>().apply {
+            for (i in 0 until minOf(10, records.length())) {
+                val entry = records.optJSONObject(i) ?: continue
+                val url = entry.optString("url")
+                val parsed = url.toHttpUrlOrNull() ?: continue
+                if (parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) continue
+                add(ClosedTabMemento(url, entry.optString("title"), entry.optLong("time"),
+                    entry.optInt("scroll").coerceAtLeast(0), groupName = entry.optString("group").take(24)))
+            }
+        }
+    }
+
+    // Only a small, bounded list of ordinary pages survives restart. No WebView bundles or pixels.
+    private fun saveClosedPages() {
+        val records = JSONArray()
+        recentlyClosedTabs.forEach { page ->
+            val parsed = page.url.toHttpUrlOrNull() ?: return@forEach
+            if (page.url.length <= 8192 && parsed.username.isEmpty() && parsed.password.isEmpty()) {
+                records.put(JSONObject().put("url", page.url).put("title", page.title.take(512))
+                    .put("time", page.closedAtMs).put("scroll", page.scrollY).put("group", page.groupName))
+            }
+        }
+        closedStore.edit().putString("closed_pages", records.toString()).apply()
+    }
+
+    internal fun clearClosedPages() {
+        recentlyClosedTabs.clear()
+        lastUndoableClosedTab = null
+        closedStore.edit().remove("closed_pages").apply()
+    }
+
+    internal fun assignGroup(targets: List<BrowserTabItem>, name: String) {
+        val clean = name.trim().take(24)
+        targets.filter { it in tabs && it.plane == TabPlane.HUMAN && !it.isIncognito }
+            .forEach { it.groupName = clean }
+        runtime.persistTabsState()
+    }
+
+    private val previews = android.util.LruCache<String, Bitmap>(8)
+
+    internal fun capturePreview(tab: BrowserTabItem) {
+        if (tab !== activeTab || tab.isIncognito || tab.plane != TabPlane.HUMAN ||
+            tab.isLoading || tab.loadError != null || tab.pdfState != null || tab.isPdfLoading ||
+            tab.readerModeActive || tab.url.isBlank() || tab.stoppedLoad != null) return
+        val view = tab.webView ?: return
+        if (!view.isAttachedToWindow || view.width <= 0 || view.height <= 0 || view.url != tab.url) return
+        // Render directly at card size. At most eight 280 x 144 RGB565 bitmaps, all in memory.
+        runCatching {
+            val bitmap = Bitmap.createBitmap(280, 144, Bitmap.Config.RGB_565)
+            val canvas = Canvas(bitmap)
+            val scale = bitmap.width.toFloat() / view.width
+            canvas.scale(scale, scale)
+            view.draw(canvas)
+            previews.put(tab.documentId, bitmap)
+        }
+    }
+
+    internal fun preview(tab: BrowserTabItem): Bitmap? =
+        if (tab.isIncognito || tab.plane != TabPlane.HUMAN || tab.url.isBlank() ||
+            tab.loadError != null || tab.isLoading || tab.pdfState != null) null else previews.get(tab.documentId)
+
     var lastUndoableClosedTab by mutableStateOf<ClosedTabMemento?>(null)
     private var selectedTabId by mutableStateOf<String?>(null)
     private var lastSelectionTime = 0L
@@ -281,7 +347,10 @@ class BrowserTabPool(
         get() = selectedTabId
         set(value) {
             if (value != selectedTabId) selectedTabId?.let { previous ->
-                tabs.firstOrNull { it.tabId == previous }?.longPressTarget = null
+                tabs.firstOrNull { it.tabId == previous }?.let {
+                    capturePreview(it)
+                    it.longPressTarget = null
+                }
                 runtime.youtubeSubtitles.stopFor(previous)
             }
             selectedTabId = value
@@ -361,6 +430,7 @@ class BrowserTabPool(
         if (isIncognito) ensureWebViewCreated(tab)
         if (closed != null) {
             tab.title = closed.title
+            tab.groupName = closed.groupName
             tab.lastScrollY = closed.scrollY
             tab.pendingRestoreScrollY = closed.scrollY
             tab.savedNavigation = closed.navigation
@@ -425,7 +495,10 @@ class BrowserTabPool(
         if (targets.isEmpty()) return
         val selected = activeTab
         targets.sortedBy { it === selected }.forEach { closeTab(it.tabId, batch = true) }
-        if (!incognito) runCatching { CookieManager.getInstance().flush() }
+        if (!incognito) {
+            saveClosedPages()
+            runCatching { CookieManager.getInstance().flush() }
+        }
         if (humanTabs.isEmpty() || (!incognito && selected in targets && humanTabs.none { !it.isIncognito })) {
             openHumanTab("")
         } else {
@@ -440,6 +513,7 @@ class BrowserTabPool(
         if (idx < 0) return
         runtime.youtubeSubtitles.stopFor(tabId)
         val removed = tabs.removeAt(idx)
+        previews.remove(removed.documentId)
         com.oms.browser.ui.CompanionChatSessionStore.release(tabId)
         removed.pdfLoadJob?.cancel()
         removed.pdfLoadJob = null
@@ -453,12 +527,14 @@ class BrowserTabPool(
                 url = removed.url,
                 title = removed.title.ifBlank { removed.url },
                 scrollY = removed.pendingRestoreScrollY.takeIf { it > 0 } ?: removed.lastScrollY,
-                navigation = removed.savedNavigation.takeIf { removed.savedNavigationUrl == removed.url }
+                navigation = removed.savedNavigation.takeIf { removed.savedNavigationUrl == removed.url },
+                groupName = removed.groupName
             )
             recentlyClosedTabs.add(0, memento)
             while (recentlyClosedTabs.size > 10) {
                 recentlyClosedTabs.removeAt(recentlyClosedTabs.lastIndex)
             }
+            if (!batch) saveClosedPages()
             lastUndoableClosedTab = memento
         }
         removed.pdfState = null
@@ -504,6 +580,7 @@ class BrowserTabPool(
         val index = recentlyClosedTabs.indexOfFirst { it === memento }
         if (index < 0) return null
         recentlyClosedTabs.removeAt(index)
+        saveClosedPages()
         if (lastUndoableClosedTab === memento) lastUndoableClosedTab = null
         return createHumanTab(memento.url, switchToTab = true, isIncognito = false, closed = memento)
     }
@@ -669,6 +746,7 @@ class BrowserTabPool(
         }
         if (tab.url.isBlank()) return false
         runtime.youtubeSubtitles.stopFor(tab.tabId)
+        previews.remove(tab.documentId)
         tab.webView = null
         if (view != null) {
             (view.parent as? ViewGroup)?.removeView(view)
@@ -1735,6 +1813,7 @@ class BrowserTabPool(
                     if (view !== tab.webView) return
                     runtime.youtubeSubtitles.stopFor(tab.tabId)
                     tab.longPressTarget = null
+                    previews.remove(tab.documentId)
                     tab.documentId = java.util.UUID.randomUUID().toString()
                     tab.stoppedLoad = null
                     tab.waitingForResponse = false
@@ -1766,6 +1845,7 @@ class BrowserTabPool(
                         url.substringBefore('#') != tab.url.substringBefore('#')
                     ) {
                         runtime.youtubeSubtitles.stopFor(tab.tabId)
+                        previews.remove(tab.documentId)
                         tab.showDock()
                         tab.readerModeActive = false
                         tab.readerSnapshot = null

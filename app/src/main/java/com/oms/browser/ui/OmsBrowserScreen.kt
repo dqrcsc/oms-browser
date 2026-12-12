@@ -1381,7 +1381,10 @@ fun OmsBrowserScreen(
                             companionAutoStart = false
                             showCompanionSheet = true
                         },
-                        onOpenTabs = { showTabsSheet = true },
+                        onOpenTabs = {
+                            activeTab?.let(pool::capturePreview)
+                            showTabsSheet = true
+                        },
                         onLongPressTabsNewTab = {
                             if (activeTab?.isIncognito == true) {
                                 if (pool.openPrivateTab("") != null) BrowserFeedbackController.show("已新建无痕标签页")

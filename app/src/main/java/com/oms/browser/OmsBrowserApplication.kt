@@ -757,8 +757,7 @@ class BrowserRuntimeHub(private val appContext: Context) {
 
     fun clearHistory() {
         history.clear()
-        tabPool.recentlyClosedTabs.clear()
-        tabPool.lastUndoableClosedTab = null
+        tabPool.clearClosedPages()
         scope.launch(Dispatchers.IO) {
             runCatching { db.clearHistory() }
         }
@@ -868,6 +867,7 @@ class BrowserRuntimeHub(private val appContext: Context) {
                     .put("title", t.title)
                     .put("scrollY", t.pendingRestoreScrollY.takeIf { it > 0 } ?: t.lastScrollY)
                     .put("lastSelectedAt", t.lastSelectedAt)
+                    .put("group", t.groupName.takeIf { t.plane == TabPlane.HUMAN && it.isNotBlank() })
                     .put("navigation", t.savedNavigation.takeIf { t.savedNavigationUrl == t.url })
                     .put("desktopMode", t.desktopMode)
                     .put("boundTaskId", t.boundTaskId ?: "")
@@ -951,6 +951,7 @@ class BrowserRuntimeHub(private val appContext: Context) {
                         lastScrollY = o.optInt("scrollY", 0)
                         pendingRestoreScrollY = lastScrollY
                         lastSelectedAt = o.optLong("lastSelectedAt")
+                        if (plane == TabPlane.HUMAN) groupName = o.optString("group").trim().take(24)
                         savedNavigation = o.optJSONObject("navigation")
                         savedNavigationUrl = url
                         awaitingRestore = true

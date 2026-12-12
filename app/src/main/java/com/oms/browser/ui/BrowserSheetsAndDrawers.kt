@@ -6,7 +6,9 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -21,6 +23,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -45,6 +48,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -56,11 +60,15 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.oms.browser.BrowserRuntimeHub
@@ -1462,8 +1470,13 @@ fun DualPlaneTabGridSheet(
     }
     val ordinary = pool.humanTabs.filterNot { it.isIncognito }
     val privateTabs = pool.humanTabs.filter { it.isIncognito }
+    val names = ordinary.map { it.groupName }.filter { it.isNotBlank() }.distinct()
+    var groupFilter by remember(group) { mutableStateOf<String?>(null) }
+    val selectedGroup = groupFilter?.takeIf { it in names }
+    var editingTab by remember { mutableStateOf<BrowserTabItem?>(null) }
+    var managing by remember { mutableStateOf(false) }
     val all = when (group) {
-        TabGroup.NORMAL -> ordinary
+        TabGroup.NORMAL -> ordinary.filter { selectedGroup == null || it.groupName == selectedGroup }
         TabGroup.PRIVATE -> privateTabs
         TabGroup.AGENT -> pool.agentTabs
     }
@@ -1473,8 +1486,51 @@ fun DualPlaneTabGridSheet(
     var pendingClose by remember { mutableStateOf<List<BrowserTabItem>>(emptyList()) }
     val filter = query.trim()
     val list = all.filter { it.title.contains(filter, true) || it.url.contains(filter, true) }
-    val httpHumanTabs = ordinary.filter { MacChromeHandoffManager.isValidHttpUrl(it.url) }
+    val httpHumanTabs = all.filter { MacChromeHandoffManager.isValidHttpUrl(it.url) }
     var batchSendingToMac by remember { mutableStateOf(false) }
+
+    if (editingTab != null || managing) {
+        val target = editingTab
+        val initial = target?.groupName ?: selectedGroup.orEmpty()
+        var name by remember(target, initial) { mutableStateOf(initial) }
+        fun dismissEditor() {
+            editingTab = null
+            managing = false
+        }
+        fun applyName(value: String) {
+            val targets = if (target != null) listOf(target) else all
+            pool.assignGroup(targets, value)
+            if (target == null) groupFilter = value.trim().ifBlank { null }
+            dismissEditor()
+        }
+        AlertDialog(
+            onDismissRequest = ::dismissEditor,
+            title = { Text(if (target == null) "管理分组" else "移动标签页") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    OutlinedTextField(value = name, onValueChange = { name = it.take(24) },
+                        singleLine = true, label = { Text("分组名称") })
+                    if (target != null) {
+                        names.filter { it != initial }.forEach { existing ->
+                            Text(existing, Modifier.fillMaxWidth().clickable { applyName(existing) }.padding(14.dp))
+                        }
+                    }
+                    if (initial.isNotBlank()) {
+                        TextButton(onClick = { applyName("") }) {
+                            Text(if (target == null) "解散分组，保留标签页" else "移出分组")
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = name.isNotBlank() && name.trim() != initial &&
+                    (target != null || name.trim() !in names), onClick = { applyName(name) }) {
+                    Text(if (target == null) "重命名" else "保存分组")
+                }
+            },
+            dismissButton = { TextButton(onClick = ::dismissEditor) { Text("取消") } }
+        )
+    }
 
     if (showClosed) {
         AlertDialog(
@@ -1487,6 +1543,7 @@ fun DualPlaneTabGridSheet(
                             if (pool.reopenClosedTab(page) != null) onDismiss()
                         }.padding(vertical = 10.dp)) {
                             Text(page.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            if (page.groupName.isNotBlank()) Text(page.groupName, fontSize = 12.sp, color = palette.accent)
                             Text(page.url, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
@@ -1539,6 +1596,21 @@ fun DualPlaneTabGridSheet(
                 onClick = { searching = !searching }
             )
         }
+        if (group == TabGroup.NORMAL && names.isNotEmpty() && !searching) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    (listOf<String?>(null) + names).forEach { name ->
+                        val chosen = selectedGroup == name
+                        Text(name ?: "全部", fontSize = 13.sp,
+                            color = if (chosen) palette.accent else palette.textSecondary,
+                            modifier = Modifier.clip(CircleShape)
+                                .background(if (chosen) palette.accentSoft else palette.subtleSurface)
+                                .clickable { groupFilter = name }.padding(horizontal = 14.dp, vertical = 9.dp))
+                    }
+                }
+                if (selectedGroup != null) TextButton(onClick = { managing = true }) { Text("管理分组") }
+            }
+        }
         if (searching) {
             val focus = remember { FocusRequester() }
             OutlinedTextField(
@@ -1565,7 +1637,7 @@ fun DualPlaneTabGridSheet(
                 )
                 if (httpHumanTabs.size > 1) {
                     BrowserSecondaryButton(
-                        label = if (batchSendingToMac) "推送中…" else "推送全部到 Mac",
+                        label = if (batchSendingToMac) "推送中…" else if (selectedGroup == null) "推送全部到 Mac" else "推送本组到 Mac",
                         icon = BrowserIcons.Desktop,
                         contentColor = palette.accent,
                         height = 34.dp,
@@ -1624,8 +1696,8 @@ fun DualPlaneTabGridSheet(
             }
         } else {
             val activeIndex = list.indexOfFirst { it.tabId == pool.activeTabId }.coerceAtLeast(0)
-            val gridState = androidx.compose.runtime.key(group, filter) {
-                androidx.compose.foundation.lazy.grid.rememberLazyGridState(initialFirstVisibleItemIndex = (activeIndex - 2).coerceAtLeast(0))
+            val gridState = androidx.compose.runtime.key(group, selectedGroup, filter) {
+                androidx.compose.foundation.lazy.grid.rememberLazyGridState(initialFirstVisibleItemIndex = activeIndex / 2 * 2)
             }
             LazyVerticalGrid(
                 state = gridState,
@@ -1639,7 +1711,26 @@ fun DualPlaneTabGridSheet(
                     val host = runCatching { Uri.parse(tab.url).host?.removePrefix("www.").orEmpty() }.getOrDefault("")
                     val monogram = (host.firstOrNull() ?: tab.title.firstOrNull() ?: '新').uppercaseChar()
 
+                    val preview = pool.preview(tab)
+                    var drag by remember(tab) { mutableFloatStateOf(0f) }
+                    val swipe = if (group == TabGroup.NORMAL && tab.url.startsWith("http")) {
+                        Modifier.offset { IntOffset(drag.toInt(), 0) }.pointerInput(tab) {
+                            detectHorizontalDragGestures(
+                                onDragStart = { drag = 0f },
+                                onDragCancel = { drag = 0f },
+                                onDragEnd = {
+                                    val close = kotlin.math.abs(drag) >= size.width * 0.4f
+                                    drag = 0f
+                                    if (close && tab in pool.tabs) pool.closeTab(tab.tabId)
+                                }
+                            ) { change, dx ->
+                                change.consume()
+                                drag = (drag + dx).coerceIn(-size.width.toFloat(), size.width.toFloat())
+                            }
+                        }
+                    } else Modifier
                     BrowserSurfaceCard(
+                        modifier = swipe,
                         cornerRadius = 16.dp,
                         containerColor = if (isActive) palette.accentSoft else palette.cardSurface,
                         borderColor = if (isActive) palette.accent else palette.hairline,
@@ -1735,6 +1826,11 @@ fun DualPlaneTabGridSheet(
                             }
                         }
 
+                        if (preview != null && !searching) {
+                            Spacer(Modifier.height(8.dp))
+                            Image(preview.asImageBitmap(), contentDescription = null, contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxWidth().height(68.dp).clip(RoundedCornerShape(8.dp)))
+                        }
                         Spacer(Modifier.height(10.dp))
                         Text(
                             tab.title.ifBlank { "新标签页" },
@@ -1745,6 +1841,14 @@ fun DualPlaneTabGridSheet(
                             minLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )
+                        if (group == TabGroup.NORMAL && !searching) {
+                            Row(Modifier.fillMaxWidth().clickable { editingTab = tab }.padding(vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                Icon(BrowserIcons.Layers, null, tint = palette.accent, modifier = Modifier.size(14.dp))
+                                Text(tab.groupName.ifBlank { "加入分组" }, fontSize = 12.sp, color = palette.accent,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
                         if (tab.awaitingHumanLogin) {
                             Spacer(Modifier.height(6.dp))
                             Text("● 等待本人登录接手", fontSize = 11.sp, color = palette.warning, fontWeight = FontWeight.Medium)
@@ -1786,8 +1890,8 @@ fun DualPlaneTabGridSheet(
                 icon = BrowserIcons.Plus,
                 modifier = Modifier.weight(1f),
                 onClick = {
-                    pool.openHumanTab("", switchToTab = true)
-                    runtime.persistTabsState()
+                    val created = pool.openHumanTab("", switchToTab = true)
+                    if (selectedGroup != null) pool.assignGroup(listOf(created), selectedGroup)
                     onDismiss()
                 }
             )

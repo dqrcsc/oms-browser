@@ -10,6 +10,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertSame
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -36,6 +37,53 @@ class DailyBrowserV1FeaturesTest {
         runtime.tabPool.activeTabId = null
         runtime.history.clear()
         runtime.bookmarks.clear()
+    }
+
+    @Test
+    fun groupsAndRecentPagesSurviveRestartWithoutPrivateOrAgentData() {
+        val pool = runtime.tabPool
+        val a = pool.openHumanTab("https://docs.example.com/a")
+        val b = pool.openHumanTab("https://docs.example.com/b")
+        val privateTab = BrowserTabItem("secret", TabPlane.HUMAN, "https://private.test/", isIncognito = true)
+        val agent = BrowserTabItem("agent", TabPlane.AGENT, "https://agent.test/")
+        pool.tabs.addAll(listOf(privateTab, agent))
+        pool.assignGroup(pool.tabs.toList(), "  Travel  ")
+        assertEquals("", privateTab.groupName)
+        assertEquals("", agent.groupName)
+        a.lastScrollY = 432
+        pool.closeTab(a.tabId)
+        pool.closeTab(agent.tabId)
+        pool.closeTab(privateTab.tabId)
+        runtime.persistTabsStateNow()
+        val saved = File(app.filesDir, "state/tabs_state.json").readText()
+        val fresh = BrowserRuntimeHub(app)
+        fresh.restoreTabsStateFromCandidates(listOf(saved))
+        assertEquals("Travel", fresh.tabPool.tabs.first { it.tabId == b.tabId }.groupName)
+        val closed = fresh.tabPool.recentlyClosedTabs.single()
+        assertEquals(a.url, closed.url)
+        assertNull(closed.navigation)
+        val reopened = requireNotNull(fresh.tabPool.reopenClosedTab(closed))
+        assertEquals(432, reopened.pendingRestoreScrollY)
+        assertEquals("Travel", reopened.groupName)
+        assertTrue(BrowserRuntimeHub(app).tabPool.recentlyClosedTabs.isEmpty())
+        fresh.tabPool.closeTab(reopened.tabId)
+        fresh.clearHistory()
+        assertTrue(BrowserRuntimeHub(app).tabPool.recentlyClosedTabs.isEmpty())
+    }
+
+    @Test
+    fun closedPagesRemainBoundedAndGroupChangesStayScoped() {
+        val pool = runtime.tabPool
+        val keep = pool.openHumanTab("")
+        val pages = (1..12).map { pool.openHumanTab("https://example.test/$it", false) }
+        pool.assignGroup(pages, "Notes")
+        pool.assignGroup(listOf(pages.first()), "")
+        assertEquals("", keep.groupName)
+        assertEquals("", pages.first().groupName)
+        assertEquals("Notes", pages.last().groupName)
+        pool.closeConfirmedGroup(pages, false)
+        assertSame(keep, pool.activeTab)
+        assertEquals(10, BrowserRuntimeHub(app).tabPool.recentlyClosedTabs.size)
     }
 
     @Test

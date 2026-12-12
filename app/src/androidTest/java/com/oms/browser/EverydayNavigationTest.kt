@@ -375,6 +375,73 @@ class EverydayNavigationTest : ActivityInstrumentationTestCase2<MainActivity>(Ma
         }
     }
 
+    fun testGroupFilterRenameAndDissolveKeepPagesOpen() {
+        val pool = runtime.tabPool
+        until("Session ready") { main { runtime.isPersistedStateLoaded } }
+        val original = main { pool.activeTabId }
+        val first = BrowserTabItem("group-first", TabPlane.HUMAN, "").apply { title = "Group first" }
+        val second = BrowserTabItem("group-other", TabPlane.HUMAN, "").apply { title = "Other topic" }
+        try {
+            main {
+                pool.tabs.addAll(listOf(first, second))
+                pool.activeTabId = first.tabId
+                pool.assignGroup(listOf(first), "Travel")
+            }
+            click(main { pool.humanTabs.size.toString() })
+            click("Travel")
+            until("Only selected group") { label("管理分组") != null && label("Other topic") == null }
+            click("管理分组")
+            enter("Notes")
+            click("重命名")
+            until("Renamed") { main { first.groupName == "Notes" } }
+            click("管理分组")
+            click("解散分组，保留标签页")
+            until("Dissolved") { main { first.groupName.isEmpty() } }
+            assertTrue(main { first in pool.tabs && second in pool.tabs })
+        } finally {
+            main {
+                pool.tabs.remove(first)
+                pool.tabs.remove(second)
+                pool.activeTabId = original
+            }
+        }
+    }
+
+    fun testPreviewSwipeCloseAndUndo() {
+        val pool = runtime.tabPool
+        until("Session ready") { main { runtime.isPersistedStateLoaded } }
+        Pages().use { pages ->
+            val url = pages.origin + "/reading"
+            val tab = main { pool.openHumanTab(url) }
+            try {
+                until("Page ready") { main { tab.webView?.title == "Long article" && !tab.isLoading } }
+                click(main { pool.humanTabs.size.toString() })
+                until("Visible thumbnail") { label("Long article") != null && main { pool.preview(tab)?.width == 280 } }
+                val rect = android.graphics.Rect()
+                label("Long article")!!.getBoundsInScreen(rect)
+                val dx = main { activity.window.decorView.width } * 0.30f
+                val start = SystemClock.uptimeMillis()
+                val sign = if (rect.centerX() > dx * 1.6f) -1 else 1
+                for (step in 0..13) {
+                    val action = when (step) {
+                        0 -> MotionEvent.ACTION_DOWN
+                        13 -> MotionEvent.ACTION_UP
+                        else -> MotionEvent.ACTION_MOVE
+                    }
+                    val event = MotionEvent.obtain(start, SystemClock.uptimeMillis(), action,
+                        rect.exactCenterX() + sign * dx * step / 13, rect.exactCenterY(), 0)
+                    try { instrumentation.sendPointerSync(event) } finally { event.recycle() }
+                    SystemClock.sleep(20)
+                }
+                until("Swiped tab closed") { main { tab !in pool.tabs && pool.preview(tab) == null } }
+                click("撤销关闭标签")
+                until("Original article reopened") { main { pool.activeTab?.url == url && pool.activeTab !== tab } }
+            } finally {
+                main { pool.tabs.filter { it.url == url }.forEach { pool.closeTab(it.tabId) } }
+            }
+        }
+    }
+
     fun testReaderStyleAndExitKeepOriginalPage() {
         val hub = runtime
         val pool = hub.tabPool
