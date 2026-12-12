@@ -18,6 +18,18 @@ import org.robolectric.annotation.Config
 class DefaultBrowserAndSearchTest {
 
     @Test
+    fun extractsChineseSharedUrlsAndBalancedParentheses() {
+        val url = "https://example.org/产品/指南(入门)?part=1#原文"
+        for (text in listOf(url, "阅读《$url》。", "阅读 ($url).", "说明：$url，推荐")) {
+            assertEquals(url, DefaultBrowserHelper.extractSharedUrl(text))
+        }
+        assertEquals("https://[::1]/a_(b)", DefaultBrowserHelper.extractSharedUrl("See (https://[::1]/a_(b))."))
+        assertEquals("https://example.org/甲，乙/指南", DefaultBrowserHelper.extractSharedUrl("https://example.org/甲，乙/指南"))
+        assertEquals("https://example.org/甲，乙/指南", DefaultBrowserHelper.extractSharedUrl("阅读《https://example.org/甲，乙/指南》。"))
+        assertNull(DefaultBrowserHelper.extractSharedUrl("普通分享文字"))
+    }
+
+    @Test
     fun `extracts incoming ACTION_WEB_SEARCH query and persists home prompt dismissal`() {
         val app = RuntimeEnvironment.getApplication() as OmsBrowserApplication
         val searchIntent = Intent(Intent.ACTION_WEB_SEARCH).apply {

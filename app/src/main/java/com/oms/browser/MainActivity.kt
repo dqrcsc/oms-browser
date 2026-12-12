@@ -234,10 +234,9 @@ class MainActivity : ComponentActivity() {
                 }
             }
             Intent.ACTION_SEND -> {
-                val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim().orEmpty()
+                val sharedText = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.trim().orEmpty()
                 if (sharedText.isNotEmpty()) {
-                    val extractedUrl = Regex("""https?://[^\s\u4e00-\u9fa5"<>]+""", RegexOption.IGNORE_CASE)
-                        .find(sharedText)?.value
+                    val extractedUrl = DefaultBrowserHelper.extractSharedUrl(sharedText)
                     if (extractedUrl != null) {
                         openExternalLink(extractedUrl, runtime)
                     } else {

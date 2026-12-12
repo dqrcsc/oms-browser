@@ -1446,7 +1446,7 @@ fun DualPlaneTabGridSheet(
     val pool = runtime.tabPool
     val scope = rememberCoroutineScope()
     var selectedPlane by remember {
-        mutableStateOf(if (pool.agentAttentionCount > 0) TabPlane.AGENT else TabPlane.HUMAN)
+        mutableStateOf(pool.activeTab?.plane ?: TabPlane.HUMAN)
     }
     val list = if (selectedPlane == TabPlane.HUMAN) pool.humanTabs else pool.agentTabs
     val httpHumanTabs = pool.humanTabs.filter { !it.isIncognito && MacChromeHandoffManager.isValidHttpUrl(it.url) }
@@ -1522,6 +1522,12 @@ fun DualPlaneTabGridSheet(
                 }
             }
         }
+        if (selectedPlane == TabPlane.HUMAN && pool.lastUndoableClosedTab != null) {
+            TextButton(onClick = {
+                pool.undoCloseLastTab()
+                onDismiss()
+            }) { Text("撤销关闭标签") }
+        }
         if (list.isEmpty()) {
             BrowserSurfaceCard(modifier = Modifier.fillMaxWidth()) {
                 Text(
@@ -1532,7 +1538,12 @@ fun DualPlaneTabGridSheet(
                 )
             }
         } else {
+            val activeIndex = list.indexOfFirst { it.tabId == pool.activeTabId }.coerceAtLeast(0)
+            val gridState = androidx.compose.runtime.key(selectedPlane) {
+                androidx.compose.foundation.lazy.grid.rememberLazyGridState(initialFirstVisibleItemIndex = (activeIndex - 2).coerceAtLeast(0))
+            }
             LazyVerticalGrid(
+                state = gridState,
                 columns = GridCells.Fixed(2),
                 modifier = Modifier.fillMaxWidth().heightIn(max = 390.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -1635,7 +1646,7 @@ fun DualPlaneTabGridSheet(
                                             runtime.persistTabsState()
                                         }
                                 ) {
-                                    Icon(BrowserIcons.Close, contentDescription = "关闭标签", tint = palette.textTertiary, modifier = Modifier.size(13.dp))
+                                    Icon(BrowserIcons.Close, contentDescription = "关闭标签：${tab.title.ifBlank { tab.url }}", tint = palette.textTertiary, modifier = Modifier.size(13.dp))
                                 }
                             }
                         }

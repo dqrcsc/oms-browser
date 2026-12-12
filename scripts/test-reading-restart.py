@@ -3,10 +3,12 @@
 import argparse
 import os
 import re
+import shlex
 import subprocess
 import threading
 import time
 import xml.etree.ElementTree as ET
+from urllib.parse import unquote, urlsplit
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PACKAGE = "com.oms.browser"
@@ -15,8 +17,11 @@ ACTIVITY = PACKAGE + "/.MainActivity"
 
 class Pages(BaseHTTPRequestHandler):
     def do_GET(self):
-        page = self.path.strip("/")
-        if page not in ("A", "B", "C", "D"):
+        request = urlsplit(self.path)
+        page = unquote(request.path.strip("/"))
+        if page == "产品/指南(入门)" and request.query == "part=2":
+            page = "Shared"
+        if page not in ("A", "B", "C", "D", "Shared"):
             self.send_error(404)
             return
         following = {"A": "B", "B": "C"}.get(page)
@@ -27,6 +32,8 @@ class Pages(BaseHTTPRequestHandler):
         <header><h1>Document {page}</h1>{link}
         <p id="marker">Offset 0</p></header>
         <script>addEventListener('scroll',()=>document.getElementById('marker').textContent='Offset '+Math.round(scrollY))</script>"""
+        if page == "Shared":
+            html += """<script>document.querySelector('h1').textContent += ' ' + decodeURIComponent(location.hash)</script>"""
         data = html.encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -123,6 +130,14 @@ def check(device, origin):
     def view(page):
         device.launch("-a", "android.intent.action.VIEW", "-d", origin + "/" + page)
 
+    url = origin + "/产品/指南(入门)?part=2#原文"
+    for i, template in enumerate(("{}", "阅读《{}》。", "链接：({})。")):
+        text = template.format(url + str(i))
+        device.launch("-a", "android.intent.action.SEND", "-t", "text/plain",
+                      "--es", "android.intent.extra.TEXT", shlex.quote(text))
+        device.wait(lambda labels: f"Document Shared #原文{i}" in labels)
+    print("PASS shared Chinese URL, balanced brackets and query reach the web server", flush=True)
+
     # Start from a known empty tab without clearing existing browser data.
     view("D")
     device.document("D")
@@ -158,6 +173,13 @@ def check(device, origin):
                   if n.get("text", "").startswith("Offset "))
     print(f"Reading position before restart: {offset} CSS pixels", flush=True)
     print("PASS warm Back returns to the list", flush=True)
+
+    count = next(n.get("text") for n in device.screen().iter("node") if n.get("text", "").isdigit())
+    device.tap(count)
+    device.tap("关闭标签：Reading C " + origin.rsplit(":", 1)[1])
+    device.tap("撤销关闭标签")
+    device.document("C", offset)
+    print("PASS undo restores the same reading position", flush=True)
 
     device.background_and_stop()
     device.launch("-a", "android.intent.action.MAIN")

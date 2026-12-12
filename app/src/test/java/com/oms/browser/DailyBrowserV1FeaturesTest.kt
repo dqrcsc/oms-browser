@@ -116,6 +116,7 @@ class DailyBrowserV1FeaturesTest {
     fun undoCloseTabRestoresNormalTabAndSkipsIncognitoTab() {
         val t1 = runtime.tabPool.openHumanTab("https://docs.example.com/guide", switchToTab = true, isIncognito = false)
         t1.title = "Developer Guide"
+        t1.pendingRestoreScrollY = 512
 
         runtime.tabPool.closeTab(t1.tabId)
         assertEquals(1, runtime.tabPool.recentlyClosedTabs.size)
@@ -127,6 +128,7 @@ class DailyBrowserV1FeaturesTest {
         assertNotNull(restored)
         assertEquals("https://docs.example.com/guide", restored!!.url)
         assertEquals("Developer Guide", restored.title)
+        assertEquals(512, restored.pendingRestoreScrollY)
         assertEquals(restored.tabId, runtime.tabPool.activeTabId)
         assertFalse(restored.isIncognito)
         assertNull(runtime.tabPool.lastUndoableClosedTab)
@@ -137,6 +139,18 @@ class DailyBrowserV1FeaturesTest {
         runtime.tabPool.closeTab(inc.tabId)
         assertTrue("Closing incognito tab must not push to recentlyClosedTabs", runtime.tabPool.recentlyClosedTabs.isEmpty())
         assertNull(runtime.tabPool.lastUndoableClosedTab)
+    }
+
+    @Test
+    fun closingActiveTabSelectsLastReadNormalTab() {
+        val pool = runtime.tabPool
+        val first = pool.openHumanTab("")
+        val second = pool.openHumanTab("")
+        pool.openHumanTab("")
+        pool.activeTabId = first.tabId
+        pool.activeTabId = second.tabId
+        pool.closeTab(second.tabId)
+        assertEquals(first.tabId, pool.activeTabId)
     }
 
     @Test

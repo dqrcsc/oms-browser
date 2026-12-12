@@ -155,6 +155,15 @@ fun OmsBrowserScreen(
 
 
     var isEditingOmnibar by remember { mutableStateOf(false) }
+    var pendingSearch by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    fun cancelSearch() {
+        pendingSearch?.cancel()
+        pendingSearch = null
+    }
+    fun dismissOmnibar() {
+        cancelSearch()
+        isEditingOmnibar = false
+    }
     var omnibarInitialEngine by remember { mutableStateOf(SearchEngineTarget.AUTO_AI) }
     var showVoiceSearchSheet by remember { mutableStateOf(false) }
     var voicePreferredEngine by remember { mutableStateOf(SearchEngineTarget.AUTO_AI) }
@@ -252,7 +261,7 @@ fun OmsBrowserScreen(
     BackHandler {
         when {
             pool.exitFullscreenIfActive() -> Unit
-            isEditingOmnibar -> isEditingOmnibar = false
+            isEditingOmnibar -> dismissOmnibar()
             showFindBar -> {
                 activeTab?.webView?.clearMatches()
                 showFindBar = false
@@ -1359,24 +1368,28 @@ fun OmsBrowserScreen(
                 runtime = runtime,
                 initialUrl = activeTab?.url.orEmpty(),
                 initialEngine = omnibarInitialEngine,
+                isRoutingAi = pendingSearch != null,
+                onEdit = ::cancelSearch,
                 onSwitchToVoice = { chosenEngine ->
-                    isEditingOmnibar = false
+                    dismissOmnibar()
                     openVoiceSearchWithEngine(chosenEngine)
                 },
                 onSubmit = { rawInput, chosenEngine ->
-                    scope.launch {
+                    cancelSearch()
+                    pendingSearch = scope.launch {
                         val plan = runtime.executeSmartSearch(
                             rawInput = rawInput,
                             preferredEngine = chosenEngine,
                             targetTab = activeTab
                         )
+                        pendingSearch = null
                         isEditingOmnibar = false
                         if (plan.usedAiModel && plan.rewrittenQuery != rawInput.trim()) {
                             BrowserFeedbackController.show("✦ ${plan.summaryBadge}", BrowserToastKind.SUCCESS)
                         }
                     }
                 },
-                onDismiss = { isEditingOmnibar = false }
+                onDismiss = ::dismissOmnibar
             )
         }
 
@@ -1627,6 +1640,7 @@ fun OmsBrowserScreen(
     if (showTabsSheet) {
         ModalBottomSheet(
             onDismissRequest = { showTabsSheet = false },
+            sheetState = androidx.compose.material3.rememberModalBottomSheetState(skipPartiallyExpanded = true),
             containerColor = palette.sheetSurface,
             contentColor = palette.textPrimary
         ) {
@@ -2535,6 +2549,8 @@ private fun FocusedOmnibarOverlay(
     runtime: BrowserRuntimeHub,
     initialUrl: String,
     initialEngine: SearchEngineTarget = SearchEngineTarget.AUTO_AI,
+    isRoutingAi: Boolean,
+    onEdit: () -> Unit,
     onSwitchToVoice: (SearchEngineTarget) -> Unit,
     onSubmit: (String, SearchEngineTarget) -> Unit,
     onDismiss: () -> Unit
@@ -2543,7 +2559,11 @@ private fun FocusedOmnibarOverlay(
     val palette = BrowserTheme.colors
     val focusRequester = remember { FocusRequester() }
     var selectedEngine by remember(initialEngine) { mutableStateOf(initialEngine) }
-    var isRoutingAi by remember { mutableStateOf(false) }
+    val keyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
+    fun submit(text: String, engine: SearchEngineTarget) {
+        keyboard?.hide()
+        onSubmit(text, engine)
+    }
     val seedText = if (initialEngine != SearchEngineTarget.AUTO_AI && initialUrl.startsWith("http")) "" else initialUrl
     var tfv by remember(initialEngine) {
         mutableStateOf(
@@ -2606,7 +2626,10 @@ private fun FocusedOmnibarOverlay(
                 Spacer(Modifier.width(8.dp))
                 BasicTextField(
                     value = tfv,
-                    onValueChange = { tfv = it },
+                    onValueChange = {
+                        if (it.text != tfv.text) onEdit()
+                        tfv = it
+                    },
                     singleLine = true,
                     textStyle = TextStyle(
                         color = palette.textPrimary,
@@ -2616,8 +2639,7 @@ private fun FocusedOmnibarOverlay(
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
                     keyboardActions = KeyboardActions(onGo = {
                         if (tfv.text.isNotBlank() && !isRoutingAi) {
-                            isRoutingAi = true
-                            onSubmit(tfv.text, selectedEngine)
+                            submit(tfv.text, selectedEngine)
                         }
                     }),
                     modifier = Modifier
@@ -2636,6 +2658,7 @@ private fun FocusedOmnibarOverlay(
                         modifier = Modifier
                             .size(26.dp)
                             .browserBounceClick(scaleDown = 0.85f, shape = CircleShape) {
+                                onEdit()
                                 tfv = TextFieldValue("")
                             }
                             .background(palette.subtleSurface, CircleShape)
@@ -2657,14 +2680,12 @@ private fun FocusedOmnibarOverlay(
                 }
             }
 
-            if (tfv.text.isNotBlank()) {
+            if (tfv.text.isNotBlank() && !isRoutingAi) {
                 BrowserPrimaryButton(
-                    label = if (isRoutingAi) "直达中" else "前往",
-                    enabled = !isRoutingAi,
+                    label = "前往",
                     height = 38.dp,
                     onClick = {
-                        isRoutingAi = true
-                        onSubmit(tfv.text, selectedEngine)
+                        submit(tfv.text, selectedEngine)
                     }
                 )
             } else {
@@ -2687,6 +2708,7 @@ private fun FocusedOmnibarOverlay(
                     modifier = Modifier
                         .height(30.dp)
                         .browserBounceClick(scaleDown = 0.94f, shape = chipShape) {
+                            onEdit()
                             selectedEngine = eng
                         }
                         .background(if (active) palette.accentSoft else palette.subtleSurface, chipShape)
@@ -2725,8 +2747,7 @@ private fun FocusedOmnibarOverlay(
                 borderColor = palette.accent.copy(alpha = 0.45f),
                 contentPadding = PaddingValues(horizontal = 13.dp, vertical = 10.dp),
                 onClick = {
-                    isRoutingAi = true
-                    onSubmit(clipboardPreview, selectedEngine)
+                    submit(clipboardPreview, selectedEngine)
                 }
             ) {
                 Row(
@@ -2753,7 +2774,7 @@ private fun FocusedOmnibarOverlay(
                 BrowserSurfaceCard(
                     cornerRadius = 13.dp,
                     contentPadding = PaddingValues(horizontal = 13.dp, vertical = 9.dp),
-                    onClick = { onSubmit(h.url, SearchEngineTarget.AUTO_AI) }
+                    onClick = { submit(h.url, SearchEngineTarget.AUTO_AI) }
                 ) {
                     Text(h.title, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(h.url, fontSize = 11.5.sp, color = palette.textTertiary, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -3002,14 +3023,14 @@ private fun RouteErrorStateView(
                 Text("${err.failedHost} (${err.description})", fontSize = 12.5.sp, color = palette.textSecondary)
                 Spacer(Modifier.height(14.dp))
                 BrowserPrimaryButton(
-                    label = "将 ${err.failedHost} 加入强制代理并重试",
-                    icon = BrowserIcons.ShieldCheck,
+                    label = "重新加载",
+                    icon = BrowserIcons.Refresh,
                     modifier = Modifier.fillMaxWidth(),
-                    onClick = { onAddStrictProxyAndRetry(err.failedHost) }
+                    onClick = onRetry
                 )
                 Spacer(Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    BrowserSecondaryButton(label = "仅重试直连", modifier = Modifier.weight(1f), onClick = onRetry)
+                    BrowserSecondaryButton(label = "本站始终使用代理", modifier = Modifier.weight(1f), onClick = { onAddStrictProxyAndRetry(err.failedHost) })
                     BrowserSecondaryButton(label = "管理节点池", modifier = Modifier.weight(1f), onClick = onOpenProxyNodes)
                 }
             }

@@ -100,6 +100,42 @@ object DefaultBrowserHelper {
             .apply()
     }
 
+    // Share text often wraps a URL in punctuation, including Chinese quotation marks.
+    private val sharedUrl = Regex("""https?://[^\s\p{Z}<>"“”‘’《》「」【】]+""", RegexOption.IGNORE_CASE)
+
+    fun extractSharedUrl(text: String): String? {
+        for (match in sharedUrl.findAll(text)) {
+            var url = match.value
+            val inSentence = match.range.first > 0 || match.range.last < text.lastIndex
+            val prosePunctuation = "、，。；！？"
+            val closingQuote = when (text.getOrNull(match.range.first - 1)) {
+                '《' -> '》'
+                '“' -> '”'
+                '「' -> '」'
+                '【' -> '】'
+                '<' -> '>'
+                '"' -> '"'
+                else -> null
+            }
+            val quoted = closingQuote != null && text.getOrNull(match.range.last + 1) == closingQuote
+            if (!quoted) {
+                if (inSentence) {
+                    val end = url.indexOfAny(prosePunctuation.toCharArray())
+                    if (end >= 0) url = url.substring(0, end)
+                    url = url.trimEnd('.', ',', ';', '!', ':')
+                } else {
+                    url = url.trimEnd { it in prosePunctuation }
+                }
+                for ((open, close) in listOf('(' to ')', '（' to '）', '[' to ']')) {
+                    val unmatched = url.count { it == close } - url.count { it == open }
+                    url = url.dropLast(minOf(unmatched.coerceAtLeast(0), url.takeLastWhile { it == close }.length))
+                }
+            }
+            if (!android.net.Uri.parse(url).host.isNullOrBlank()) return url
+        }
+        return null
+    }
+
     /**
      * Extracts search query or URL from `ACTION_WEB_SEARCH` or `ACTION_SEND` intents.
      */
