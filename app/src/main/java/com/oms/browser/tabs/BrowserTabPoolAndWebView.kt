@@ -3,6 +3,7 @@ package com.oms.browser.tabs
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
+import android.graphics.Canvas
 import android.content.MutableContextWrapper
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -102,6 +103,19 @@ data class ClosedTabMemento(
 
 class TouchUnimpededWebView(context: Context) : WebView(context) {
     var onTouchDown: (() -> Unit)? = null
+    internal var skipEmptyRestoreFrame = false
+
+    override fun onDraw(canvas: Canvas) {
+        if (skipEmptyRestoreFrame) {
+            skipEmptyRestoreFrame = false
+            // Keep the first window frame from waiting for Chromium to draw an empty surface.
+            if (canvas.isHardwareAccelerated && contentHeight == 0) {
+                postInvalidateOnAnimation()
+                return
+            }
+        }
+        super.onDraw(canvas)
+    }
 
     override fun dispatchTouchEvent(ev: MotionEvent?): Boolean {
         if (ev?.actionMasked == MotionEvent.ACTION_DOWN) onTouchDown?.invoke()
@@ -960,7 +974,11 @@ class BrowserTabPool(
         url: String,
         isBackgroundAgentRead: Boolean
     ) {
+        val firstReadingView = tab.webView == null && tab.plane == TabPlane.HUMAN && tab === activeTab
         val wv = ensureWebViewCreated(tab)
+        if (firstReadingView && tab.savedNavigationUrl == url && tab.savedNavigation != null) {
+            wv.skipEmptyRestoreFrame = true
+        }
         if (tab.plane == TabPlane.AGENT && wv.parent == null) {
             // Offscreen standard mobile viewport (1080x2340) so responsive layout & lazy-load compute cleanly!
             wv.measure(

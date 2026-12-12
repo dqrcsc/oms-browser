@@ -2,7 +2,9 @@ package com.oms.browser
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.os.Looper
+import android.webkit.WebView
 import com.oms.browser.page.LReadSnapshot
 import com.oms.browser.page.PageBlock
 import com.oms.browser.protocol.BrowserAgentEngine
@@ -10,6 +12,7 @@ import com.oms.browser.protocol.DEFAULT_ACTIVE_SNAPSHOT_TTL_MS
 import com.oms.browser.protocol.DurableProtocolStoreIo
 import com.oms.browser.protocol.ScopePolicy
 import com.oms.browser.proxy.RouteAction
+import com.oms.browser.tabs.TouchUnimpededWebView
 import com.oms.browser.ui.PdfBitmapCache
 import com.oms.browser.ui.defaultPdfBitmapCacheBudgetBytes
 import kotlinx.coroutines.delay
@@ -27,12 +30,65 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
+import org.robolectric.shadow.api.Shadow
+import org.robolectric.shadows.ShadowWebView
 import java.io.File
 
 /** Regression tests for the 1.2.0 startup, persistence, and PDF memory optimizations. */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = OmsBrowserApplication::class)
 class PerformanceOptimizationTest {
+    @Implements(WebView::class)
+    class DrawingWebViewShadow : ShadowWebView() {
+        var pageHeight = 0
+        var draws = 0
+
+        @Implementation
+        protected fun getContentHeight(): Int = pageHeight
+
+        @Implementation
+        @Suppress("UNUSED_PARAMETER")
+        protected fun onDraw(canvas: Canvas) {
+            draws++
+        }
+    }
+
+    @Test
+    @Config(shadows = [DrawingWebViewShadow::class])
+    fun emptyRestoredHardwareFrameIsSkippedOnlyOnce() {
+        val view = TouchUnimpededWebView(RuntimeEnvironment.getApplication())
+        val kernel = Shadow.extract<DrawingWebViewShadow>(view)
+        val hardware = object : Canvas() { override fun isHardwareAccelerated() = true }
+        view.layout(0, 0, 100, 100)
+        view.skipEmptyRestoreFrame = true
+        view.draw(hardware)
+        assertEquals(0, kernel.draws)
+        view.draw(hardware)
+        assertEquals(1, kernel.draws)
+        view.destroy()
+    }
+
+    @Test
+    @Config(shadows = [DrawingWebViewShadow::class])
+    fun firstDrawIsPreservedForReadyContentSoftwareAndOrdinaryWebViews() {
+        val view = TouchUnimpededWebView(RuntimeEnvironment.getApplication())
+        val kernel = Shadow.extract<DrawingWebViewShadow>(view)
+        val hardware = object : Canvas() { override fun isHardwareAccelerated() = true }
+        view.layout(0, 0, 100, 100)
+        view.draw(hardware)
+        assertEquals(1, kernel.draws)
+        view.skipEmptyRestoreFrame = true
+        view.draw(Canvas())
+        assertEquals(2, kernel.draws)
+        kernel.pageHeight = 1200
+        view.skipEmptyRestoreFrame = true
+        view.draw(hardware)
+        assertEquals(3, kernel.draws)
+        view.destroy()
+    }
+
 
     @Test
     fun pdfBitmapCacheEnforcesByteBudgetAndEvictsStaleZoomWidths() {
