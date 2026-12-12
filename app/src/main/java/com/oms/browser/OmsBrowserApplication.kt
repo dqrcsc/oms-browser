@@ -810,10 +810,16 @@ class BrowserRuntimeHub(private val appContext: Context) {
             browserStateFlushJob?.cancel()
             coordinatorStateFlushJob?.cancel()
             browserStateFlushJob = scope.launch(Dispatchers.IO) {
-                runCatching { agentEngine.flushToDisk() }
+                runCatching {
+                    agentEngine.ensureLoaded()
+                    agentEngine.flushToDisk()
+                }
             }
             coordinatorStateFlushJob = scope.launch(Dispatchers.IO) {
-                runCatching { localCoordinator.flushToDisk() }
+                runCatching {
+                    localCoordinator.ensureLoaded()
+                    localCoordinator.flushToDisk()
+                }
             }
         }
     }
@@ -1034,10 +1040,6 @@ class BrowserRuntimeHub(private val appContext: Context) {
     private fun startAsyncPersistedStateLoad() {
         scope.launch {
             val loaded = withContext(Dispatchers.IO) {
-                runCatching { agentEngine.ensureLoaded() }
-                runCatching { localCoordinator.ensureLoaded() }
-                runCatching { purgeExpiredAgentSnapshotsBlocking() }
-
                 val subRulesEnabled = prefs.getBoolean("sub_rules_enabled", false)
                 val pinnedNodeKey = prefs.getString("pinned_node_key", null)?.takeIf { it.isNotBlank() }
                 var subCleanNodes = emptyList<com.oms.core.proxy.ProxyNode>()
@@ -1068,6 +1070,10 @@ class BrowserRuntimeHub(private val appContext: Context) {
                     tabStateCandidates = tabCandidates
                 ))
                 scope.launch { applyPendingStartupNavigation() }
+
+                runCatching { agentEngine.ensureLoaded() }
+                runCatching { localCoordinator.ensureLoaded() }
+                runCatching { purgeExpiredAgentSnapshotsBlocking() }
 
                 val loadedBookmarks = runCatching { db.listBookmarks() }.getOrDefault(emptyList())
                 val loadedHistory = runCatching { db.listHistory() }.getOrDefault(emptyList())

@@ -265,6 +265,50 @@ class PerformanceOptimizationTest {
     }
 
     @Test
+    fun pausingBeforeAgentStartupCompletesPreservesSavedTask() = runBlocking {
+        val app = RuntimeEnvironment.getApplication() as OmsBrowserApplication
+        val runtime = BrowserRuntimeHub(app)
+        val file = File(app.filesDir, "state/coordinator_state.json")
+        file.writeText("""{"tasks":[{"taskId":"existing","state":"COMPLETED"}]}""")
+        runtime.flushProtocolStatesAsync()
+
+        withTimeout(5000) {
+            // The serializer writes taskVersion even when it was absent in the old file.
+            while (!runCatching { file.readText().contains("taskVersion") }.getOrDefault(false)) delay(10)
+        }
+        val tasks = JSONObject(file.readText()).getJSONArray("tasks")
+        assertEquals(1, tasks.length())
+        assertEquals("existing", tasks.getJSONObject(0).getString("taskId"))
+    }
+
+    @Test
+    fun readingTabCanRestoreWhileAgentHistoryIsLocked() {
+        val app = RuntimeEnvironment.getApplication() as OmsBrowserApplication
+        val runtime = BrowserRuntimeHub(app)
+        File(app.filesDir, "state/tabs_state.json").writeText(
+            """{"activeTabId":"article","tabs":[{"tabId":"article","url":"https://example.org/article"}]}"""
+        )
+        // Hold the same monitor the protocol store takes while loading persisted history.
+        val lock = runtime.agentEngine.javaClass.getDeclaredField("lock").apply { isAccessible = true }
+        synchronized(checkNotNull(lock.get(runtime.agentEngine))) {
+            runtime.initializeAsync()
+            val deadline = System.nanoTime() + 5_000_000_000L
+            while (runtime.tabPool.activeTabId == null && System.nanoTime() < deadline) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                Thread.sleep(10)
+            }
+            assertEquals("article", runtime.tabPool.activeTabId)
+            assertFalse(runtime.isPersistedStateLoaded)
+        }
+        val deadline = System.nanoTime() + 5_000_000_000L
+        while (!runtime.isPersistedStateLoaded && System.nanoTime() < deadline) {
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            Thread.sleep(10)
+        }
+        assertTrue(runtime.isPersistedStateLoaded)
+    }
+
+    @Test
     fun firstActivityCanConsumeReadySessionWithoutWaitingForAnotherMainLoopTurn() {
         val app = RuntimeEnvironment.getApplication() as OmsBrowserApplication
         val runtime = BrowserRuntimeHub(app)
