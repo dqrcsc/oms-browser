@@ -331,16 +331,22 @@ class PerformanceOptimizationTest {
     }
 
     @Test
+    @Config(application = android.app.Application::class)
     fun coldExternalTabStaysActiveAndDoesNotOverwriteUnloadedSession() {
-        val app = RuntimeEnvironment.getApplication() as OmsBrowserApplication
+        val app = RuntimeEnvironment.getApplication()
         val fresh = BrowserRuntimeHub(app)
         val file = File(app.filesDir, "state/tabs_state.json")
         val previous = """{"activeTabId":"old","tabs":[{"tabId":"old","url":"https://example.org/old","scrollY":88}]}"""
         file.writeText(previous)
-        fresh.initializeAsync()
-        val incoming = fresh.tabPool.openHumanTab("https://example.org/new", switchToTab = true)
-        fresh.flushTabsStateAsync()
-        assertEquals(previous, file.readText())
+        // First-run migration opens SQLite before reading the tab session. Hold that
+        // monitor so this test always delivers the external intent during the disk read.
+        val incoming = synchronized(fresh.db) {
+            fresh.initializeAsync()
+            fresh.tabPool.openHumanTab("https://example.org/new", switchToTab = true).also {
+                fresh.flushTabsStateAsync()
+                assertEquals(previous, file.readText())
+            }
+        }
 
         val deadline = System.currentTimeMillis() + 5_000L
         while (!fresh.isPersistedStateLoaded && System.currentTimeMillis() < deadline) {

@@ -98,7 +98,9 @@ data class TabLoadErrorInfo(
 data class ClosedTabMemento(
     val url: String,
     val title: String,
-    val closedAtMs: Long = System.currentTimeMillis()
+    val closedAtMs: Long = System.currentTimeMillis(),
+    val scrollY: Int = 0,
+    val navigation: JSONObject? = null
 )
 
 class TouchUnimpededWebView(context: Context) : WebView(context) {
@@ -212,12 +214,16 @@ class BrowserTabPool(
     val recentlyClosedTabs = mutableStateListOf<ClosedTabMemento>()
     var lastUndoableClosedTab by mutableStateOf<ClosedTabMemento?>(null)
     private var selectedTabId by mutableStateOf<String?>(null)
+    private var lastSelectionTime = 0L
     var activeTabId: String?
         get() = selectedTabId
         set(value) {
             if (value != selectedTabId) selectedTabId?.let { runtime.youtubeSubtitles.stopFor(it) }
             selectedTabId = value
-            tabs.firstOrNull { it.tabId == value }?.lastSelectedAt = System.currentTimeMillis()
+            tabs.firstOrNull { it.tabId == value }?.let {
+                lastSelectionTime = maxOf(System.currentTimeMillis(), lastSelectionTime + 1)
+                it.lastSelectedAt = lastSelectionTime
+            }
         }
     var fullscreenCustomView by mutableStateOf<View?>(null)
     private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
@@ -258,6 +264,10 @@ class BrowserTabPool(
         url: String,
         switchToTab: Boolean = true,
         isIncognito: Boolean = false
+    ): BrowserTabItem = createHumanTab(url, switchToTab, isIncognito, null)
+
+    private fun createHumanTab(
+        url: String, switchToTab: Boolean, isIncognito: Boolean, closed: ClosedTabMemento?
     ): BrowserTabItem {
         val clean = normalizeInputToUrl(url)
         val tab = BrowserTabItem(
@@ -266,6 +276,13 @@ class BrowserTabPool(
             initialUrl = clean,
             isIncognito = isIncognito
         )
+        if (closed != null) {
+            tab.title = closed.title
+            tab.lastScrollY = closed.scrollY
+            tab.pendingRestoreScrollY = closed.scrollY
+            tab.savedNavigation = closed.navigation
+            tab.savedNavigationUrl = clean
+        }
         tabs.add(tab)
         if (switchToTab || activeTabId == null) {
             activeTabId = tab.tabId
@@ -327,17 +344,17 @@ class BrowserTabPool(
         com.oms.browser.ui.CompanionChatSessionStore.release(tabId)
         removed.pdfLoadJob?.cancel()
         removed.pdfLoadJob = null
-        removed.pdfState = null
-        removed.isPdfLoading = false
         runtime.bilingualTranslator.cancelForTab(removed)
         if (!removed.isIncognito &&
             removed.plane == TabPlane.HUMAN &&
             (removed.url.startsWith("http://", ignoreCase = true) || removed.url.startsWith("https://", ignoreCase = true))
         ) {
+            removed.captureReadingNavigation()
             val memento = ClosedTabMemento(
                 url = removed.url,
                 title = removed.title.ifBlank { removed.url },
-                closedAtMs = System.currentTimeMillis()
+                scrollY = removed.pendingRestoreScrollY.takeIf { it > 0 } ?: removed.lastScrollY,
+                navigation = removed.savedNavigation.takeIf { removed.savedNavigationUrl == removed.url }
             )
             recentlyClosedTabs.add(0, memento)
             while (recentlyClosedTabs.size > 10) {
@@ -345,6 +362,8 @@ class BrowserTabPool(
             }
             lastUndoableClosedTab = memento
         }
+        removed.pdfState = null
+        removed.isPdfLoading = false
         removed.webView?.let { wv ->
             runCatching {
                 wv.stopLoading()
@@ -360,7 +379,9 @@ class BrowserTabPool(
         }
         removed.webView = null
         if (activeTabId == tabId) {
-            activeTabId = humanTabs.lastOrNull()?.tabId ?: tabs.lastOrNull()?.tabId
+            val humans = humanTabs.asReversed()
+            val previous = humans.filter { it.isIncognito == removed.isIncognito }.maxByOrNull { it.lastSelectedAt }
+            activeTabId = previous?.tabId ?: humans.maxByOrNull { it.lastSelectedAt }?.tabId ?: tabs.lastOrNull()?.tabId
         }
         runtime.persistTabsState()
         if (removed.isIncognito && tabs.none { it.isIncognito }) {
@@ -378,10 +399,7 @@ class BrowserTabPool(
         }
         val memento = recentlyClosedTabs.removeAt(0)
         lastUndoableClosedTab = null
-        val restored = openHumanTab(memento.url, switchToTab = true, isIncognito = false)
-        restored.title = memento.title
-        runtime.persistTabsState()
-        return restored
+        return createHumanTab(memento.url, switchToTab = true, isIncognito = false, closed = memento)
     }
 
     fun switchAdjacentHumanTab(delta: Int): BrowserTabItem? {
