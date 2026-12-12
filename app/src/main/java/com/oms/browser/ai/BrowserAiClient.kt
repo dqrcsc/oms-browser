@@ -1280,14 +1280,15 @@ class BrowserAiClient(
      */
     fun routeTextSearchIntentBlocking(
         userInput: String,
-        preferredEngine: SearchEngineTarget
+        preferredEngine: SearchEngineTarget,
+        signal: CancellationSignal? = null
     ): String {
         val cfg = loadConfig()
         check(cfg.isLiveModelConfigured) { "AI model not configured" }
         val sysPrompt = buildSearchRoutingSystemPrompt(preferredEngine, isVoiceInput = false)
         return when (cfg.provider) {
-            AiProviderKind.GEMINI -> callGeminiBlocking(cfg, sysPrompt, userInput, readTimeoutSec = 15, thinkingLevel = "low")
-            AiProviderKind.OPENAI_COMPAT -> callOpenAiCompatBlocking(cfg, sysPrompt, userInput, readTimeoutSec = 15)
+            AiProviderKind.GEMINI -> callGeminiBlocking(cfg, sysPrompt, userInput, readTimeoutSec = 15, thinkingLevel = "low", signal = signal)
+            AiProviderKind.OPENAI_COMPAT -> callOpenAiCompatBlocking(cfg, sysPrompt, userInput, readTimeoutSec = 15, signal = signal)
             AiProviderKind.OFFLINE_FIXTURE -> error("Unreachable")
         }
     }

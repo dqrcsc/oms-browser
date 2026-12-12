@@ -64,3 +64,11 @@ internal fun addressSuggestions(
     return matches.sortedWith(compareBy({ it.first }, { it.second.source }))
         .map { it.second }.distinctBy { it.url }.take(6)
 }
+
+// Only complete a host. Never insert an old path, query string, or credential into the editor.
+internal fun completeHost(typed: String, suggestions: List<AddressSuggestion>): String? {
+    if (typed.length < 3 || '.' !in typed || typed.any { it.isWhitespace() }) return null
+    return suggestions.asSequence().mapNotNull { it.url.toHttpUrlOrNull()?.host }
+        .map { if (typed.startsWith("www.", true)) it else it.removePrefix("www.") }
+        .firstOrNull { it.length > typed.length && it.startsWith(typed, true) }
+}

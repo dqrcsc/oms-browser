@@ -40,6 +40,26 @@ class DailyBrowserV1FeaturesTest {
     }
 
     @Test
+    fun hostCompletionDoesNotInsertPathsOrQueries() {
+        val items = listOf(com.oms.browser.ui.AddressSuggestion("Site", "https://www.example.org/path?key=value",
+            com.oms.browser.ui.AddressSource.HISTORY))
+        assertEquals("example.org", com.oms.browser.ui.completeHost("example.o", items))
+        assertNull(com.oms.browser.ui.completeHost("example", items))
+        assertNull(com.oms.browser.ui.completeHost("example.org/", items))
+    }
+
+    @Test
+    fun plainAndPrivateSearchStayLocalAndAddressesAlwaysWin() = runBlocking {
+        val tab = BrowserTabItem("detached", TabPlane.HUMAN, "")
+        val privateTab = BrowserTabItem("private", TabPlane.HUMAN, "", isIncognito = true)
+        val engine = com.oms.browser.ai.SearchEngineTarget.BING
+        val query = "查找最近的人工智能论文"
+        assertFalse(runtime.executeSmartSearch(query, engine, tab).usedAiModel)
+        assertFalse(runtime.executeSmartSearch(query, engine, privateTab, android.os.CancellationSignal()).usedAiModel)
+        assertEquals("https://example.org/a", runtime.executeSmartSearch("https://example.org/a", engine, tab).targetUrl)
+    }
+
+    @Test
     fun groupsAndRecentPagesSurviveRestartWithoutPrivateOrAgentData() {
         val pool = runtime.tabPool
         val a = pool.openHumanTab("https://docs.example.com/a")
@@ -48,6 +68,7 @@ class DailyBrowserV1FeaturesTest {
         val agent = BrowserTabItem("agent", TabPlane.AGENT, "https://agent.test/")
         pool.tabs.addAll(listOf(privateTab, agent))
         pool.assignGroup(pool.tabs.toList(), "  Travel  ")
+        b.pinned = true
         assertEquals("", privateTab.groupName)
         assertEquals("", agent.groupName)
         a.lastScrollY = 432
@@ -58,6 +79,7 @@ class DailyBrowserV1FeaturesTest {
         val saved = File(app.filesDir, "state/tabs_state.json").readText()
         val fresh = BrowserRuntimeHub(app)
         fresh.restoreTabsStateFromCandidates(listOf(saved))
+        assertTrue(fresh.tabPool.tabs.first { it.tabId == b.tabId }.pinned)
         assertEquals("Travel", fresh.tabPool.tabs.first { it.tabId == b.tabId }.groupName)
         val closed = fresh.tabPool.recentlyClosedTabs.single()
         assertEquals(a.url, closed.url)
@@ -69,6 +91,25 @@ class DailyBrowserV1FeaturesTest {
         fresh.tabPool.closeTab(reopened.tabId)
         fresh.clearHistory()
         assertTrue(BrowserRuntimeHub(app).tabPool.recentlyClosedTabs.isEmpty())
+    }
+
+    @Test
+    fun childRestoresToSourceAndBulkClosePreservesPins() {
+        val pool = runtime.tabPool
+        val parent = pool.openHumanTab("https://example.test/")
+        parent.pinned = true
+        val child = requireNotNull(pool.openLinkFrom(parent, "https://example.test/detail", true))
+        runtime.persistTabsStateNow()
+        val fresh = BrowserRuntimeHub(app)
+        fresh.restoreTabsStateFromCandidates(listOf(File(app.filesDir, "state/tabs_state.json").readText()))
+        val restored = fresh.tabPool
+        val detail = requireNotNull(restored.activeTab)
+        assertEquals(parent.tabId, detail.openerId)
+        assertTrue(restored.goBackOrHome(detail))
+        assertEquals(parent.tabId, restored.activeTabId)
+        pool.closeConfirmedGroup(listOf(parent, child), false)
+        assertSame(parent, pool.activeTab)
+        assertEquals(listOf(parent), pool.humanTabs)
     }
 
     @Test

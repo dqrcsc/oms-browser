@@ -114,7 +114,8 @@ class MainActivity : ComponentActivity() {
                         runtime = runtime,
                         onRequestSetDefaultBrowser = ::requestSetDefaultBrowser,
                         onRequestVoicePermissionAndStart = ::ensureAudioPermissionAndRun,
-                        onExitToCallerApp = { finish() }
+                        onExitToCallerApp = { finish() },
+                        onReturnToCaller = { if (!moveTaskToBack(true)) finish() }
                     )
                 }
             }
@@ -209,7 +210,7 @@ class MainActivity : ComponentActivity() {
     private fun openExternalLink(url: String, runtime: BrowserRuntimeHub) {
         runtime.tabPool.exitFullscreenIfActive()
         externalNavigation++
-        runtime.tabPool.openHumanTab(url, switchToTab = true)
+        runtime.tabPool.openHumanTab(url, switchToTab = true).externalEntry = true
     }
 
     private fun handleIncomingIntent(intent: Intent?, runtime: BrowserRuntimeHub) {

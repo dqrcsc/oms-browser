@@ -131,6 +131,10 @@ class TouchUnimpededWebView(context: Context) : WebView(context) {
     var onTouchDown: (() -> Unit)? = null
     var onVerticalDrag: ((Float) -> Unit)? = null
     private var lastTouchY = 0f
+    internal var pullStart: android.graphics.PointF? = null
+        private set
+    internal var onPull: ((Float, Boolean) -> Unit)? = null
+    private var pullDistance = 0f
     internal var skipEmptyRestoreFrame = false
 
     override fun onDraw(canvas: Canvas) {
@@ -147,7 +151,32 @@ class TouchUnimpededWebView(context: Context) : WebView(context) {
 
     override fun dispatchTouchEvent(ev: MotionEvent?): Boolean {
         if (ev != null) {
-            if (ev.actionMasked == MotionEvent.ACTION_DOWN) onTouchDown?.invoke()
+            if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+                onTouchDown?.invoke()
+                pullStart = if (scrollY == 0 && !canScrollVertically(-1)) android.graphics.PointF(ev.x, ev.y) else null
+                pullDistance = 0f
+            }
+            pullStart?.let { start ->
+                val dx = kotlin.math.abs(ev.x - start.x)
+                val dy = ev.y - start.y
+                val unit = resources.displayMetrics.density
+                when {
+                    ev.pointerCount != 1 || scrollY > 0 || ev.actionMasked == MotionEvent.ACTION_CANCEL ||
+                        dy < -8 * unit || dx > maxOf(12 * unit, dy * 0.7f) -> {
+                        pullStart = null
+                        onPull?.invoke(0f, false)
+                    }
+                    ev.actionMasked == MotionEvent.ACTION_MOVE -> {
+                        pullDistance = ((dy / unit - 18f) / 94f).coerceIn(0f, 1f)
+                        onPull?.invoke(pullDistance, false)
+                    }
+                    ev.actionMasked == MotionEvent.ACTION_UP -> {
+                        onPull?.invoke(0f, pullDistance >= 1f)
+                        pullStart = null
+                    }
+                    else -> Unit
+                }
+            }
             if (ev.actionMasked == MotionEvent.ACTION_MOVE && ev.pointerCount == 1) {
                 onVerticalDrag?.invoke(lastTouchY - ev.y)
             }
@@ -177,6 +206,13 @@ class BrowserTabItem(
     var comparisonReturnTaskId: String? = null
     var url by mutableStateOf(initialUrl)
     internal var groupName by mutableStateOf("")
+    internal var openerId: String? = null
+    internal var popup = false
+    internal var pinned by mutableStateOf(false)
+    internal var rendererLost by mutableStateOf(false)
+    internal var backgroundSince = System.nanoTime() / 1_000_000
+    internal var probeRunning = false
+    internal var externalEntry = false
     var title by mutableStateOf(initialUrl)
     var progress by mutableIntStateOf(0)
     var isLoading by mutableStateOf(false)
@@ -210,6 +246,7 @@ class BrowserTabItem(
     var resultDigestDismissed by mutableStateOf(false)
     var lastScrollY: Int = 0
     internal var readingPercent by mutableIntStateOf(0)
+    internal var pullProgress by androidx.compose.runtime.mutableFloatStateOf(0f)
     internal var dockCollapsed by mutableStateOf(false)
     private var dragged = 0f
 
@@ -319,7 +356,17 @@ class BrowserTabPool(
 
     private val previews = android.util.LruCache<String, Bitmap>(8)
 
-    internal fun capturePreview(tab: BrowserTabItem) {
+    private var previewRevision by mutableIntStateOf(0)
+    private val previewHandler = Handler(Looper.getMainLooper())
+    private val updatePreview = Runnable { activeTab?.let(::capturePreview) }
+
+    internal fun schedulePreview(tab: BrowserTabItem, delayMs: Long = 350) {
+        if (tab !== activeTab || tab.plane != TabPlane.HUMAN || tab.isIncognito) return
+        previewHandler.removeCallbacks(updatePreview)
+        previewHandler.postDelayed(updatePreview, delayMs)
+    }
+
+    private fun capturePreview(tab: BrowserTabItem) {
         if (tab !== activeTab || tab.isIncognito || tab.plane != TabPlane.HUMAN ||
             tab.isLoading || tab.loadError != null || tab.pdfState != null || tab.isPdfLoading ||
             tab.readerModeActive || tab.url.isBlank() || tab.stoppedLoad != null) return
@@ -333,12 +380,16 @@ class BrowserTabPool(
             canvas.scale(scale, scale)
             view.draw(canvas)
             previews.put(tab.documentId, bitmap)
+            previewRevision++
         }
     }
 
-    internal fun preview(tab: BrowserTabItem): Bitmap? =
+    internal fun preview(tab: BrowserTabItem): Bitmap? {
         if (tab.isIncognito || tab.plane != TabPlane.HUMAN || tab.url.isBlank() ||
-            tab.loadError != null || tab.isLoading || tab.pdfState != null) null else previews.get(tab.documentId)
+            tab.loadError != null || tab.isLoading || tab.pdfState != null) return null
+        previewRevision // Recompose visible cards when a deferred capture completes.
+        return previews.get(tab.documentId)
+    }
 
     var lastUndoableClosedTab by mutableStateOf<ClosedTabMemento?>(null)
     private var selectedTabId by mutableStateOf<String?>(null)
@@ -348,8 +399,9 @@ class BrowserTabPool(
         set(value) {
             if (value != selectedTabId) selectedTabId?.let { previous ->
                 tabs.firstOrNull { it.tabId == previous }?.let {
-                    capturePreview(it)
+                    it.backgroundSince = System.nanoTime() / 1_000_000
                     it.longPressTarget = null
+                    it.pullProgress = 0f
                 }
                 runtime.youtubeSubtitles.stopFor(previous)
             }
@@ -358,8 +410,94 @@ class BrowserTabPool(
                 lastSelectionTime = maxOf(System.currentTimeMillis(), lastSelectionTime + 1)
                 it.showDock()
                 it.lastSelectedAt = lastSelectionTime
+                it.backgroundSince = 0
+                if (it.webView != null) schedulePreview(it)
+                scheduleTrim()
             }
         }
+    private var trimJob: Job? = null
+
+    private fun scheduleTrim() {
+        if (tabs.count { it.webView != null } <= 5 || trimJob?.isActive == true) return
+        trimJob = runtime.scope.launch {
+            do {
+                delay(120_000L)
+                trimBackgroundTabs(underPressure = false)
+            } while (humanTabs.count { it.webView != null && !it.pinned && !it.isIncognito } > 5)
+        }
+    }
+
+    private fun canSleep(tab: BrowserTabItem): Boolean =
+        tab in tabs && tab !== activeTab && tab.plane == TabPlane.HUMAN && !tab.isIncognito &&
+            !tab.pinned && !tab.popup && !tab.awaitingHumanLogin && tab.boundTaskId == null &&
+            !tab.isLoading && !tab.awaitingRestore && tab.loadError == null && tab.stoppedLoad == null &&
+            !tab.isPdfLoading && tab.pdfState == null && !tab.readerModeActive && !tab.bilingualActive &&
+            tab.comparisonDocument == null && tab.comparisonReturnTaskId == null && tab.selectedText.isEmpty() &&
+            tab.maxVideoWatchedSec == 0 && tab.url.toHttpUrlOrNull() != null &&
+            tabs.none { it.openerId == tab.tabId && it.popup } && pendingFileChooser == null &&
+            fullscreenCustomView == null && !runtime.tabComparison.busy && runtime.sessionDownloads.pending == null &&
+            downloadTasks.none { !it.failed } && tab.webView?.isAttachedToWindow == false
+
+    internal fun trimBackgroundTabs(underPressure: Boolean) {
+        if (underPressure) {
+            previewHandler.removeCallbacks(updatePreview)
+            previews.evictAll()
+            previewRevision++
+        }
+        val now = System.nanoTime() / 1_000_000
+        val background = humanTabs.filter { it !== activeTab && it.webView != null }
+            .sortedByDescending { it.lastSelectedAt }
+        for (tab in background.drop(if (underPressure) 0 else 4)) {
+            if (!underPressure && now - tab.backgroundSince < 120_000L) continue
+            if (!canSleep(tab) || tab.probeRunning) continue
+            val view = tab.webView ?: continue
+            val document = tab.documentId
+            val selected = tab.lastSelectedAt
+            // A missing or inconclusive response never authorizes discarding a live page.
+            tab.probeRunning = true
+            view.evaluateJavascript("""(function(){
+                if (document.readyState !== 'complete' || document.designMode === 'on') return false;
+                if (document.querySelector('form, input, textarea, select, [contenteditable], iframe, object, embed, canvas')) return false;
+                return !Array.from(document.querySelectorAll('video,audio')).some(function(m){return !m.paused || m.currentTime > 0});
+            })()""") { safe ->
+                tab.probeRunning = false
+                if (safe != "true" || tab.webView !== view || tab.documentId != document ||
+                    tab.lastSelectedAt != selected || !canSleep(tab) || view.url != tab.url) return@evaluateJavascript
+                tab.captureReadingNavigation()
+                if (tab.savedNavigation == null || tab.savedNavigationUrl != tab.url) return@evaluateJavascript
+                tab.pendingRestoreScrollY = maxOf(tab.lastScrollY, tab.pendingRestoreScrollY)
+                tab.awaitingRestore = true
+                tab.webView = null
+                tab.contextWrapper = null
+                (view.parent as? ViewGroup)?.removeView(view)
+                view.destroy()
+                runtime.persistTabsState()
+            }
+        }
+    }
+
+    internal fun rendererGone(tab: BrowserTabItem, view: WebView) {
+        if (view !== tab.webView) return
+        tab.webView = null
+        tab.contextWrapper = null
+        tab.probeRunning = false
+        runtime.youtubeSubtitles.stopFor(tab.tabId)
+        if (tab === activeTab) {
+            if (fullscreenCustomView != null) exitFullscreenIfActive()
+            finishFileChooser(Activity.RESULT_CANCELED, null)
+        }
+        tab.isLoading = false
+        tab.waitingForResponse = false
+        tab.pendingRestoreScrollY = maxOf(tab.pendingRestoreScrollY, tab.lastScrollY)
+        previews.remove(tab.documentId)
+        tab.documentId = java.util.UUID.randomUUID().toString()
+        tab.selectedText = ""
+        tab.rendererLost = true
+        tab.stoppedLoad = StoppedLoad.BEFORE_CONTENT
+        (view.parent as? ViewGroup)?.removeView(view)
+        view.destroy()
+    }
+
     var fullscreenCustomView by mutableStateOf<View?>(null)
     private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
     private var pendingFileChooser: ((Int, Intent?) -> Unit)? = null
@@ -415,7 +553,20 @@ class BrowserTabPool(
         }
 
     fun openLinkFrom(source: BrowserTabItem, url: String, switchToTab: Boolean): BrowserTabItem? =
-        if (source.isIncognito) openPrivateTab(url, switchToTab) else openHumanTab(url, switchToTab)
+        (if (source.isIncognito) openPrivateTab(url, switchToTab) else openHumanTab(url, switchToTab))?.also {
+            if (source.plane == TabPlane.HUMAN && source in tabs) {
+                it.openerId = source.tabId
+                it.groupName = source.groupName
+                runtime.persistTabsState()
+            }
+        }
+
+    private fun openerOf(tab: BrowserTabItem) = tabs.firstOrNull {
+        it !== tab && it.tabId == tab.openerId && it.plane == TabPlane.HUMAN && it.isIncognito == tab.isIncognito
+    }
+
+    internal fun shouldReturnToCaller(tab: BrowserTabItem): Boolean =
+        tab === activeTab && tab.externalEntry && tab.webView?.canGoBack() != true
 
     private fun createHumanTab(
         url: String, switchToTab: Boolean, isIncognito: Boolean, closed: ClosedTabMemento?
@@ -491,7 +642,7 @@ class BrowserTabPool(
 
     // Only close the exact objects presented for confirmation, even if new tabs arrived meanwhile.
     internal fun closeConfirmedGroup(confirmed: List<BrowserTabItem>, incognito: Boolean) {
-        val targets = confirmed.filter { it in tabs && it.plane == TabPlane.HUMAN && it.isIncognito == incognito }
+        val targets = confirmed.filter { it in tabs && !it.pinned && it.plane == TabPlane.HUMAN && it.isIncognito == incognito }
         if (targets.isEmpty()) return
         val selected = activeTab
         targets.sortedBy { it === selected }.forEach { closeTab(it.tabId, batch = true) }
@@ -518,7 +669,7 @@ class BrowserTabPool(
         removed.pdfLoadJob?.cancel()
         removed.pdfLoadJob = null
         runtime.bilingualTranslator.cancelForTab(removed)
-        if (!removed.isIncognito &&
+        if (!removed.isIncognito && !removed.popup &&
             removed.plane == TabPlane.HUMAN &&
             (removed.url.startsWith("http://", ignoreCase = true) || removed.url.startsWith("https://", ignoreCase = true))
         ) {
@@ -556,7 +707,7 @@ class BrowserTabPool(
         if (activeTabId == tabId) {
             val humans = humanTabs.asReversed()
             val previous = humans.filter { it.isIncognito == removed.isIncognito }.maxByOrNull { it.lastSelectedAt }
-            activeTabId = previous?.tabId ?: humans.maxByOrNull { it.lastSelectedAt }?.tabId ?: tabs.lastOrNull()?.tabId
+            activeTabId = openerOf(removed)?.tabId ?: previous?.tabId ?: humans.maxByOrNull { it.lastSelectedAt }?.tabId ?: tabs.lastOrNull()?.tabId
         }
         if (!batch) runtime.persistTabsState()
         if (removed.isIncognito && tabs.none { it.isIncognito }) {
@@ -585,18 +736,17 @@ class BrowserTabPool(
         return createHumanTab(memento.url, switchToTab = true, isIncognito = false, closed = memento)
     }
 
-    fun switchAdjacentHumanTab(delta: Int): BrowserTabItem? {
+    internal fun adjacentTab(delta: Int): BrowserTabItem? {
         val privateMode = activeTab?.isIncognito == true
         val list = humanTabs.filter { it.isIncognito == privateMode }
         if (list.isEmpty()) return null
-        if (list.size == 1 || delta == 0) {
-            val only = list.first()
-            activeTabId = only.tabId
-            return only
-        }
-        val curIdx = list.indexOfFirst { it.tabId == activeTabId }.let { if (it < 0) 0 else it }
-        val nextIdx = Math.floorMod(curIdx + delta, list.size)
-        val target = list[nextIdx]
+        val current = list.indexOfFirst { it.tabId == activeTabId }
+        if (current < 0) return null
+        return list[Math.floorMod(current + delta, list.size)]
+    }
+
+    fun switchAdjacentHumanTab(delta: Int): BrowserTabItem? {
+        val target = adjacentTab(delta) ?: return null
         activeTabId = target.tabId
         runtime.persistTabsState()
         return target
@@ -744,6 +894,11 @@ class BrowserTabPool(
             view.goBack()
             return true
         }
+        if (tab === activeTab && openerOf(tab) != null) {
+            closeTab(tab.tabId)
+            return true
+        }
+        tab.externalEntry = false
         if (tab.url.isBlank()) return false
         runtime.youtubeSubtitles.stopFor(tab.tabId)
         previews.remove(tab.documentId)
@@ -755,6 +910,7 @@ class BrowserTabPool(
             view.destroy()
         }
         tab.url = ""
+        tab.rendererLost = false
         tab.title = "新标签页"
         tab.isLoading = false
         tab.stoppedLoad = null
@@ -803,7 +959,7 @@ class BrowserTabPool(
         val view = tab.webView
         tab.loadError = null
         if (view == null || tab.stoppedLoad == StoppedLoad.BEFORE_CONTENT) {
-            navigateTab(tab, tab.url)
+            navigateTab(tab, tab.url, preserveRestoreScroll = tab.rendererLost)
         } else {
             beginWebRequest(tab)
             view.reload()
@@ -864,7 +1020,12 @@ class BrowserTabPool(
         tab.selectedText = ""
         tab.url = url
         tab.awaitingRestore = false
+        if (tab.rendererLost) {
+            tab.rendererLost = false
+            tab.stoppedLoad = null
+        }
         if (!preserveRestoreScroll) {
+            tab.externalEntry = false
             tab.savedNavigation = null
             tab.pendingRestoreScrollY = 0
         }
@@ -1623,6 +1784,37 @@ class BrowserTabPool(
                 touchSequence++
                 tab.pendingRestoreScrollY = 0
             }
+            onPull = { progress, released ->
+                val allowed = activeTab === tab && tab.plane == TabPlane.HUMAN && !tab.isLoading &&
+                    tab.selectedText.isBlank() && tab.longPressTarget == null && tab.loadError == null &&
+                    fullscreenCustomView == null && tab.webView === this && tab.url == url
+                if (allowed && progress == 1f && tab.pullProgress < 1f) {
+                    performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+                }
+                val refresh = released && allowed && tab.pullProgress == 1f
+                tab.pullProgress = if (allowed) progress else 0f
+                if (refresh) {
+                    val doc = tab.documentId
+                    val touch = touchSequence
+                    val x = pullStart?.x ?: 0f
+                    val y = pullStart?.y ?: 0f
+                    // Leave editable content, media and nested scrollers in control of their own gestures.
+                    evaluateJavascript("""(function(){
+                        if (window.scrollY > 0 || document.querySelector('input:focus,textarea:focus,[contenteditable=true]:focus')) return false;
+                        var scale = window.devicePixelRatio * (window.visualViewport ? visualViewport.scale : 1);
+                        var el = document.elementFromPoint($x/scale, $y/scale);
+                        if (!el || el.closest('input,textarea,select,[contenteditable],video,audio,iframe,canvas')) return false;
+                        for (; el && el !== document.body; el = el.parentElement) {
+                            if (el.scrollHeight > el.clientHeight && /auto|scroll/.test(getComputedStyle(el).overflowY)) return false;
+                        }
+                        return true;
+                    })()""", { ready ->
+                        if (ready == "true" && tab === activeTab && tab.webView === this &&
+                            tab.documentId == doc && touchSequence == touch && !tab.isLoading && scrollY == 0
+                        ) reloadPage(tab)
+                    })
+                }
+            }
             val threshold = resources.displayMetrics.density * 36f
             onVerticalDrag = { delta ->
                 if (tab === activeTab && tab.plane == TabPlane.HUMAN && !tab.isLoading &&
@@ -1674,6 +1866,7 @@ class BrowserTabPool(
                     "omsBridge",
                     setOf("*")
                 ) { _, message, sourceOrigin, isMainFrame, _ ->
+                    if (this !== tab.webView) return@addWebMessageListener
                     val data = message.data ?: return@addWebMessageListener
                     // Only the top-level document of the page this tab shows may talk to the bridge;
                     // ad/embed iframes could otherwise forge vault captures or selections.
@@ -1842,6 +2035,7 @@ class BrowserTabPool(
 
                 override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
                     super.doUpdateVisitedHistory(view, url, isReload)
+                    if (view !== tab.webView) return
                     if (tab.url != url) tab.longPressTarget = null
                     if (!url.isNullOrBlank() &&
                         (url.startsWith("http://") || url.startsWith("https://")) &&
@@ -1905,10 +2099,17 @@ class BrowserTabPool(
                         recordPageVisitIfAllowed(tab, url, tab.title)
                     }
                     tab.captureReadingNavigation()
+                    schedulePreview(tab)
+                    scheduleTrim()
                     runtime.persistTabsState()
                     if (!tab.isIncognito) {
                         runCatching { CookieManager.getInstance().flush() }
                     }
+                }
+
+                override fun onRenderProcessGone(view: WebView, detail: android.webkit.RenderProcessGoneDetail): Boolean {
+                    rendererGone(tab, view)
+                    return true
                 }
 
                 override fun onReceivedError(
@@ -1946,7 +2147,7 @@ class BrowserTabPool(
                 }
 
                 override fun onReceivedTitle(view: WebView?, title: String?) {
-                    if (!title.isNullOrBlank()) tab.title = title
+                    if (view === tab.webView && !title.isNullOrBlank()) tab.title = title
                 }
 
                 // B0: OAuth popup child window support (`target="_blank"` / `window.open` sign-in flows)
@@ -1964,10 +2165,17 @@ class BrowserTabPool(
                     }
                     val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
                     val popupTab = openLinkFrom(tab, "", switchToTab = true) ?: return false
+                    popupTab.popup = true
                     val childWv = ensureWebViewCreated(popupTab)
                     transport.webView = childWv
                     resultMsg.sendToTarget()
                     return true
+                }
+
+                override fun onCloseWindow(window: WebView?) {
+                    if (tab.popup && window != null && window === tab.webView && tab in tabs) {
+                        closeTab(tab.tabId)
+                    }
                 }
 
                 // B0: File upload chooser (`<input type="file">`)
@@ -2027,9 +2235,11 @@ class BrowserTabPool(
 
             // Track scroll offset for cold-restart tab recovery & active reading engagement
             setOnScrollChangeListener { _, _, scrollY, _, oldScrollY ->
+                if (tab.webView !== this) return@setOnScrollChangeListener
                 tab.lastScrollY = scrollY
                 if (tab.plane == TabPlane.HUMAN) {
                     tab.updateReadingProgress(scrollY, verticalScrollLimit(), height)
+                    if (!tab.isLoading) schedulePreview(tab)
                 }
                 val delta = kotlin.math.abs(scrollY - oldScrollY)
                 if (delta > 0) {

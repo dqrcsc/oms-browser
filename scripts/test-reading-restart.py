@@ -143,6 +143,11 @@ def check(device, origin):
     view("D")
     device.document("D")
     device.back()
+    device.wait(lambda labels: "Document D" not in labels and "更多功能与主题" not in labels)
+    device.launch("-a", "android.intent.action.MAIN")
+    device.document("D")
+    print("PASS external root Back leaves browser and preserves page", flush=True)
+    device.tap("后退")
     for action in ("SEND", "VIEW"):
         device.tap("输入网址或搜索内容", "语音或输入需求 · AI 直搜 Google / arXiv…")
         device.wait(lambda labels: "取消" in labels)
@@ -150,7 +155,7 @@ def check(device, origin):
             device.launch("-a", "android.intent.action.SEND", "-t", "text/plain",
                           "--es", "android.intent.extra.TEXT", origin + "/D")
             device.document("D")
-            device.back()
+            device.tap("后退")
         else:
             view("A")
             device.document("A")

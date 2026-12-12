@@ -95,7 +95,8 @@ class EverydayNavigationTest : ActivityInstrumentationTestCase2<MainActivity>(Ma
     }
 
     // The mock model holds its response until the UI has dismissed or replaced the search.
-    private class Pages : java.io.Closeable {
+    internal class Pages : java.io.Closeable {
+        val arrivals = java.util.concurrent.ConcurrentHashMap<String, Long>()
         private val server = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
         val origin = "http://127.0.0.1:${server.localPort}"
         val selectionRequests = java.util.concurrent.CopyOnWriteArrayList<String>()
@@ -114,6 +115,9 @@ class EverydayNavigationTest : ActivityInstrumentationTestCase2<MainActivity>(Ma
         private fun respond(client: Socket) {
             val input = client.getInputStream().bufferedReader(Charsets.ISO_8859_1)
             val request = input.readLine() ?: return
+            if (request.startsWith("GET /bench-")) {
+                arrivals[request.split(' ')[1]] = SystemClock.elapsedRealtimeNanos()
+            }
             var length = 0
             while (true) {
                 val header = input.readLine()
@@ -148,10 +152,16 @@ class EverydayNavigationTest : ActivityInstrumentationTestCase2<MainActivity>(Ma
             if (delayed) {
                 started.countDown()
                 release.await(14, TimeUnit.SECONDS)
+                signal.countDown() // The client may have cancelled and closed its socket.
             }
             val body = if (delayed) {
                 val content = org.json.JSONObject.quote("""{"directUrl":"$origin/late-result"}""")
                 """{"choices":[{"message":{"content":$content}}]}"""
+            } else if (request.startsWith("GET /draft ")) {
+                """<meta name="viewport" content="width=device-width"><title>Draft</title><textarea>Unsent</textarea>"""
+            } else if (request.startsWith("GET /popup-source ")) {
+                """<meta name="viewport" content="width=device-width"><title>Popup source</title>
+                    <a style="display:block;height:100vh" target="_blank" href="/login">Sign in</a>"""
             } else if (request.startsWith("GET /reading ")) {
                 val paragraphs = (1..60).joinToString("") { "<p>Section $it. A quiet morning by the river with tall trees lining the edge of the path.</p>" }
                 """<meta name="viewport" content="width=device-width"><title>Long article</title>
@@ -168,7 +178,6 @@ class EverydayNavigationTest : ActivityInstrumentationTestCase2<MainActivity>(Ma
                 write("HTTP/1.1 200 OK\r\nContent-Type: $mime\r\nContent-Length: ${body.toByteArray().size}\r\nConnection: close\r\n\r\n$body".toByteArray())
                 flush()
             }
-            if (delayed) signal.countDown()
         }
         override fun close() { release.countDown(); server.close() }
     }
@@ -261,6 +270,18 @@ class EverydayNavigationTest : ActivityInstrumentationTestCase2<MainActivity>(Ma
             try {
                 hub.aiClient.saveConfig(AiEndpointConfig(AiProviderKind.OPENAI_COMPAT, "fixture", pages.origin, "fixture"))
                 until("Article ready") { main { tab.webView?.title == "Fixture" && !tab.isLoading } }
+                val privateTab = BrowserTabItem("private-query", TabPlane.HUMAN, "", isIncognito = true)
+                val ordinary = BrowserTabItem("query", TabPlane.HUMAN, "")
+                kotlinx.coroutines.runBlocking {
+                    val query = "find a deliberately delayed article"
+                    hub.executeSmartSearch(query, targetTab = ordinary)
+                    hub.executeSmartSearch(query, targetTab = privateTab, aiRequest = android.os.CancellationSignal())
+                }
+                assertEquals(1L, pages.started.count)
+                assertTrue(kotlinx.coroutines.runBlocking {
+                    runCatching { hub.executeVoiceWavSearch(byteArrayOf(1), targetTab = privateTab) }
+                        .exceptionOrNull()?.message?.contains("无痕") == true
+                })
                 main { tab.webView!!.scrollTo(0, 700) }
                 until("Article scrolled") { main { tab.webView!!.scrollY == 700 } }
                 for (replace in listOf(false, true)) {
@@ -269,7 +290,7 @@ class EverydayNavigationTest : ActivityInstrumentationTestCase2<MainActivity>(Ma
                     pages.answered = CountDownLatch(1)
                     click("127.0.0.1")
                     enter("find a deliberately delayed article")
-                    click("前往")
+                    click("AI 优化")
                     assertTrue("Mock model received request", pages.started.await(8, TimeUnit.SECONDS))
                     if (replace) {
                         enter(b)
@@ -287,7 +308,7 @@ class EverydayNavigationTest : ActivityInstrumentationTestCase2<MainActivity>(Ma
                         until("Pending search dismissed") { label("取消") == null }
                     }
                     pages.release.countDown()
-                    assertTrue("Late model response delivered", pages.answered.await(5, TimeUnit.SECONDS))
+                    assertTrue("Mock server released after cancellation", pages.answered.await(5, TimeUnit.SECONDS))
                     SystemClock.sleep(600)
                     instrumentation.waitForIdleSync()
                     assertEquals(if (replace) b else a, main { tab.url })
@@ -501,6 +522,103 @@ class EverydayNavigationTest : ActivityInstrumentationTestCase2<MainActivity>(Ma
         }
     }
 
+    private fun drag(x: Float, y: Float, dx: Float, dy: Float) {
+        val start = SystemClock.uptimeMillis()
+        for (step in 0..16) {
+            val action = when (step) {
+                0 -> MotionEvent.ACTION_DOWN
+                16 -> MotionEvent.ACTION_UP
+                else -> MotionEvent.ACTION_MOVE
+            }
+            val event = MotionEvent.obtain(start, SystemClock.uptimeMillis(), action,
+                x + dx * step / 16, y + dy * step / 16, 0)
+            try { instrumentation.sendPointerSync(event) } finally { event.recycle() }
+            SystemClock.sleep(18)
+        }
+        instrumentation.waitForIdleSync()
+    }
+
+    fun testMemoryPressureProtectsDraftAndPinnedRestoresHistoryAndScroll() {
+        val pool = runtime.tabPool
+        until("Session ready") { main { runtime.isPersistedStateLoaded } }
+        Pages().use { pages ->
+            fun open(path: String): BrowserTabItem {
+                val tab = main { pool.openHumanTab(pages.origin + path) }
+                until("Loaded $path") { main { tab.webView?.url == pages.origin + path && !tab.isLoading && tab.webView?.isAttachedToWindow == true } }
+                return tab
+            }
+            try {
+                val article = open("/one")
+                main { pool.navigateTab(article, pages.origin + "/reading") }
+                until("Long article") { main { article.webView?.title == "Long article" && !article.isLoading } }
+                main { article.webView!!.scrollTo(0, 670) }
+                until("Reading position") { main { article.lastScrollY == 670 } }
+                val draft = open("/draft")
+                val pinned = open("/pinned")
+                main { pinned.pinned = true }
+                val current = open("/current")
+                main { pool.trimBackgroundTabs(underPressure = true) }
+                until("Inactive article released") { main { article.awaitingRestore && article.webView == null && !draft.probeRunning } }
+                assertTrue(main { current.webView != null && draft.webView != null && pinned.webView != null })
+                main { pool.activeTabId = article.tabId }
+                until("Restored history and position") { main {
+                    !article.isLoading && article.webView?.scrollY == 670 && article.webView?.canGoBack() == true
+                } }
+                click("后退")
+                until("Original document") { main { article.webView?.url == pages.origin + "/one" } }
+            } finally { main { pool.tabs.filter { it.url.startsWith(pages.origin) }.forEach { pool.closeTab(it.tabId) } } }
+        }
+    }
+
+    fun testRendererLossOffersExplicitRecovery() {
+        val pool = runtime.tabPool
+        until("Session ready") { main { runtime.isPersistedStateLoaded } }
+        Pages().use { pages ->
+            val page = main { pool.openHumanTab(pages.origin + "/reading") }
+            try {
+                until("Loaded article") { main { page.webView?.title == "Long article" && !page.isLoading } }
+                val old = main { page.webView!! }
+                main { pool.rendererGone(page, old) }
+                until("Recovery offered") { label("重新加载") != null && main { page.webView == null } }
+                click("重新加载")
+                until("New renderer") { main {
+                    page.webView !== old && page.webView?.title == "Long article" && !page.isLoading && !page.rendererLost
+                } }
+            } finally { main { pool.closeTab(page.tabId) } }
+        }
+    }
+
+    fun testToolbarGesturesAndPullRefresh() {
+        val pool = runtime.tabPool
+        until("Session ready") { main { runtime.isPersistedStateLoaded } }
+        Pages().use { pages ->
+            val first = main { pool.openHumanTab(pages.origin + "/first") }
+            try {
+                until("First ready") { main { first.webView?.title == "Fixture" && !first.isLoading } }
+                val second = main { pool.openHumanTab(pages.origin + "/second") }
+                until("Second ready") { main { second.webView?.title == "Fixture" && !second.isLoading } }
+                val rect = main { android.graphics.Rect().also { check(second.webView!!.getGlobalVisibleRect(it)) } }
+                val dp = activity.resources.displayMetrics.density
+                val x = rect.width() * 0.34f
+                val y = main {
+                    val root = activity.window.decorView
+                    root.height - root.rootWindowInsets.getInsets(WindowInsets.Type.navigationBars()).bottom - 29 * dp
+                }
+                drag(x, y, 32 * dp, 0f)
+                assertSame(second, main { pool.activeTab })
+                drag(x, y, 110 * dp, 0f)
+                until("Switched one tab") { main { pool.activeTab === first && first.webView!!.isAttachedToWindow } }
+                val before = main { first.documentId }
+                drag(x, rect.exactCenterY(), 0f, 48 * dp)
+                assertEquals(before, main { first.documentId })
+                drag(x, rect.exactCenterY(), 0f, 165 * dp)
+                until("Pull refreshed page") { main { first.documentId != before && !first.isLoading } }
+                drag(x, y, 0f, -120 * dp)
+                until("Swipe up opens tabs") { label("搜索标签页") != null }
+            } finally { main { pool.tabs.filter { it.url.startsWith(pages.origin) }.forEach { pool.closeTab(it.tabId) } } }
+        }
+    }
+
     fun testPreviewSwipeCloseAndUndo() {
         val pool = runtime.tabPool
         until("Session ready") { main { runtime.isPersistedStateLoaded } }
@@ -514,6 +632,7 @@ class EverydayNavigationTest : ActivityInstrumentationTestCase2<MainActivity>(Ma
                 // card's own close control and stable bounds before injecting a swipe.
                 val rect = android.graphics.Rect()
                 val screenWidth = main { activity.window.decorView.width }
+                var lastMovement = SystemClock.uptimeMillis()
                 until("Active tab card settled with a preview") {
                     if (main { pool.preview(tab)?.width } != 280) return@until false
                     var card = label("关闭标签：Long article")?.parent ?: return@until false
@@ -523,24 +642,13 @@ class EverydayNavigationTest : ActivityInstrumentationTestCase2<MainActivity>(Ma
                         if (card.isClickable && next.width() > screenWidth / 4 && next.height() > next.width() / 2) break
                         card = card.parent ?: return@until false
                     }
-                    val settled = next == rect && !next.isEmpty
+                    if (rect != next) lastMovement = SystemClock.uptimeMillis()
                     rect.set(next)
-                    settled
+                    !rect.isEmpty && rect.width() < screenWidth / 2 && SystemClock.uptimeMillis() - lastMovement >= 350
                 }
                 val dx = screenWidth * 0.30f
-                val start = SystemClock.uptimeMillis()
-                val sign = if (rect.centerX() > dx * 1.6f) -1 else 1
-                for (step in 0..13) {
-                    val action = when (step) {
-                        0 -> MotionEvent.ACTION_DOWN
-                        13 -> MotionEvent.ACTION_UP
-                        else -> MotionEvent.ACTION_MOVE
-                    }
-                    val event = MotionEvent.obtain(start, SystemClock.uptimeMillis(), action,
-                        rect.exactCenterX() + sign * dx * step / 13, rect.exactCenterY(), 0)
-                    try { instrumentation.sendPointerSync(event) } finally { event.recycle() }
-                    SystemClock.sleep(20)
-                }
+                val sign = if (rect.centerX() > screenWidth / 2) -1 else 1
+                drag(rect.exactCenterX(), rect.exactCenterY(), sign * dx, 0f)
                 until("Swiped tab closed") { main { tab !in pool.tabs && pool.preview(tab) == null } }
                 click("撤销关闭标签")
                 until("Original article reopened") { main { pool.activeTab?.url == url && pool.activeTab !== tab } }
@@ -584,6 +692,54 @@ class EverydayNavigationTest : ActivityInstrumentationTestCase2<MainActivity>(Ma
         }
     }
 
+    fun testWindowCloseReturnsOnlyToItsOpener() {
+        val pool = runtime.tabPool
+        until("Session ready") { main { runtime.isPersistedStateLoaded } }
+        Pages().use { pages ->
+            val source = main { pool.openHumanTab(pages.origin + "/popup-source") }
+            try {
+                until("Source ready") { main { source.webView?.title == "Popup source" && !source.isLoading } }
+                click("Sign in")
+                until("New window") { main { pool.activeTab?.popup == true && pool.activeTab?.webView?.title == "Fixture" } }
+                main { pool.activeTab!!.webView!!.evaluateJavascript("window.close()", null) }
+                until("Back on sign-in page") { main {
+                    pool.activeTab === source && pool.tabs.none { it.openerId == source.tabId }
+                } }
+                assertFalse(main { pool.recentlyClosedTabs.any { it.url == pages.origin + "/login" } })
+            } finally { main { pool.tabs.filter { it.url.startsWith(pages.origin) }.forEach { pool.closeTab(it.tabId) } } }
+        }
+    }
+
+    fun testNestedTabsReturnToSourceAfterHistoryAndPreserveScroll() {
+        val pool = runtime.tabPool
+        until("Session ready") { main { runtime.isPersistedStateLoaded } }
+        Pages().use { pages ->
+            val source = main { pool.openHumanTab(pages.origin + "/source") }
+            fun ready(tab: BrowserTabItem, path: String) = until("Loaded $path") {
+                main { tab.webView?.url == pages.origin + path && !tab.isLoading && tab.webView?.title == "Fixture" }
+            }
+            try {
+                ready(source, "/source")
+                main { source.webView!!.scrollTo(0, 560); source.externalEntry = true }
+                until("Original position") { main { source.lastScrollY == 560 } }
+                val child = main { pool.openLinkFrom(source, pages.origin + "/child", true)!! }
+                ready(child, "/child")
+                val detail = main { pool.openLinkFrom(child, pages.origin + "/detail", true)!! }
+                ready(detail, "/detail")
+                main { pool.navigateTab(detail, pages.origin + "/more") }
+                ready(detail, "/more")
+                instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+                ready(detail, "/detail")
+                click("后退")
+                until("Returned to child") { main { pool.activeTab === child && detail !in pool.tabs } }
+                instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+                until("Returned to original scroll position") { main {
+                    pool.activeTab === source && source.webView?.scrollY == 560 && pool.shouldReturnToCaller(source)
+                } }
+            } finally { main { pool.tabs.filter { it.url.startsWith(pages.origin) }.forEach { pool.closeTab(it.tabId) } } }
+        }
+    }
+
     fun testHoldBackJumpsWithinTabAndMenuGoesForward() {
         val pool = runtime.tabPool
         until("Session ready") { main { runtime.isPersistedStateLoaded } }
@@ -599,6 +755,7 @@ class EverydayNavigationTest : ActivityInstrumentationTestCase2<MainActivity>(Ma
                     ready(path)
                 }
                 longClick("127.0.0.1")
+                click("复制网址")
                 until("Address copied without leaving the page") { main {
                     val clipboard = activity.getSystemService(ClipboardManager::class.java)
                     clipboard?.primaryClip?.getItemAt(0)?.text?.toString() == pages.origin + "/three"

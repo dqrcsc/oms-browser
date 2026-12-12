@@ -19,7 +19,14 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Image
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -77,6 +84,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.foundation.layout.offset
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -148,13 +158,18 @@ fun OmsBrowserScreen(
     runtime: BrowserRuntimeHub,
     onRequestSetDefaultBrowser: () -> Unit = {},
     onRequestVoicePermissionAndStart: (() -> Unit) -> Unit = { it() },
-    onExitToCallerApp: () -> Unit
+    onExitToCallerApp: () -> Unit,
+    onReturnToCaller: () -> Unit = onExitToCallerApp
 ) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val palette = BrowserTheme.colors
     val pool = runtime.tabPool
     val activeTab = pool.activeTab
+    var dragX by remember(activeTab) { mutableFloatStateOf(0f) }
+    val slide = key(activeTab) {
+        animateFloatAsState(dragX, if (dragX == 0f) tween(155) else snap(), label = "Tab slide")
+    }
     LaunchedEffect(activeTab) { activeTab?.let(pool::resumeRestoredTab) }
     runtime.sessionDownloads.pending?.let { request ->
         LaunchedEffect(request.token) {
@@ -174,7 +189,8 @@ fun OmsBrowserScreen(
 
 
     var isEditingOmnibar by remember { mutableStateOf(false) }
-    var pendingSearch by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    var pendingSearch by remember { mutableStateOf<CancellationSignal?>(null) }
+    DisposableEffect(activeTab) { onDispose { pendingSearch?.cancel(); pendingSearch = null } }
     fun cancelSearch() {
         pendingSearch?.cancel()
         pendingSearch = null
@@ -293,6 +309,10 @@ fun OmsBrowserScreen(
                 pool.exitPdfInTab(activeTab)
             }
             activeTab != null && activeTab.selectedText.isNotBlank() -> activeTab.dismissSelection()
+            activeTab != null && pool.shouldReturnToCaller(activeTab) -> {
+                activeTab.externalEntry = false
+                onReturnToCaller()
+            }
             activeTab != null && pool.goBackOrHome(activeTab) -> Unit
             else -> onExitToCallerApp()
         }
@@ -822,6 +842,18 @@ fun OmsBrowserScreen(
 
                 // Main Viewport
                 Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                    if (slide.value != 0f) {
+                        val next = pool.adjacentTab(if (slide.value < 0) 1 else -1)
+                        if (next != null && next !== activeTab) {
+                            Column(Modifier.fillMaxSize().graphicsLayer {
+                                translationX = slide.value + (if (slide.value < 0) size.width else -size.width)
+                            }.background(palette.canvas).padding(14.dp)) {
+                                Text(next.title.ifBlank { "新标签页" }, color = palette.textPrimary, maxLines = 1)
+                                pool.preview(next)?.let { Image(it.asImageBitmap(), null, Modifier.fillMaxWidth()) }
+                            }
+                        }
+                    }
+                    Box(Modifier.fillMaxSize().offset { IntOffset(slide.value.toInt(), 0) }) {
                     when {
                         activeTab == null || activeTab.url.isBlank() -> {
                             StartHomeScreen(
@@ -913,7 +945,7 @@ fun OmsBrowserScreen(
                                 horizontalAlignment = Alignment.CenterHorizontally,
                                 verticalArrangement = Arrangement.spacedBy(12.dp)
                             ) {
-                                Text("已停止加载", color = palette.textSecondary)
+                                Text(if (activeTab.rendererLost) "网页进程已退出，重新加载可继续浏览" else "已停止加载", color = palette.textSecondary)
                                 BrowserPrimaryButton(label = "重新加载", onClick = { pool.reloadPage(activeTab) })
                             }
                         }
@@ -966,6 +998,12 @@ fun OmsBrowserScreen(
                                 ReadingPositionControls(activeTab, Modifier.align(Alignment.BottomEnd))
                             }
                         }
+                    }
+                    }
+                    if (activeTab != null && activeTab.pullProgress > 0f) {
+                        CircularProgressIndicator(progress = activeTab.pullProgress, color = palette.accent,
+                            modifier = Modifier.align(Alignment.TopCenter).padding(top = 12.dp)
+                                .background(palette.barSurface, CircleShape).padding(8.dp).size(24.dp))
                     }
                     // Overlay the indicator so finishing a load does not move or resize the WebView.
                     if (activeTab?.isLoading == true && activeTab.loadError == null) {
@@ -1321,6 +1359,14 @@ fun OmsBrowserScreen(
                     }
                 }
 
+                val collapse = activeTab != null && activeTab.dockCollapsed && !showFindBar &&
+                    activeTab.url.isNotBlank() && activeTab.loadError == null && !activeTab.isLoading &&
+                    activeTab.pdfState == null && activeTab.stoppedLoad == null
+                val visibility = animateFloatAsState(if (collapse) 0f else 1f, tween(155), label = "Browser toolbar")
+                val toolbar = Modifier.graphicsLayer {
+                    translationY = (1f - visibility.value) * size.height
+                    alpha = visibility.value
+                }
                 if (activeTab != null && activeTab.plane == TabPlane.HUMAN && activeTab.selectedText.isNotBlank() &&
                     !activeTab.readerModeActive && activeTab.pdfState == null && !activeTab.isPdfLoading
                 ) {
@@ -1333,23 +1379,22 @@ fun OmsBrowserScreen(
                                 showCompanionSheet = true
                             })
                     }
-                } else if (activeTab != null && activeTab.dockCollapsed && !showFindBar &&
-                    activeTab.url.isNotBlank() && activeTab.loadError == null && !activeTab.isLoading &&
-                    activeTab.pdfState == null && activeTab.stoppedLoad == null
-                ) {
+                } else if (activeTab != null && collapse && visibility.value == 0f) {
                     Box(Modifier.fillMaxWidth().height(26.dp).background(palette.barSurface)
                         .clickable { activeTab.showDock() }.semantics { contentDescription = "显示工具栏" },
                         contentAlignment = Alignment.Center) {
                         Box(Modifier.width(40.dp).height(4.dp).background(palette.textTertiary, CircleShape))
                     }
                 } else if (activeTab?.readerModeActive == true) {
-                    ReaderBar(runtime.settings, activeTab,
+                    ReaderBar(runtime.settings, activeTab, toolbar,
                         onToggleBilingual = { runtime.bilingualTranslator.toggleForTab(activeTab) },
                         onTabs = { showTabsSheet = true })
                 } else {
                     FloatingCapsuleBottomDock(
                         runtime = runtime,
                         activeTab = activeTab,
+                        modifier = toolbar,
+                        onSlide = { dragX = it },
                         visibleExternalGrants = visibleGrants.size + visibleExploreGrants.size,
                         onBack = {
                             if (activeTab != null && (activeTab.pdfState != null || activeTab.isPdfLoading)) {
@@ -1361,6 +1406,7 @@ fun OmsBrowserScreen(
                             showProxySheet = true
                         },
                         onTapOmnibar = {
+                            runtime.interactionObserver?.invoke("address")
                             omnibarInitialEngine = SearchEngineTarget.AUTO_AI
                             isEditingOmnibar = true
                         },
@@ -1372,7 +1418,8 @@ fun OmsBrowserScreen(
                             showCompanionSheet = true
                         },
                         onOpenTabs = {
-                            activeTab?.let(pool::capturePreview)
+                            runtime.interactionObserver?.invoke("tabs")
+                            activeTab?.let { pool.schedulePreview(it, 320) }
                             showTabsSheet = true
                         },
                         onLongPressTabsNewTab = {
@@ -1416,14 +1463,18 @@ fun OmsBrowserScreen(
                     dismissOmnibar()
                     openVoiceSearchWithEngine(chosenEngine)
                 },
-                onSubmit = { rawInput, chosenEngine ->
+                onSubmit = { rawInput, chosenEngine, useAi ->
                     cancelSearch()
-                    pendingSearch = scope.launch {
+                    val request = if (useAi) CancellationSignal() else null
+                    pendingSearch = request
+                    scope.launch {
                         val plan = runtime.executeSmartSearch(
                             rawInput = rawInput,
                             preferredEngine = chosenEngine,
-                            targetTab = activeTab
+                            targetTab = activeTab,
+                            aiRequest = request
                         )
+                        if (request?.isCanceled == true) return@launch
                         pendingSearch = null
                         isEditingOmnibar = false
                         if (plan.usedAiModel && plan.rewrittenQuery != rawInput.trim()) {
@@ -2247,6 +2298,8 @@ private fun StartHomeScreen(
 private fun FloatingCapsuleBottomDock(
     runtime: BrowserRuntimeHub,
     activeTab: BrowserTabItem?,
+    modifier: Modifier,
+    onSlide: (Float) -> Unit,
     visibleExternalGrants: Int = 0,
     onBack: () -> Unit,
     onTapShield: () -> Unit,
@@ -2273,9 +2326,36 @@ private fun FloatingCapsuleBottomDock(
         host.isNotEmpty() && runtime.ruleEngine.decide(host).action == RouteAction.STRICT_PROXY
     }
     val hasNodes = remember(proxyVer) { runtime.proxyNodeCount > 0 }
-    val canGoBack = activeTab?.webView?.canGoBack() == true || url.isNotBlank()
+    val canGoBack = activeTab?.webView?.canGoBack() == true || url.isNotBlank() || activeTab?.openerId != null
 
     val ctx = LocalContext.current
+    var addressMenu by remember(activeTab, url) { mutableStateOf(false) }
+    if (addressMenu) {
+        ModalBottomSheet(onDismissRequest = { addressMenu = false }, containerColor = palette.sheetSurface) {
+            Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 16.dp)) {
+                ContextMenuActionRow(BrowserIcons.Copy, "复制网址") {
+                    addressMenu = false
+                    ctx.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("url", url))
+                    BrowserFeedbackController.show("已复制网址", BrowserToastKind.SUCCESS)
+                }
+                ContextMenuActionRow(BrowserIcons.ArrowRight, "粘贴并前往") {
+                    addressMenu = false
+                    val value = ctx.getSystemService(ClipboardManager::class.java)?.primaryClip
+                        ?.getItemAt(0)?.text?.toString()?.trim().orEmpty()
+                    if (AiSearchRouter.tryResolveDirectUrl(value, SearchEngineTarget.AUTO_AI) != null && activeTab != null) {
+                        pool.navigateTab(activeTab, value)
+                    } else BrowserFeedbackController.show("剪贴板中没有网址")
+                }
+                if (!isIncognito) ContextMenuActionRow(BrowserIcons.Share, "分享网址") {
+                    addressMenu = false
+                    ctx.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_TEXT, url)
+                    }, "分享网址"))
+                }
+            }
+        }
+    }
     val compact = LocalConfiguration.current.screenWidthDp < 390
     var history by remember(activeTab, activeTab?.documentId, url) { mutableStateOf<WebBackForwardList?>(null) }
     val canShowHistory = activeTab?.webView != null && activeTab.pdfState == null &&
@@ -2328,7 +2408,7 @@ private fun FloatingCapsuleBottomDock(
         }
     }
 
-    Column(modifier = Modifier.fillMaxWidth().background(palette.barSurface)) {
+    Column(modifier = modifier.fillMaxWidth().background(palette.barSurface)) {
         HorizontalDivider(thickness = 0.5.dp, color = palette.hairline)
         Row(
             modifier = Modifier
@@ -2371,33 +2451,31 @@ private fun FloatingCapsuleBottomDock(
                         capsuleShape
                     )
                     .pointerInput(pool.humanTabs.size, activeTab?.tabId) {
-                        var accumulatedDx = 0f
-                        detectHorizontalDragGestures(
-                            onDragStart = { accumulatedDx = 0f },
-                            onHorizontalDrag = { _, dragAmount ->
-                                accumulatedDx += dragAmount
-                            },
+                        var movement = Offset.Zero
+                        var horizontal = false
+                        detectDragGestures(
+                            onDragStart = { movement = Offset.Zero },
+                            onDragCancel = { onSlide(0f) },
                             onDragEnd = {
-                                val delta = when {
-                                    accumulatedDx <= -swipeThresholdPx -> +1
-                                    accumulatedDx >= swipeThresholdPx -> -1
-                                    else -> 0
-                                }
-                                if (delta != 0 && pool.humanTabs.size > 1) {
-                                    val prevId = pool.activeTabId
-                                    val switched = pool.switchAdjacentHumanTab(delta)
-                                    if (switched != null && switched.tabId != prevId) {
+                                onSlide(0f)
+                                if (!horizontal && movement.y <= -swipeThresholdPx) {
+                                    onOpenTabs()
+                                } else if (horizontal && kotlin.math.abs(movement.x) >= swipeThresholdPx) {
+                                    val delta = if (movement.x < 0) 1 else -1
+                                    if (pool.adjacentTab(delta)?.let { it !== activeTab } == true) {
+                                        pool.switchAdjacentHumanTab(delta)
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        val label = switched.title.ifBlank {
-                                            if (switched.isIncognito) "无痕标签页" else "新标签页"
-                                        }
-                                        BrowserFeedbackController.show("切换至「${label.take(18)}」")
                                     }
                                 }
-                                accumulatedDx = 0f
-                            },
-                            onDragCancel = { accumulatedDx = 0f }
-                        )
+                            }
+                        ) { change, amount ->
+                            change.consume()
+                            if (movement == Offset.Zero) horizontal = kotlin.math.abs(amount.x) > kotlin.math.abs(amount.y)
+                            movement += amount
+                            if (horizontal && pool.adjacentTab(1)?.let { it !== activeTab } == true) {
+                                onSlide(movement.x)
+                            }
+                        }
                     }
                     .padding(horizontal = 6.dp)
             ) {
@@ -2428,12 +2506,8 @@ private fun FloatingCapsuleBottomDock(
                         .height(44.dp)
                         .combinedClickable(
                             onClick = onTapOmnibar,
-                            onLongClickLabel = "复制网址",
-                            onLongClick = if (url.isBlank()) null else ({
-                                ctx.getSystemService(ClipboardManager::class.java)
-                                    ?.setPrimaryClip(ClipData.newPlainText("url", url))
-                                BrowserFeedbackController.show("已复制网址", BrowserToastKind.SUCCESS)
-                            })
+                            onLongClickLabel = "网址操作",
+                            onLongClick = if (url.isBlank()) null else ({ addressMenu = true })
                         )
                         .padding(horizontal = 4.dp)
                 ) {
@@ -2610,7 +2684,7 @@ private fun FocusedOmnibarOverlay(
     onEdit: () -> Unit,
     onSwitchTab: (AddressSuggestion) -> Unit,
     onSwitchToVoice: (SearchEngineTarget) -> Unit,
-    onSubmit: (String, SearchEngineTarget) -> Unit,
+    onSubmit: (String, SearchEngineTarget, Boolean) -> Unit,
     onDismiss: () -> Unit
 ) {
     val ctx = LocalContext.current
@@ -2618,9 +2692,12 @@ private fun FocusedOmnibarOverlay(
     val focusRequester = remember { FocusRequester() }
     var selectedEngine by remember(initialEngine) { mutableStateOf(initialEngine) }
     val keyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
-    fun submit(text: String, engine: SearchEngineTarget) {
+    val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
+    fun submit(text: String, engine: SearchEngineTarget, useAi: Boolean = false) {
+        runtime.interactionObserver?.invoke("go")
+        if (useAi) focusManager.clearFocus()
         keyboard?.hide()
-        onSubmit(text, engine)
+        onSubmit(text, engine, useAi)
     }
     val seedText = if (initialEngine != SearchEngineTarget.AUTO_AI && initialUrl.startsWith("http")) "" else initialUrl
     var tfv by remember(initialEngine) {
@@ -2632,6 +2709,12 @@ private fun FocusedOmnibarOverlay(
         )
     }
     val currentTab = runtime.tabPool.activeTab
+    var canRewrite by remember(currentTab) { mutableStateOf(false) }
+    LaunchedEffect(currentTab) {
+        if (currentTab?.isIncognito != true && currentTab?.plane != TabPlane.AGENT) {
+            canRewrite = withContext(Dispatchers.IO) { runtime.aiClient.loadConfig().isLiveModelConfigured }
+        }
+    }
     val clipboardPreview = remember(currentTab) {
         if (currentTab?.isIncognito == true || currentTab?.plane == TabPlane.AGENT) return@remember null
         val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -2639,8 +2722,7 @@ private fun FocusedOmnibarOverlay(
     }
 
     LaunchedEffect(Unit) {
-        delay(60L)
-        runCatching { focusRequester.requestFocus() }
+        focusRequester.requestFocus()
     }
 
     val placeholderText = when (selectedEngine) {
@@ -2745,6 +2827,12 @@ private fun FocusedOmnibarOverlay(
             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(7.dp)
         ) {
+            if (canRewrite && tfv.text.isNotBlank() && !isRoutingAi &&
+                AiSearchRouter.tryResolveDirectUrl(tfv.text, SearchEngineTarget.AUTO_AI) == null
+            ) {
+                TextButton(modifier = Modifier.height(36.dp),
+                    onClick = { submit(tfv.text, selectedEngine, useAi = true) }) { Text("AI 优化") }
+            }
             SearchEngineTarget.entries.forEach { eng ->
                 val active = selectedEngine == eng
                 val chipShape = RoundedCornerShape(15.dp)
@@ -2790,7 +2878,7 @@ private fun FocusedOmnibarOverlay(
                     .padding(start = 12.dp, end = 5.dp)
             ) {
                 Icon(
-                    imageVector = if (selectedEngine == SearchEngineTarget.AUTO_AI) BrowserIcons.Sparkles else BrowserIcons.Search,
+                    imageVector = BrowserIcons.Search,
                     contentDescription = null,
                     tint = palette.accent,
                     modifier = Modifier.size(16.5.dp)
@@ -2800,7 +2888,13 @@ private fun FocusedOmnibarOverlay(
                     value = tfv,
                     onValueChange = {
                         if (it.text != tfv.text) onEdit()
-                        tfv = it
+                        val typed = it.text
+                        val prefix = tfv.text.take(tfv.selection.min)
+                        val completion = if (currentTab?.isIncognito != true && it.composition == null &&
+                            it.selection == TextRange(typed.length) && typed.length == prefix.length + 1 &&
+                            typed.startsWith(prefix) && selectedEngine == SearchEngineTarget.AUTO_AI
+                        ) completeHost(typed, suggestions) else null
+                        tfv = if (completion == null) it else TextFieldValue(completion, TextRange(typed.length, completion.length))
                     },
                     singleLine = true,
                     textStyle = TextStyle(
@@ -2816,6 +2910,7 @@ private fun FocusedOmnibarOverlay(
                     }),
                     modifier = Modifier
                         .weight(1f)
+                        .onFocusChanged { if (it.isFocused) runtime.interactionObserver?.invoke("focused") }
                         .focusRequester(focusRequester),
                     decorationBox = { inner ->
                         if (tfv.text.isEmpty()) {
@@ -3048,12 +3143,13 @@ private fun FindInPageBar(
 private fun ReaderBar(
     settings: BrowserSettingsStore,
     tab: BrowserTabItem,
+    modifier: Modifier,
     onToggleBilingual: () -> Unit,
     onTabs: () -> Unit
 ) {
     val palette = BrowserTheme.colors
     var editing by remember(tab) { mutableStateOf(false) }
-    Column(Modifier.fillMaxWidth().background(palette.barSurface)) {
+    Column(modifier.fillMaxWidth().background(palette.barSurface)) {
         HorizontalDivider(color = palette.hairline)
         if (editing) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {

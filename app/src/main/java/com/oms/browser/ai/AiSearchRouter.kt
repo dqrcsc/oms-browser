@@ -4,7 +4,7 @@ import android.net.Uri
 import org.json.JSONObject
 
 enum class SearchEngineTarget(val shortLabel: String, val description: String) {
-    AUTO_AI("✦ 智能直达", "AI 自动识别 Google / arXiv / GitHub 并优化检索词"),
+    AUTO_AI("自动", "按关键词在本机选择搜索引擎"),
     GOOGLE("Google", "Google 全球搜索（走内置代理）"),
     ARXIV("arXiv", "arXiv 论文检索（默认展开摘要）"),
     SCHOLAR("Scholar", "Google Scholar 学术文献检索"),
@@ -143,7 +143,8 @@ object AiSearchRouter {
         rawInput: String,
         preferredEngine: SearchEngineTarget,
         hasProxyNodes: Boolean,
-        aiClient: BrowserAiClient?
+        aiClient: BrowserAiClient?,
+        request: android.os.CancellationSignal? = null
     ): ResolvedSearchPlan {
         val trimmed = rawInput.trim()
         if (trimmed.isEmpty()) {
@@ -153,11 +154,11 @@ object AiSearchRouter {
         tryResolveDirectUrl(trimmed, preferredEngine)?.let { return it }
 
         val shouldInvokeLlm = aiClient?.loadConfig()?.isLiveModelConfigured == true &&
-            shouldUseAiRewrite(trimmed, preferredEngine)
+            (request != null || shouldUseAiRewrite(trimmed, preferredEngine))
 
         if (shouldInvokeLlm && aiClient != null) {
             val llmPlan = runCatching {
-                val rawJson = aiClient.routeTextSearchIntentBlocking(trimmed, preferredEngine)
+                val rawJson = aiClient.routeTextSearchIntentBlocking(trimmed, preferredEngine, request)
                 parseModelSearchPlanJson(
                     rawModelJson = rawJson,
                     originalInput = trimmed,

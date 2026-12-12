@@ -594,11 +594,16 @@ fun VoiceSearchBottomSheet(
     val palette = BrowserTheme.colors
     val scope = rememberCoroutineScope()
     var selectedEngine by remember(initialEngine) { mutableStateOf(initialEngine) }
+    val voiceContext = androidx.compose.ui.platform.LocalContext.current
     val voiceState by runtime.voiceController.state.collectAsState()
     val aiCfg = remember { runtime.aiClient.loadConfig() }
 
     fun startVoiceListening() {
-        val preferRawWav = aiCfg.provider == AiProviderKind.GEMINI && aiCfg.apiKey.isNotBlank()
+        if (activeTab?.isIncognito == true && !android.speech.SpeechRecognizer.isRecognitionAvailable(voiceContext)) {
+            runtime.voiceController.markError("无痕模式仅支持系统语音识别，请改用键盘输入")
+            return
+        }
+        val preferRawWav = activeTab?.isIncognito != true && aiCfg.provider == AiProviderKind.GEMINI && aiCfg.apiKey.isNotBlank()
         runtime.voiceController.startCapture(
             preferRawWavCapture = preferRawWav,
             onWavCaptured = { wavBytes ->
@@ -1461,6 +1466,12 @@ fun DualPlaneTabGridSheet(
     val palette = BrowserTheme.colors
     val pool = runtime.tabPool
     val scope = rememberCoroutineScope()
+    runtime.interactionObserver?.let { observe ->
+        val view = androidx.compose.ui.platform.LocalView.current
+        LaunchedEffect(view) {
+            view.viewTreeObserver.registerFrameCommitCallback { observe("gridFrame") }
+        }
+    }
     var group by remember {
         mutableStateOf(when {
             pool.activeTab?.plane == TabPlane.AGENT -> TabGroup.AGENT
@@ -1468,7 +1479,7 @@ fun DualPlaneTabGridSheet(
             else -> TabGroup.NORMAL
         })
     }
-    val ordinary = pool.humanTabs.filterNot { it.isIncognito }
+    val ordinary = pool.humanTabs.filterNot { it.isIncognito }.sortedByDescending { it.pinned }
     val privateTabs = pool.humanTabs.filter { it.isIncognito }
     val names = ordinary.map { it.groupName }.filter { it.isNotBlank() }.distinct()
     var groupFilter by remember(group) { mutableStateOf<String?>(null) }
@@ -1511,6 +1522,11 @@ fun DualPlaneTabGridSheet(
                     OutlinedTextField(value = name, onValueChange = { name = it.take(24) },
                         singleLine = true, label = { Text("分组名称") })
                     if (target != null) {
+                        TextButton(onClick = {
+                            target.pinned = !target.pinned
+                            runtime.persistTabsState()
+                            dismissEditor()
+                        }) { Text(if (target.pinned) "取消固定" else "固定标签页") }
                         names.filter { it != initial }.forEach { existing ->
                             Text(existing, Modifier.fillMaxWidth().clickable { applyName(existing) }.padding(14.dp))
                         }
@@ -1713,8 +1729,8 @@ fun DualPlaneTabGridSheet(
 
                     val preview = pool.preview(tab)
                     var drag by remember(tab) { mutableFloatStateOf(0f) }
-                    val swipe = if (group == TabGroup.NORMAL && tab.url.startsWith("http")) {
-                        Modifier.offset { IntOffset(drag.toInt(), 0) }.pointerInput(tab) {
+                    val swipe = if (group == TabGroup.NORMAL && !tab.pinned && tab.url.startsWith("http")) {
+                        Modifier.pointerInput(tab) {
                             detectHorizontalDragGestures(
                                 onDragStart = { drag = 0f },
                                 onDragCancel = { drag = 0f },
@@ -1727,7 +1743,7 @@ fun DualPlaneTabGridSheet(
                                 change.consume()
                                 drag = (drag + dx).coerceIn(-size.width.toFloat(), size.width.toFloat())
                             }
-                        }
+                        }.offset { IntOffset(drag.toInt(), 0) }
                     } else Modifier
                     BrowserSurfaceCard(
                         modifier = swipe,
@@ -1826,10 +1842,20 @@ fun DualPlaneTabGridSheet(
                             }
                         }
 
-                        if (preview != null && !searching) {
+                        // Deferred capture must not move cards underneath a finger.
+                        val reservePreview = isActive && group == TabGroup.NORMAL && tab.webView != null &&
+                            tab.url.startsWith("http") && tab.pdfState == null && !tab.readerModeActive
+                        if (!searching && (preview != null || reservePreview)) {
                             Spacer(Modifier.height(8.dp))
-                            Image(preview.asImageBitmap(), contentDescription = null, contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxWidth().height(68.dp).clip(RoundedCornerShape(8.dp)))
+                            val frame = Modifier.fillMaxWidth().height(68.dp).clip(RoundedCornerShape(8.dp))
+                            if (preview != null) {
+                                Image(preview.asImageBitmap(), contentDescription = null, contentScale = ContentScale.Crop,
+                                    modifier = frame)
+                            } else {
+                                Box(frame.background(palette.subtleSurface), contentAlignment = Alignment.Center) {
+                                    Icon(BrowserIcons.Globe, null, tint = palette.textTertiary)
+                                }
+                            }
                         }
                         Spacer(Modifier.height(10.dp))
                         Text(
@@ -1845,7 +1871,7 @@ fun DualPlaneTabGridSheet(
                             Row(Modifier.fillMaxWidth().clickable { editingTab = tab }.padding(vertical = 7.dp),
                                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                                 Icon(BrowserIcons.Layers, null, tint = palette.accent, modifier = Modifier.size(14.dp))
-                                Text(tab.groupName.ifBlank { "加入分组" }, fontSize = 12.sp, color = palette.accent,
+                                Text((if (tab.pinned) "已固定 · " else "") + tab.groupName.ifBlank { "加入分组" }, fontSize = 12.sp, color = palette.accent,
                                     maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
@@ -1863,15 +1889,15 @@ fun DualPlaneTabGridSheet(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            if (group != TabGroup.AGENT && !searching && all.size > 1) {
+            if (group != TabGroup.AGENT && !searching && all.size > 1 && all.any { !it.pinned }) {
                 BrowserCircleIconButton(
                     icon = BrowserIcons.Trash,
-                    contentDescription = "关闭本组全部标签页",
+                    contentDescription = if (all.any { it.pinned }) "关闭本组未固定的标签页" else "关闭本组全部标签页",
                     size = 38.dp,
                     iconSize = 17.dp,
                     containerColor = palette.subtleSurface,
                     borderColor = palette.hairline,
-                    onClick = { pendingClose = all.toList() }
+                    onClick = { pendingClose = all.filterNot { it.pinned } }
                 )
             }
             BrowserSecondaryButton(
