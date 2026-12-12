@@ -119,7 +119,7 @@ fun ProxyAndSiteShieldSheet(
     val host = remember(tab?.url) { runCatching { Uri.parse(tab?.url.orEmpty()).host.orEmpty() }.getOrDefault("") }
 
     var selectedTab by remember {
-        mutableIntStateOf(if (nodeViews.isEmpty() && initialTab == 0) 1 else initialTab)
+        mutableIntStateOf(if (host.isEmpty() && nodeViews.isEmpty() && initialTab == 0) 1 else initialTab)
     }
     var isProbing by remember { mutableStateOf(false) }
     var subOrKeyInput by remember { mutableStateOf("") }
@@ -182,6 +182,10 @@ fun ProxyAndSiteShieldSheet(
         when (selectedTab) {
             0 -> {
                 if (host.isNotEmpty()) {
+                    com.oms.browser.settings.siteOrigin(tab?.url.orEmpty())?.let { origin ->
+                        val incognito = tab?.isIncognito == true
+                        SitePermissionCard(runtime.settings.sitePermissions(incognito), origin, incognito)
+                    }
                     val report = remember(host, tab?.observedPageHosts?.size, rulesRefreshTick, version) {
                         runtime.proxyGateway.diagnostics.buildSiteReport(
                             mainHostRaw = host,
@@ -1014,12 +1018,8 @@ fun QuickMenuAndThemeSheet(
             }
         }
 
-        // First-Class Settings & Gemini Key Entry Banner
-        val aiCfgSummary = remember { runtime.aiClient.loadConfig() }
         BrowserSurfaceCard(
             cornerRadius = 15.dp,
-            containerColor = if (aiCfgSummary.isLiveModelConfigured) palette.cardSurface else palette.accentSoft,
-            borderColor = if (aiCfgSummary.isLiveModelConfigured) palette.hairline else palette.accent.copy(alpha = 0.5f),
             contentPadding = PaddingValues(horizontal = 13.dp, vertical = 11.dp),
             onClick = {
                 onDismiss()
@@ -1038,10 +1038,9 @@ fun QuickMenuAndThemeSheet(
                 ) {
                     Icon(BrowserIcons.Settings, contentDescription = null, tint = palette.accent, modifier = Modifier.size(19.dp))
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("设置中心 · Google Gemini 与无感沉淀", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                        Text("浏览器设置", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
                         Text(
-                            if (aiCfgSummary.isLiveModelConfigured) "已配置 ${aiCfgSummary.effectiveModel} (${aiCfgSummary.maskedKeySummary})"
-                            else "点此配置 Gemini API Key、模型切换与无感伴读开关",
+                            "搜索引擎、网站权限、AI 与伴读",
                             fontSize = 11.5.sp,
                             color = palette.textSecondary,
                             maxLines = 1,
@@ -1220,7 +1219,9 @@ fun QuickMenuAndThemeSheet(
             }
 
             // Download Manager quick entry bar
-            val downloadCount = remember {
+            val downloadRevision by runtime.downloadFiles.revision.collectAsState()
+            val tasks = runtime.tabPool.downloadTasks
+            val downloadCount = remember(downloadRevision) {
                 runtime.downloadsDir.listFiles()?.count { it.isFile } ?: 0
             }
             BrowserSurfaceCard(
@@ -1247,7 +1248,8 @@ fun QuickMenuAndThemeSheet(
                         Column(modifier = Modifier.weight(1f)) {
                             Text("下载管理", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
                             Text(
-                                if (downloadCount > 0) "已保存 $downloadCount 个文件 · 支持 PDF 直读与推送 Mac Inbox"
+                                if (tasks.isNotEmpty()) "下载中 ${tasks.count { !it.failed }} · 失败 ${tasks.count { it.failed }}"
+                                else if (downloadCount > 0) "已保存 $downloadCount 个文件 · 支持 PDF 直读与推送 Mac Inbox"
                                 else "查看已下载的 PDF 与附件 · 支持推送至 Mac Inbox",
                                 fontSize = 11.5.sp,
                                 color = palette.textSecondary,

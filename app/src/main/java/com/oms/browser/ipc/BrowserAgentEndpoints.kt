@@ -396,7 +396,7 @@ class BrowserAgentService : Service() {
 
                 // Retain the local download and send the exact bytes of this request, including on name collisions.
                 val file = try {
-                    withContext(Dispatchers.IO) { saveDownload(rt.downloadsDir, safeName, dlRes.bytes) }
+                    withContext(Dispatchers.IO) { rt.downloadFiles.save(safeName) { it.write(dlRes.bytes) } }
                 } catch (e: java.io.IOException) {
                     return JSONObject().put("ok", false).put("code", "FILE_WRITE_FAILED").put("retryable", true)
                 }
@@ -409,28 +409,6 @@ class BrowserAgentService : Service() {
             }
 
             else -> JSONObject().put("ok", false).put("code", "INVALID_ARGUMENT").put("retryable", false)
-        }
-    }
-
-    private fun saveDownload(downloadsDir: File, name: String, bytes: ByteArray): File {
-        val stagingDir = File(downloadsDir, ".incoming").apply { mkdirs() }
-        val staged = File.createTempFile("agent-", ".part", stagingDir)
-        try {
-            staged.writeBytes(bytes)
-            val base = File(name)
-            val ext = base.extension.let { if (it.isEmpty()) "" else ".$it" }
-            var dest = File(downloadsDir, name)
-            var suffix = 2
-            while (!dest.createNewFile()) {
-                dest = File(downloadsDir, "${base.nameWithoutExtension}_${suffix++}$ext")
-            }
-            if (!staged.renameTo(dest)) {
-                dest.delete()
-                throw java.io.IOException("Could not publish completed download")
-            }
-            return dest
-        } finally {
-            staged.delete()
         }
     }
 

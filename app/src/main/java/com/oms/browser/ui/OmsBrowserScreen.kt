@@ -180,7 +180,7 @@ fun OmsBrowserScreen(
     var showTabComparison by remember { mutableStateOf(false) }
     var showTabsSheet by remember { mutableStateOf(false) }
     var showQuickMenuSheet by remember { mutableStateOf(false) }
-    var showSettingsSheet by remember { mutableStateOf(false) }
+    var settingsSection by remember { mutableStateOf<SettingsSection?>(null) }
     var showBookmarksHistorySheet by remember { mutableStateOf(false) }
     var showDownloadsSheet by remember { mutableStateOf(false) }
     var showDiagnosticsLabSheet by remember { mutableStateOf(false) }
@@ -819,7 +819,7 @@ fun OmsBrowserScreen(
                                 },
                                 onStartVoiceSearch = openVoiceSearchWithEngine,
                                 onRequestSetDefaultBrowser = onRequestSetDefaultBrowser,
-                                onOpenSettings = { showSettingsSheet = true },
+                                onOpenSettings = { settingsSection = SettingsSection.BROWSING },
                                 onOpenProxyHub = {
                                     proxySheetInitialTab = 1
                                     showProxySheet = true
@@ -1323,7 +1323,7 @@ fun OmsBrowserScreen(
                             } else if (activeTab != null) pool.goBackOrHome(activeTab)
                         },
                         onTapShield = {
-                            proxySheetInitialTab = if (runtime.proxyNodeCount == 0) 1 else 0
+                            proxySheetInitialTab = 0
                             showProxySheet = true
                         },
                         onTapOmnibar = {
@@ -1482,7 +1482,7 @@ fun OmsBrowserScreen(
                     }
                     ContextMenuActionRow(BrowserIcons.Download, "安全保存图片（严格遵循按站代理）") {
                         activeTab.longPressTarget = null
-                        pool.downloadUrlControlled(img)
+                        pool.downloadUrlControlled(img, activeTab)
                     }
                 }
                 Spacer(Modifier.height(12.dp))
@@ -1503,7 +1503,7 @@ fun OmsBrowserScreen(
                 pageUrl = visionPageUrl,
                 onOpenSettings = {
                     visionImageUrl = null
-                    showSettingsSheet = true
+                    settingsSection = SettingsSection.AI
                 },
                 onDismiss = { visionImageUrl = null }
             )
@@ -1541,7 +1541,7 @@ fun OmsBrowserScreen(
                     proxySheetInitialTab = if (runtime.proxyNodeCount == 0) 1 else 0
                     showProxySheet = true
                 },
-                onOpenSettings = { showSettingsSheet = true },
+                onOpenSettings = { settingsSection = SettingsSection.BROWSING },
                 onRequestSetDefaultBrowser = onRequestSetDefaultBrowser,
                 onOpenDiagnosticsLab = { showDiagnosticsLabSheet = true },
                 onDismiss = { showQuickMenuSheet = false }
@@ -1549,13 +1549,14 @@ fun OmsBrowserScreen(
         }
     }
 
-    if (showSettingsSheet) {
+    settingsSection?.let { initialSection ->
         ModalBottomSheet(
-            onDismissRequest = { showSettingsSheet = false },
+            onDismissRequest = { settingsSection = null },
             containerColor = palette.sheetSurface,
             contentColor = palette.textPrimary
         ) {
             BrowserSettingsSheet(
+                initialSection = initialSection,
                 runtime = runtime,
                 onRequestSetDefaultBrowser = onRequestSetDefaultBrowser,
                 onOpenProxyHub = {
@@ -1563,7 +1564,7 @@ fun OmsBrowserScreen(
                     showProxySheet = true
                 },
                 onOpenDiagnosticsLab = { showDiagnosticsLabSheet = true },
-                onDismiss = { showSettingsSheet = false }
+                onDismiss = { settingsSection = null }
             )
         }
     }
@@ -1616,7 +1617,7 @@ fun OmsBrowserScreen(
                 onOpenSettings = {
                     showCompanionSheet = false
                     companionAutoStart = false
-                    showSettingsSheet = true
+                    settingsSection = SettingsSection.AI
                 },
                 onDismiss = {
                     showCompanionSheet = false
@@ -1713,7 +1714,6 @@ private fun StartHomeScreen(
     val nodeCount = remember(proxyVer) { runtime.proxyNodeCount }
     val proxyDesc = remember(proxyVer) { runtime.router.describeSelection() }
     val otaState = runtime.otaManager.uiState
-    val isAiConfigured = remember(runtime.ambientVault.pendingCount) { runtime.aiClient.loadConfig().isLiveModelConfigured }
 
     Column(
         modifier = Modifier
@@ -1767,12 +1767,11 @@ private fun StartHomeScreen(
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 BrowserCircleIconButton(
                     icon = BrowserIcons.Settings,
-                    contentDescription = "浏览器设置与 Gemini 配置",
+                    contentDescription = "浏览器设置",
                     size = 36.dp,
                     iconSize = 18.dp,
                     containerColor = palette.subtleSurface,
                     borderColor = palette.hairline,
-                    badgeColor = if (!isAiConfigured) palette.warning else null,
                     onClick = onOpenSettings
                 )
                 BrowserCircleIconButton(

@@ -51,6 +51,9 @@ import com.oms.browser.ai.LiveModelOption
 import com.oms.browser.ai.ModelConnectivityResult
 import com.oms.browser.ai.SearchEngineTarget
 import com.oms.browser.ota.BrowserOtaUiState
+import com.oms.browser.settings.SitePermission
+import com.oms.browser.settings.SitePermissions
+import com.oms.browser.settings.siteOrigin
 import com.oms.browser.ui.theme.BrowserCircleIconButton
 import com.oms.browser.ui.theme.BrowserFeedbackController
 import com.oms.browser.ui.theme.BrowserIcons
@@ -66,11 +69,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-/**
- * First-Class Settings & AI Configuration Hub (`⚙️ 浏览器设置与 AI 模型中心`)
- */
+internal enum class SettingsSection { BROWSING, SITES, AI }
+
 @Composable
-fun BrowserSettingsSheet(
+internal fun BrowserSettingsSheet(
+    initialSection: SettingsSection,
     runtime: BrowserRuntimeHub,
     onRequestSetDefaultBrowser: () -> Unit,
     onOpenProxyHub: () -> Unit,
@@ -81,6 +84,8 @@ fun BrowserSettingsSheet(
     val palette = BrowserTheme.colors
     val scope = rememberCoroutineScope()
 
+    var section by remember { mutableStateOf(initialSection) }
+    val scroll = rememberScrollState()
     var savedCfg by remember { mutableStateOf(runtime.aiClient.loadConfig()) }
     var selectedProvider by remember {
         mutableStateOf(
@@ -140,7 +145,7 @@ fun BrowserSettingsSheet(
             .fillMaxWidth()
             .navigationBarsPadding()
             .padding(horizontal = 18.dp, vertical = 8.dp)
-            .verticalScroll(rememberScrollState()),
+            .verticalScroll(scroll),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         // Header
@@ -151,18 +156,7 @@ fun BrowserSettingsSheet(
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
                 Icon(BrowserIcons.Settings, contentDescription = null, tint = palette.accent, modifier = Modifier.size(21.dp))
-                Column {
-                    Text("浏览器设置与 AI 中心", fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
-                    Text(
-                        if (savedCfg.isLiveModelConfigured) {
-                            "当前模型：${savedCfg.effectiveModel} (${savedCfg.maskedKeySummary})"
-                        } else {
-                            "尚未配置模型 Key · 配置后开启语音直搜与无感伴读"
-                        },
-                        fontSize = 11.5.sp,
-                        color = if (savedCfg.isLiveModelConfigured) palette.success else palette.warning
-                    )
-                }
+                Text("浏览器设置", fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
             }
             BrowserCircleIconButton(
                 icon = BrowserIcons.Close,
@@ -173,6 +167,50 @@ fun BrowserSettingsSheet(
                 onClick = onDismiss
             )
         }
+
+        BrowserSlidingSegmentedBar(
+            items = listOf(
+                BrowserSegmentItem(SettingsSection.BROWSING, "浏览"),
+                BrowserSegmentItem(SettingsSection.SITES, "网站权限"),
+                BrowserSegmentItem(SettingsSection.AI, "AI 与伴读")
+            ),
+            selected = section,
+            onSelect = {
+                section = it
+                scope.launch { scroll.scrollTo(0) }
+            },
+            modifier = Modifier.fillMaxWidth()
+        )
+        when (section) {
+            SettingsSection.BROWSING -> {
+                BrowsingSettings(runtime, onRequestSetDefaultBrowser, onOpenProxyHub, onOpenDiagnosticsLab, onDismiss)
+                return@Column
+            }
+            SettingsSection.SITES -> {
+                val tab = runtime.tabPool.activeTab
+                val incognito = tab?.isIncognito == true
+                val sites = runtime.settings.sitePermissions(incognito)
+                val current = siteOrigin(tab?.url.orEmpty())
+                if (current != null) {
+                    SitePermissionCard(sites, current, incognito)
+                } else {
+                    Text("打开网页后，可在这里设置新窗口和文件选择权限。", color = palette.textSecondary, fontSize = 13.sp)
+                }
+                val others = sites.origins.filter { it != current }.sorted()
+                if (others.isNotEmpty()) {
+                    Text(if (incognito) "本次无痕会话中的其他网站" else "其他已设置的网站", color = palette.textSecondary, fontSize = 13.sp)
+                    others.forEach { origin -> SitePermissionCard(sites, origin, incognito) }
+                }
+                return@Column
+            }
+            SettingsSection.AI -> Unit
+        }
+        Text(
+            if (savedCfg.isLiveModelConfigured) "当前模型：${savedCfg.effectiveModel} (${savedCfg.maskedKeySummary})"
+            else "配置模型后可使用语音直搜与 AI 伴读",
+            fontSize = 12.sp,
+            color = palette.textSecondary
+        )
 
         // One-Tap Smart Clipboard Sync Card
         BrowserSurfaceCard(
@@ -224,7 +262,7 @@ fun BrowserSettingsSheet(
         }
 
         // Section 1: Google Gemini & LLM Endpoint Configuration
-        Text("1. Google Gemini 与大模型配置", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.textSecondary)
+        Text("模型配置", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.textSecondary)
         BrowserSurfaceCard(contentPadding = PaddingValues(13.dp)) {
             BrowserSlidingSegmentedBar(
                 items = listOf(
@@ -465,7 +503,7 @@ fun BrowserSettingsSheet(
         }
 
         // Section 2: Ambient Article / Paper / Video Capture & Vault Curation Policy
-        Text("2. 无感伴读与个人知识库沉淀", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.textSecondary)
+        Text("伴读与知识库", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.textSecondary)
         BrowserSurfaceCard(contentPadding = PaddingValues(13.dp)) {
             SettingToggleRow(
                 title = "阅读文章与论文时自动无感预采",
@@ -505,81 +543,114 @@ fun BrowserSettingsSheet(
             }
         }
 
-        // Section 3: Search, Shield, Default Browser & OTA Self-Update
-        Text("3. 浏览偏好、默认浏览器与版本更新", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.textSecondary)
-        BrowserSurfaceCard(contentPadding = PaddingValues(13.dp)) {
-            Text("地址栏默认检索模式：", fontSize = 12.sp, color = palette.textSecondary)
-            Spacer(Modifier.height(6.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(7.dp)
-            ) {
-                listOf(
-                    SearchEngineTarget.AUTO_AI,
-                    SearchEngineTarget.GOOGLE,
-                    SearchEngineTarget.ARXIV,
-                    SearchEngineTarget.BING
-                ).forEach { eng ->
-                    PresetChip(
-                        label = eng.shortLabel,
-                        active = runtime.settings.defaultSearchEngine == eng
-                    ) {
-                        runtime.settings.updateDefaultSearchEngine(eng)
-                    }
+        Spacer(Modifier.height(12.dp))
+    }
+}
+
+@Composable
+private fun BrowsingSettings(
+    runtime: BrowserRuntimeHub,
+    onRequestSetDefaultBrowser: () -> Unit,
+    onOpenProxyHub: () -> Unit,
+    onOpenDiagnosticsLab: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val palette = BrowserTheme.colors
+    BrowserSurfaceCard(contentPadding = PaddingValues(13.dp)) {
+        Text("默认搜索引擎", fontSize = 12.sp, color = palette.textSecondary)
+        Spacer(Modifier.height(6.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(7.dp)
+        ) {
+            listOf(
+                SearchEngineTarget.AUTO_AI,
+                SearchEngineTarget.GOOGLE,
+                SearchEngineTarget.ARXIV,
+                SearchEngineTarget.BING
+            ).forEach { eng ->
+                PresetChip(
+                    label = eng.shortLabel,
+                    active = runtime.settings.defaultSearchEngine == eng
+                ) {
+                    runtime.settings.updateDefaultSearchEngine(eng)
                 }
             }
-
-            Spacer(Modifier.height(10.dp))
-            SettingToggleRow(
-                title = "保守广告净化与防网页强跳 App",
-                subtitle = "拦截已知广告脚本与未经点击授权的第三方 App 唤起",
-                checked = runtime.settings.adBlockEnabled,
-                onCheckedChange = { runtime.settings.updateAdBlockEnabled(it) }
-            )
-
-            Spacer(Modifier.height(12.dp))
-            val otaState = runtime.otaManager.uiState
-            val otaLabel = when (otaState) {
-                is BrowserOtaUiState.ReadyToInstall -> "🚀 安装 v${otaState.meta.versionName}"
-                is BrowserOtaUiState.Downloading -> "下载中 ${otaState.percent}%"
-                is BrowserOtaUiState.Checking -> "检查中…"
-                else -> "v${BuildConfig.VERSION_NAME} · 检查更新"
-            }
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                BrowserSecondaryButton(
-                    label = if (runtime.isDefaultBrowser) "✓ 已是默认浏览器" else "设为默认浏览器",
-                    icon = if (runtime.isDefaultBrowser) BrowserIcons.Check else BrowserIcons.Globe,
-                    contentColor = if (runtime.isDefaultBrowser) palette.success else palette.textPrimary,
-                    modifier = Modifier.weight(1f),
-                    onClick = {
-                        onDismiss()
-                        onRequestSetDefaultBrowser()
-                    }
-                )
-                BrowserSecondaryButton(
-                    label = otaLabel,
-                    icon = BrowserIcons.ArrowUpCircle,
-                    modifier = Modifier.weight(1f),
-                    onClick = { runtime.otaManager.triggerDownloadOrInstall() }
-                )
-            }
         }
 
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            TextButton(onClick = {
-                onDismiss()
-                onOpenProxyHub()
-            }) {
-                Text("管理代理节点池 (${runtime.proxyNodeCount}) ›", fontSize = 12.sp, color = palette.accent)
-            }
-            TextButton(onClick = {
-                onDismiss()
-                onOpenDiagnosticsLab()
-            }) {
-                Text("P1–P4 开发者诊断与 OTA 源 ›", fontSize = 12.sp, color = palette.textTertiary)
-            }
-        }
+        Spacer(Modifier.height(10.dp))
+        SettingToggleRow(
+            title = "保守广告净化与防网页强跳 App",
+            subtitle = "拦截已知广告脚本与未经点击授权的第三方 App 唤起",
+            checked = runtime.settings.adBlockEnabled,
+            onCheckedChange = { runtime.settings.updateAdBlockEnabled(it) }
+        )
+
         Spacer(Modifier.height(12.dp))
+        val otaState = runtime.otaManager.uiState
+        val otaLabel = when (otaState) {
+            is BrowserOtaUiState.ReadyToInstall -> "🚀 安装 v${otaState.meta.versionName}"
+            is BrowserOtaUiState.Downloading -> "下载中 ${otaState.percent}%"
+            is BrowserOtaUiState.Checking -> "检查中…"
+            else -> "v${BuildConfig.VERSION_NAME} · 检查更新"
+        }
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            BrowserSecondaryButton(
+                label = if (runtime.isDefaultBrowser) "✓ 已是默认浏览器" else "设为默认浏览器",
+                icon = if (runtime.isDefaultBrowser) BrowserIcons.Check else BrowserIcons.Globe,
+                contentColor = if (runtime.isDefaultBrowser) palette.success else palette.textPrimary,
+                modifier = Modifier.weight(1f),
+                onClick = {
+                    onDismiss()
+                    onRequestSetDefaultBrowser()
+                }
+            )
+            BrowserSecondaryButton(
+                label = otaLabel,
+                icon = BrowserIcons.ArrowUpCircle,
+                modifier = Modifier.weight(1f),
+                onClick = { runtime.otaManager.triggerDownloadOrInstall() }
+            )
+        }
+    }
+
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        TextButton(onClick = {
+            onDismiss()
+            onOpenProxyHub()
+        }) {
+            Text("代理节点 (${runtime.proxyNodeCount}) ›", fontSize = 12.sp, color = palette.accent)
+        }
+        TextButton(onClick = {
+            onDismiss()
+            onOpenDiagnosticsLab()
+        }) {
+            Text("诊断与更新源 ›", fontSize = 12.sp, color = palette.textTertiary)
+        }
+    }
+}
+
+@Composable
+internal fun SitePermissionCard(sites: SitePermissions, origin: String, incognito: Boolean) {
+    val palette = BrowserTheme.colors
+    BrowserSurfaceCard(modifier = Modifier.fillMaxWidth()) {
+        Text(origin, color = palette.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+        Text(
+            if (incognito) "仅本次无痕会话有效，关闭所有无痕页后重置" else "适用于此网站及页面内嵌内容",
+            fontSize = 12.sp, color = palette.textSecondary
+        )
+        Spacer(Modifier.height(8.dp))
+        SettingToggleRow(
+            "打开新窗口", "仅允许点按后在新标签页打开",
+            sites.allows(origin, SitePermission.NEW_WINDOW)
+        ) { sites.setAllowed(origin, SitePermission.NEW_WINDOW, it) }
+        SettingToggleRow(
+            "选择文件", "仅可读取你在系统选择器中选中的文件",
+            sites.allows(origin, SitePermission.FILE_PICKER)
+        ) { sites.setAllowed(origin, SitePermission.FILE_PICKER, it) }
+        if (origin in sites.origins) {
+            TextButton(onClick = { sites.reset(origin) }) { Text("恢复默认权限") }
+        }
     }
 }
 

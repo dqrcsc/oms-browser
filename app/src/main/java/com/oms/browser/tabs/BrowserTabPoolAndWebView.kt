@@ -34,6 +34,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import com.oms.browser.settings.SitePermission
 import com.oms.browser.system.WebFilePicker
 import com.oms.browser.BrowserRuntimeHub
 import com.oms.browser.ai.AiSearchRouter
@@ -405,6 +406,7 @@ class BrowserTabPool(
         runtime.persistTabsState()
         if (removed.isIncognito && tabs.none { it.isIncognito }) {
             // Last incognito tab gone: drop its cookies/storage instead of keeping them for next time.
+            runtime.settings.endPrivateSession()
             IncognitoWebProfile.endSession()
         } else if (!removed.isIncognito) {
             runCatching { CookieManager.getInstance().flush() }
@@ -737,8 +739,8 @@ class BrowserTabPool(
                     val preview = if (tab.isIncognito) {
                         PdfPreviewFile.Private.create(downloadResult.bytes)
                     } else {
-                        val file = File(runtime.downloadsDir, buildSafePdfFileName(downloadResult.finalUrl))
-                        file.writeBytes(downloadResult.bytes)
+                        val name = buildSafePdfFileName(downloadResult.finalUrl)
+                        val file = runtime.downloadFiles.savePreview(name, downloadResult.bytes)
                         PdfPreviewFile.Saved(file)
                     }
                     unadopted = preview
@@ -843,7 +845,7 @@ class BrowserTabPool(
     suspend fun savePrivatePdf(pdf: PdfTabState) {
         val preview = pdf.preview as? PdfPreviewFile.Private ?: return
         withContext(Dispatchers.IO) {
-            preview.saveCopy(File(runtime.downloadsDir, buildSafePdfFileName(pdf.sourceUrl)))
+            runtime.downloadFiles.save(buildSafePdfFileName(pdf.sourceUrl), preview::writeTo)
         }
     }
 
@@ -861,21 +863,51 @@ class BrowserTabPool(
         return "${sanitizedBase}_$shortHash.pdf"
     }
 
-    fun downloadUrlControlled(rawUrl: String) {
-        runtime.scope.launch(Dispatchers.IO) {
-            runCatching {
-                val res = runtime.proxyGateway.executeControlledDownload(rawUrl)
-                val fileName = Uri.parse(res.finalUrl).lastPathSegment?.takeIf { it.isNotBlank() }
-                    ?: "saved_${System.currentTimeMillis()}.bin"
-                val dest = java.io.File(runtime.downloadsDir, fileName)
-                dest.writeBytes(res.bytes)
-                withContext(Dispatchers.Main) {
-                    lastToastMessage = "已按站规则安全保存: ${dest.name} (${res.bytes.size / 1024} KB)"
+    class DownloadTask(val url: String) {
+        var received by mutableIntStateOf(0)
+        var expected by mutableStateOf(-1L)
+        var failed by mutableStateOf(false)
+    }
+
+    val downloadTasks = mutableStateListOf<DownloadTask>()
+
+    fun downloadUrlControlled(rawUrl: String, source: BrowserTabItem) {
+        if (!rawUrl.startsWith("https://", true) && !rawUrl.startsWith("http://", true)) {
+            lastToastMessage = "暂不支持保存此类链接"
+            return
+        }
+        val task = DownloadTask(rawUrl)
+        if (!source.isIncognito) downloadTasks.add(0, task)
+        startDownload(task)
+    }
+
+    fun retryDownload(task: DownloadTask) {
+        if (task.failed && task in downloadTasks) startDownload(task)
+    }
+
+    private fun startDownload(task: DownloadTask) {
+        task.received = 0
+        task.expected = -1L
+        task.failed = false
+        lastToastMessage = "正在下载"
+        runtime.scope.launch {
+            try {
+                val saved = withContext(Dispatchers.IO) {
+                    val result = runtime.proxyGateway.executeControlledDownload(task.url, onProgress = { size, total ->
+                        task.received = size
+                        task.expected = total
+                    })
+                    val name = Uri.parse(result.finalUrl).lastPathSegment.orEmpty()
+                    runtime.downloadFiles.save(name) { it.write(result.bytes) }
                 }
-            }.onFailure { err ->
-                withContext(Dispatchers.Main) {
-                    lastToastMessage = "受控保存已拦截或失败: ${err.message}"
-                }
+                downloadTasks.remove(task)
+                lastToastMessage = "已保存 ${saved.name}"
+            } catch (cancelled: CancellationException) {
+                downloadTasks.remove(task)
+                throw cancelled
+            } catch (_: Exception) {
+                task.failed = true
+                lastToastMessage = if (task in downloadTasks) "下载失败，可在下载管理中重试" else "下载失败，请在原网页重试"
             }
         }
     }
@@ -1663,10 +1695,15 @@ class BrowserTabPool(
                     isUserGesture: Boolean,
                     resultMsg: Message?
                 ): Boolean {
-                    if (!isUserGesture) return false
+                    if (!isUserGesture || view !== tab.webView || tab !== activeTab) return false
+                    val permissions = runtime.settings.sitePermissions(tab.isIncognito)
+                    if (!permissions.allows(view?.url ?: tab.url, SitePermission.NEW_WINDOW)) {
+                        lastToastMessage = "已阻止新窗口，可在网站权限中开启"
+                        return false
+                    }
+                    val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
                     val popupTab = openLinkFrom(tab, "", switchToTab = true) ?: return false
                     val childWv = ensureWebViewCreated(popupTab)
-                    val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
                     transport.webView = childWv
                     resultMsg.sendToTarget()
                     return true
@@ -1685,10 +1722,17 @@ class BrowserTabPool(
                         callback.onReceiveValue(null)
                         return true
                     }
+                    val permissions = runtime.settings.sitePermissions(tab.isIncognito)
+                    val page = webView?.url ?: tab.url
+                    if (!permissions.allows(page, SitePermission.FILE_PICKER)) {
+                        lastToastMessage = "已阻止文件选择，可在网站权限中开启"
+                        callback.onReceiveValue(null)
+                        return true
+                    }
                     val document = tab.documentId
                     pendingFileChooser = { code, data ->
                         val sameDocument = tab === activeTab && tab.webView === webView && tab.documentId == document
-                        callback.onReceiveValue(if (sameDocument) picker.selected(appContext, code, data) else null)
+                        callback.onReceiveValue(if (sameDocument && permissions.allows(page, SitePermission.FILE_PICKER)) picker.selected(appContext, code, data) else null)
                     }
                     try {
                         launch(picker.intent())
@@ -1752,7 +1796,7 @@ class BrowserTabPool(
                 ) {
                     openPdfInTab(tab, dlUrl)
                 } else {
-                    downloadUrlControlled(dlUrl)
+                    downloadUrlControlled(dlUrl, tab)
                 }
             }
         }

@@ -38,6 +38,43 @@ class SessionDownloadTest : ActivityInstrumentationTestCase2<MainActivity>(MainA
         override fun close() { listener.close(); worker.join(2000) }
     }
 
+    fun testFailedDownloadRetriesOnceWithoutReplacingAnExistingFile() {
+        val runtime = (activity.application as OmsBrowserApplication).runtime
+        val pool = runtime.tabPool
+        val attempts = java.util.concurrent.atomic.AtomicInteger()
+        val name = "retry-${java.util.UUID.randomUUID()}"
+        Site { _, _ ->
+            if (attempts.incrementAndGet() == 1) "HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            else "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nnew"
+        }.use { site -> runBlocking(Dispatchers.Main) {
+            runtime.awaitPersistedStateLoaded()
+            val tab = pool.openHumanTab("")
+            val url = "${site.origin}/$name.txt?ticket=temporary"
+            val original = runtime.downloadFiles.save("$name.txt") { it.write("old".toByteArray()) }
+            val copy = java.io.File(runtime.downloadsDir, "${name}_2.txt")
+            try {
+                pool.downloadUrlControlled(url, tab)
+                val task = pool.downloadTasks.first { it.url == url }
+                withTimeout(10_000) { while (!task.failed) delay(50) }
+                assertFalse(copy.exists())
+                pool.retryDownload(task)
+                pool.retryDownload(task)
+                withTimeout(10_000) { while (task in pool.downloadTasks && !task.failed) delay(50) }
+                assertFalse(task.failed)
+                assertEquals(2, attempts.get())
+                assertEquals(3, task.received)
+                assertEquals(3L, task.expected)
+                assertEquals("old", original.readText())
+                assertEquals("new", copy.readText())
+            } finally {
+                pool.closeTab(tab.tabId)
+                original.delete()
+                copy.delete()
+                runtime.downloadFiles.changed()
+            }
+        } }
+    }
+
     fun testPageApprovalAndSameOriginDownload() {
         val runtime = (activity.application as OmsBrowserApplication).runtime
         fun reply(status: String, body: String, headers: String = "") =

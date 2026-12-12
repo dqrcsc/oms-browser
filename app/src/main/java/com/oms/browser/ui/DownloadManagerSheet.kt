@@ -1,6 +1,7 @@
 package com.oms.browser.ui
 
 import android.content.Intent
+import android.net.Uri
 import android.webkit.MimeTypeMap
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -14,11 +15,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -40,7 +44,9 @@ import com.oms.browser.ui.theme.BrowserSecondaryButton
 import com.oms.browser.ui.theme.BrowserSurfaceCard
 import com.oms.browser.ui.theme.BrowserTheme
 import com.oms.browser.ui.theme.BrowserToastKind
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -54,14 +60,33 @@ fun DownloadManagerSheet(
     val ctx = LocalContext.current
     val palette = BrowserTheme.colors
     val scope = rememberCoroutineScope()
-    var refreshTick by remember { mutableIntStateOf(0) }
+    val pool = runtime.tabPool
+    val revision by runtime.downloadFiles.revision.collectAsState()
+    var pendingDelete by remember { mutableStateOf<File?>(null) }
     var pushingFileName by remember { mutableStateOf<String?>(null) }
-
-    val files = remember(refreshTick) {
-        runtime.downloadsDir.listFiles()
-            ?.filter { it.isFile }
-            ?.sortedByDescending { it.lastModified() }
-            .orEmpty()
+    val files by produceState<List<File>?>(null, revision) {
+        value = withContext(Dispatchers.IO) {
+            runtime.downloadsDir.listFiles().orEmpty().filter { it.isFile }.sortedByDescending { it.lastModified() }
+        }
+    }
+    pendingDelete?.let { file ->
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            title = { Text("删除下载文件？") },
+            text = { Text("将从本机删除「${file.name}」，此操作无法撤销。") },
+            dismissButton = { TextButton(onClick = { pendingDelete = null }) { Text("取消") } },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingDelete = null
+                    runtime.scope.launch {
+                        val deleted = withContext(Dispatchers.IO) { file.delete() }
+                        runtime.downloadFiles.changed()
+                        if (deleted) BrowserFeedbackController.show("已删除 ${file.name}", BrowserToastKind.INFO)
+                        else BrowserFeedbackController.show("删除失败：${file.name}", BrowserToastKind.WARNING)
+                    }
+                }) { Text("删除") }
+            }
+        )
     }
     val dateFormatter = remember { SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()) }
 
@@ -90,13 +115,13 @@ fun DownloadManagerSheet(
                 )
                 Column {
                     Text(
-                        text = "下载管理 (${files.size})",
+                        text = "下载管理 (${files.orEmpty().size})",
                         fontSize = 17.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = palette.textPrimary
                     )
                     Text(
-                        text = "按站代理受控下载 · 支持本地 PDF 阅读与推送 Mac Inbox",
+                        text = "保存在本机 · 支持分享和推送到 Mac",
                         fontSize = 11.5.sp,
                         color = palette.textSecondary
                     )
@@ -112,7 +137,34 @@ fun DownloadManagerSheet(
             )
         }
 
-        if (files.isEmpty()) {
+        pool.downloadTasks.forEach { task ->
+            BrowserSurfaceCard(modifier = Modifier.fillMaxWidth()) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(Modifier.weight(1f)) {
+                        val name = remember(task) { Uri.parse(task.url).lastPathSegment.orEmpty().ifBlank { "文件" } }
+                        Text(name, color = palette.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        val received = formatDownloadFileSize(task.received.toLong())
+                        val status = when {
+                            task.failed -> "下载失败"
+                            task.expected > 0 -> "下载中 $received / ${formatDownloadFileSize(task.expected)}"
+                            task.received > 0 -> "已下载 $received"
+                            else -> "正在连接…"
+                        }
+                        Text(status, fontSize = 12.sp, color = if (task.failed) palette.warning else palette.textSecondary)
+                    }
+                    if (task.failed) {
+                        TextButton(onClick = { pool.retryDownload(task) }) { Text("重试") }
+                        BrowserCircleIconButton(
+                            icon = BrowserIcons.Close,
+                            contentDescription = "移除失败记录",
+                            onClick = { pool.downloadTasks.remove(task) }
+                        )
+                    }
+                }
+            }
+        }
+
+        if (files?.isEmpty() == true && pool.downloadTasks.isEmpty()) {
             BrowserSurfaceCard(modifier = Modifier.fillMaxWidth()) {
                 Text(
                     text = "暂无已下载文件",
@@ -129,7 +181,7 @@ fun DownloadManagerSheet(
                 )
             }
         } else {
-            files.forEach { file ->
+            files.orEmpty().forEach { file ->
                 val isPdf = file.name.endsWith(".pdf", ignoreCase = true)
                 val isPushing = pushingFileName == file.name
                 val metaLine = "${formatDownloadFileSize(file.length())} · ${dateFormatter.format(Date(file.lastModified()))}"
@@ -166,14 +218,8 @@ fun DownloadManagerSheet(
                             size = 30.dp,
                             iconSize = 15.dp,
                             contentColor = palette.textTertiary,
-                            onClick = {
-                                if (file.delete()) {
-                                    refreshTick++
-                                    BrowserFeedbackController.show("已删除 ${file.name}", BrowserToastKind.INFO)
-                                } else {
-                                    BrowserFeedbackController.show("删除失败：${file.name}", BrowserToastKind.WARNING)
-                                }
-                            }
+                            enabled = !isPushing,
+                            onClick = { pendingDelete = file }
                         )
                     }
 
