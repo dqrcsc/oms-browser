@@ -443,25 +443,28 @@ class BrowserTabPool(
         }
     }
 
-    fun clearSiteDataForHost(host: String) {
-        val cleanHost = host.trim()
-            .lowercase()
-            .removePrefix("https://")
-            .removePrefix("http://")
-            .substringBefore('/')
-            .substringBefore(':')
-        if (cleanHost.isEmpty()) return
-
-        runCatching {
-            val ws = WebStorage.getInstance()
-            ws.deleteOrigin("https://$cleanHost")
-            ws.deleteOrigin("http://$cleanHost")
-            ws.deleteOrigin("https://$cleanHost/")
-            ws.deleteOrigin("http://$cleanHost/")
-        }
-        runCatching {
-            val cm = CookieManager.getInstance()
+    fun clearSiteDataForHost(tab: BrowserTabItem, host: String): Boolean {
+        val cleanHost = host.trim().lowercase()
+        if (tab !== activeTab || cleanHost.isEmpty() ||
+            !Uri.parse(tab.url).host.equals(cleanHost, ignoreCase = true)
+        ) return false
+        return runCatching {
+            val cm: CookieManager
+            val ws: WebStorage
+            if (tab.isIncognito) {
+                val view = tab.webView ?: return false
+                val profile = IncognitoWebProfile.currentProfile(view) ?: return false
+                cm = profile.cookieManager
+                ws = profile.webStorage
+            } else {
+                cm = CookieManager.getInstance()
+                ws = WebStorage.getInstance()
+            }
             val origins = listOf("https://$cleanHost", "http://$cleanHost")
+            for (origin in origins) {
+                ws.deleteOrigin(origin)
+                ws.deleteOrigin("$origin/")
+            }
             val rootDomain = cleanHost.removePrefix("www.")
             for (origin in origins) {
                 val raw = cm.getCookie(origin) ?: continue
@@ -477,13 +480,8 @@ class BrowserTabPool(
                 }
             }
             cm.flush()
-        }
-        tabs.forEach { t ->
-            val tabHost = runCatching { Uri.parse(t.url).host?.lowercase().orEmpty() }.getOrDefault("")
-            if (tabHost == cleanHost || tabHost.endsWith(".$cleanHost")) {
-                runCatching { t.webView?.clearCache(true) }
-            }
-        }
+            tab.webView?.clearCache(true)
+        }.isSuccess
     }
 
     fun openLocalPdfFile(file: File): BrowserTabItem? {
@@ -1689,7 +1687,7 @@ class BrowserTabPool(
                     }
                     val document = tab.documentId
                     pendingFileChooser = { code, data ->
-                        val sameDocument = tab in tabs && tab.webView === webView && tab.documentId == document
+                        val sameDocument = tab === activeTab && tab.webView === webView && tab.documentId == document
                         callback.onReceiveValue(if (sameDocument) picker.selected(appContext, code, data) else null)
                     }
                     try {
@@ -1697,6 +1695,9 @@ class BrowserTabPool(
                     } catch (_: android.content.ActivityNotFoundException) {
                         finishFileChooser(Activity.RESULT_CANCELED, null)
                         lastToastMessage = "系统文件选择器不可用"
+                    } catch (_: SecurityException) {
+                        finishFileChooser(Activity.RESULT_CANCELED, null)
+                        lastToastMessage = "系统限制了文件选择，请检查设备设置"
                     }
                     return true
                 }

@@ -38,6 +38,9 @@ internal object IncognitoWebProfile {
         }
     }
 
+    fun currentProfile(view: WebView) =
+        WebViewCompat.getProfile(view).takeIf { it.name == sessionName }
+
     fun endSession() {
         val name = sessionName ?: return
         sessionName = null

@@ -17,18 +17,28 @@ from pathlib import Path
 Device = runpy.run_path(str(Path(__file__).with_name("test-reading-restart.py")))["Device"]
 HTML = b"""<meta name="viewport" content="width=device-width"><title>Upload acceptance</title>
 <input id="note" aria-label="Note"><button onclick="note.value='kept draft'">Fill draft</button><p>
-<button onclick="pdf.click()">Choose PDF</button><input hidden type="file" id="pdf" accept="application/pdf" onchange="chosen.textContent=this.files[0]?.name || ''"><span id="chosen"></span>
+<button onclick="pdf.click()">Choose PDF</button><input hidden type="file" id="pdf" accept="application/pdf">
 <button onclick="photos.click()">Choose photos</button><input hidden type="file" id="photos" accept="image/*" multiple>
 <button onclick="extra.click()">Optional attachment</button><input hidden type="file" id="extra">
 <button onclick="submitFiles()">Send form</button>
 <script>
+const events = [];
+for (const input of [pdf, photos, extra]) {
+ for (const event of ['click', 'change', 'cancel']) {
+   input.addEventListener(event, () => {
+     const entry = [input.id, event, Math.round(performance.now()), input.files.length];
+     events.push(entry);
+     navigator.sendBeacon('/event', JSON.stringify(entry));
+   });
+ }
+}
 async function submitFiles() {
  const files=[...pdf.files,...photos.files,...extra.files], out=[];
  for (const file of files) {
    const bytes=new Uint8Array(await file.arrayBuffer());
    out.push([file.name,btoa(String.fromCharCode(...bytes))]);
  }
- await fetch('/result',{method:'POST',body:JSON.stringify({note:note.value,files:out})});
+ await fetch('/result',{method:'POST',body:JSON.stringify({note:note.value,files:out,events})});
 }
 </script>"""
 
@@ -43,6 +53,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         result = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/event":
+            print("WebView", result, flush=True)
+            self.send_response(204)
+            self.end_headers()
+            return
         result["files"] = [(name, hashlib.sha256(base64.b64decode(data, validate=True)).hexdigest())
                            for name, data in result["files"]]
         self.server.results.put(result)
@@ -110,19 +125,32 @@ def locate_file(device, filename):
 def check(device, origin, names, expected, results):
     device.launch("-a", "android.intent.action.VIEW", "-d", origin)
     device.tap("Fill draft")
+    photos = find(device, "Choose photos")
     device.tap("Choose PDF")
     pdf = locate_file(device, names[0])
     # Other files must be absent or disabled for the PDF-only field.
     nodes = list(device.screen().iter("node"))
     assert not any(n.get("text") in names[1:] and n.get("enabled") == "true" for n in nodes)
     touch(device, pdf)
-    device.wait(lambda labels: names[0] in labels and "Choose photos" in labels)
-    device.tap("Choose photos")
+    # Start the next selection as soon as the browser regains focus, without
+    # waiting for a DOM change or an accessibility dump of the form.
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        focus = device.shell("dumpsys window | grep mCurrentFocus")
+        if re.search(r"mCurrentFocus=.*com\.oms\.browser/(?:com\.oms\.browser)?\.MainActivity", focus):
+            break
+        time.sleep(0.04)
+    else:
+        raise AssertionError("Browser did not regain focus after picking PDF")
+    # Inject one tap through Android's input dispatcher, as for the other web buttons.
+    x1, y1, x2, y2 = map(int, re.findall(r'\d+', photos.get("bounds")))
+    device.shell("input", "tap", str((x1 + x2) // 2), str((y1 + y2) // 2))
     touch(device, locate_file(device, names[1]), hold=True)
     touch(device, find(device, names[2], document=True))
     touch(device, find(device, "Open", "OPEN", "Select", "SELECT", "打开", "选择"))
     device.tap("Send form")
     result = results.get(timeout=15)
+    print("WebView events (field, event, ms, count)", result["events"], flush=True)
     assert result["note"] == "kept draft" and len(result["files"]) == 3 and dict(result["files"]) == expected, result
     print("PASS PDF and two photos received with their original names and exact SHA-256 hashes", flush=True)
     device.tap("Optional attachment")

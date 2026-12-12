@@ -16,6 +16,48 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = android.app.Application::class)
 class WebFilePickerTest {
+    private val openPdf = object : FileChooserParams() {
+        override fun getMode() = MODE_OPEN
+        override fun getAcceptTypes() = arrayOf("application/pdf")
+        override fun isCaptureEnabled() = false
+        override fun getTitle(): CharSequence? = null
+        override fun getFilenameHint(): String? = null
+        override fun createIntent() = Intent(Intent.ACTION_OPEN_DOCUMENT)
+    }
+
+    @Test
+    @Config(application = OmsBrowserApplication::class)
+    fun blockedOrOverlappingChooserDoesNotLoseTheNextRequest() {
+        val app = RuntimeEnvironment.getApplication() as OmsBrowserApplication
+        val pool = app.runtime.tabPool
+        val tab = pool.openHumanTab("")
+        val view = pool.ensureWebViewCreated(tab)
+        val client = requireNotNull(view.webChromeClient)
+        val finished = mutableListOf<String>()
+        fun choose(id: String) {
+            assertTrue(client.onShowFileChooser(view, { uris ->
+                assertNull(uris)
+                finished.add(id)
+            }, openPdf))
+        }
+        pool.onRequestOpenFileChooser = { throw SecurityException("Documents disabled") }
+        choose("blocked")
+        assertEquals(listOf("blocked"), finished)
+
+        var launches = 0
+        pool.onRequestOpenFileChooser = { launches++ }
+        choose("first")
+        choose("overlap")
+        assertEquals(listOf("blocked", "overlap"), finished)
+        assertEquals(1, launches)
+        pool.finishFileChooser(Activity.RESULT_CANCELED, null)
+        choose("second")
+        pool.finishFileChooser(Activity.RESULT_CANCELED, null)
+        pool.finishFileChooser(Activity.RESULT_CANCELED, null)
+        assertEquals(2, launches)
+        assertEquals(listOf("blocked", "overlap", "first", "second"), finished)
+    }
+
     @Test fun mapsWebAcceptAndSelectionModeToSystemDocuments() {
         val pdf = requireNotNull(WebFilePicker.from(FileChooserParams.MODE_OPEN, arrayOf(".pdf")))
         assertEquals("application/pdf", pdf.intent().type)

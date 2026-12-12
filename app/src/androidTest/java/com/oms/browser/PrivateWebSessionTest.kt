@@ -65,6 +65,19 @@ class PrivateWebSessionTest : ActivityInstrumentationTestCase2<MainActivity>(Mai
                     script(privateView, "document.cookie='$account=B; path=/'")
                     assertEquals("\"$account=B\"", account(privateView))
                     assertEquals("\"$account=A\"", account(ordinary))
+                    assertFalse(pool.clearSiteDataForHost(normal, "127.0.0.1"))
+                    assertFalse(pool.clearSiteDataForHost(first, "other.example"))
+                    assertTrue(pool.clearSiteDataForHost(first, "127.0.0.1"))
+                    withTimeout(5000) { while (account(privateView) != "\"\"") delay(50) }
+                    assertEquals("\"$account=A\"", account(ordinary))
+                    assertEquals("\"A\"", script(ordinary, "localStorage.getItem('$account')"))
+                    script(privateView, "localStorage.setItem('$account','B'); document.cookie='$account=B; path=/'")
+                    pool.activeTabId = normal.tabId
+                    assertTrue(pool.clearSiteDataForHost(normal, "127.0.0.1"))
+                    withTimeout(5000) { while (account(ordinary) != "\"\"") delay(50) }
+                    assertEquals("\"$account=B\"", account(privateView))
+                    script(ordinary, "localStorage.setItem('$account','A'); document.cookie='$account=A; path=/'")
+                    pool.activeTabId = first.tabId
                     val second = requireNotNull(pool.openLinkFrom(first, origin, true)).also(tabs::add)
                     assertTrue(second.isIncognito)
                     assertEquals("\"$account=B\"", account(ready(second)))

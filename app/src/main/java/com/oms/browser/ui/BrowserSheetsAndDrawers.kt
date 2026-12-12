@@ -313,8 +313,11 @@ fun ProxyAndSiteShieldSheet(
                             contentColor = palette.warning,
                             modifier = Modifier.fillMaxWidth(),
                             onClick = {
-                                runtime.tabPool.clearSiteDataForHost(host)
-                                BrowserFeedbackController.show("已清除 $host 的 Cookie 与站点缓存", BrowserToastKind.SUCCESS)
+                                if (tab != null && runtime.tabPool.clearSiteDataForHost(tab, host)) {
+                                    BrowserFeedbackController.show("已清除 $host 的 Cookie 与站点缓存", BrowserToastKind.SUCCESS)
+                                } else {
+                                    BrowserFeedbackController.show("未能清除本站数据，请重新打开当前站点后重试", BrowserToastKind.WARNING)
+                                }
                                 onDismiss()
                             }
                         )
