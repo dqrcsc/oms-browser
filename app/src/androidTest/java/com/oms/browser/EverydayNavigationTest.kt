@@ -256,6 +256,45 @@ class EverydayNavigationTest : ActivityInstrumentationTestCase2<MainActivity>(Ma
         }
     }
 
+    fun testPrivateStartPageAndLongPressStayPrivate() {
+        val hub = runtime
+        val pool = hub.tabPool
+        until("Session ready") { main { hub.isPersistedStateLoaded } }
+        val original = main { pool.activeTabId }
+        val visit = HistoryEntry("https://ordinary.example/", "Ordinary visit")
+        // Use a blank tab to check the home UI even on providers without multi-profile support.
+        val privateTab = BrowserTabItem("private-home", TabPlane.HUMAN, "", isIncognito = true)
+        val before = main { pool.tabs.toList() }
+        try {
+            main {
+                hub.history.add(0, visit)
+                pool.tabs.add(privateTab)
+                pool.activeTabId = privateTab.tabId
+            }
+            until("Private start page") { label("无痕浏览") != null }
+            assertNull(label("最近访问"))
+            assertNull(label("Ordinary visit"))
+            val count = main { pool.humanTabs.size.toString() }
+            until("Long press tab count") {
+                var node = label(count)
+                while (node != null && !node.isLongClickable) node = node.parent
+                node?.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK) == true
+            }
+            instrumentation.waitForIdleSync()
+            assertTrue(main { pool.activeTab?.isIncognito == true })
+            assertTrue(main { pool.tabs.filter { it !in before }.all { it.isIncognito } })
+            if (com.oms.browser.tabs.IncognitoWebProfile.isolationAvailable) {
+                until("New private tab") { main { pool.activeTab !== privateTab && pool.activeTab?.isIncognito == true } }
+            }
+        } finally {
+            main {
+                pool.tabs.filter { it !in before }.forEach { pool.closeTab(it.tabId) }
+                hub.history.remove(visit)
+                pool.activeTabId = original
+            }
+        }
+    }
+
     fun testGridSearchAndCancelCloseGroup() {
         val pool = runtime.tabPool
         until("Session ready") { main { runtime.isPersistedStateLoaded } }

@@ -1352,8 +1352,12 @@ fun OmsBrowserScreen(
                         },
                         onOpenTabs = { showTabsSheet = true },
                         onLongPressTabsNewTab = {
-                            pool.openHumanTab("", switchToTab = true)
-                            BrowserFeedbackController.show("已新建标签页")
+                            if (activeTab?.isIncognito == true) {
+                                if (pool.openPrivateTab("") != null) BrowserFeedbackController.show("已新建无痕标签页")
+                            } else {
+                                pool.openHumanTab("")
+                                BrowserFeedbackController.show("已新建标签页")
+                            }
                         },
                         onOpenQuickMenu = { showQuickMenuSheet = true }
                     )
@@ -1726,6 +1730,7 @@ private fun StartHomeScreen(
     val palette = BrowserTheme.colors
     val proxyVer = runtime.proxyStateVersion
     val nodeCount = remember(proxyVer) { runtime.proxyNodeCount }
+    val privateMode = runtime.tabPool.activeTab?.isIncognito == true
     val proxyDesc = remember(proxyVer) { runtime.router.describeSelection() }
     val otaState = runtime.otaManager.uiState
 
@@ -1764,14 +1769,14 @@ private fun StartHomeScreen(
                 }
                 Column {
                     Text(
-                        "青简浏览器",
+                        if (privateMode) "无痕浏览" else "青简浏览器",
                         fontSize = 21.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = palette.textPrimary,
                         letterSpacing = (-0.3).sp
                     )
                     Text(
-                        "素笺静读 · 按站分流 · 语音直搜",
+                        if (privateMode) "关闭所有无痕页后结束会话" else "素笺静读 · 按站分流 · 语音直搜",
                         fontSize = 11.5.sp,
                         color = palette.textTertiary
                     )
@@ -2266,7 +2271,7 @@ private fun StartHomeScreen(
         }
 
         // Recent History Chips (Clean editorial list when history exists)
-        if (runtime.history.isNotEmpty()) {
+        if (!privateMode && runtime.history.isNotEmpty()) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("最近访问", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.textSecondary)
                 runtime.history.take(4).forEach { item ->
