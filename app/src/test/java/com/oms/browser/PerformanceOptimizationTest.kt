@@ -1,10 +1,12 @@
 package com.oms.browser
 
+import android.app.Activity
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.os.Looper
 import android.webkit.WebView
+import com.oms.browser.ota.BrowserOtaUiState
 import com.oms.browser.page.LReadSnapshot
 import com.oms.browser.page.PageBlock
 import com.oms.browser.protocol.BrowserAgentEngine
@@ -26,6 +28,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows
@@ -35,6 +38,9 @@ import org.robolectric.annotation.Implements
 import org.robolectric.shadow.api.Shadow
 import org.robolectric.shadows.ShadowWebView
 import java.io.File
+import java.security.Security
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /** Regression tests for the 1.2.0 startup, persistence, and PDF memory optimizations. */
 @RunWith(RobolectricTestRunner::class)
@@ -52,6 +58,63 @@ class PerformanceOptimizationTest {
         @Suppress("UNUSED_PARAMETER")
         protected fun onDraw(canvas: Canvas) {
             draws++
+        }
+    }
+
+    @Implements(WebView::class)
+    class ProviderLoaderShadow : ShadowWebView() {
+        companion object {
+            val backgroundLookup = CountDownLatch(1)
+
+            @JvmStatic
+            @Implementation
+            fun getWebViewClassLoader(): ClassLoader {
+                if (Thread.currentThread() !== Looper.getMainLooper().thread) backgroundLookup.countDown()
+                return WebView::class.java.classLoader!!
+            }
+        }
+    }
+
+    @Test
+    fun restoredWindowCancelsOnlyTheEmptyDrawAndInstallsContentOnce() {
+        val controller = Robolectric.buildActivity(Activity::class.java).setup()
+        try {
+            val decor = controller.get().window.decorView
+            var installed = 0
+            decor.installAfterFirstTraversal { installed++ }
+            assertTrue(decor.viewTreeObserver.dispatchOnPreDraw())
+            assertEquals(0, installed)
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(1, installed)
+            assertFalse(decor.viewTreeObserver.dispatchOnPreDraw())
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(1, installed)
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    @Config(shadows = [ProviderLoaderShadow::class])
+    fun applicationLoadsWebViewProviderOffMainBeforeOpeningAnActivity() {
+        RuntimeEnvironment.getApplication()
+        assertTrue(ProviderLoaderShadow.backgroundLookup.await(3, TimeUnit.SECONDS))
+    }
+
+    @Test
+    fun readingStartupDoesNotInitializeTlsForUpdatesOrSubscriptionDownloads() {
+        val app = RuntimeEnvironment.getApplication() as OmsBrowserApplication
+        // Building an OkHttp TLS client consults the platform default trust manager.
+        // Make an eager lookup observable without relying on a timing threshold.
+        val key = "ssl.TrustManagerFactory.algorithm"
+        val original = Security.getProperty(key)
+        try {
+            Security.setProperty(key, "unavailable-during-reading-startup")
+            val runtime = BrowserRuntimeHub(app)
+            runtime.otaManager.onActivityResumed()
+            assertEquals(BrowserOtaUiState.Idle, runtime.otaManager.uiState)
+        } finally {
+            Security.setProperty(key, original)
         }
     }
 

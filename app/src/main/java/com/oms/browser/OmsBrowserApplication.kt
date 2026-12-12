@@ -100,6 +100,15 @@ class OmsBrowserApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        // Load the provider alongside runtime construction. Proxy setup and WebView navigation
+        // still run through the normal main-thread gate.
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                WebView.getWebViewClassLoader()
+            } catch (e: RuntimeException) {
+                android.util.Log.w("OmsBrowser", "Could not preload the WebView provider", e)
+            }
+        }
         runtime = BrowserRuntimeHub(this)
         runtime.initializeAsync()
     }
@@ -275,11 +284,13 @@ class BrowserRuntimeHub(private val appContext: Context) {
         loadQuickSitesFromPrefs()
     }
 
-    private val directSubscriptionClient = OkHttpClient.Builder()
-        .proxy(Proxy.NO_PROXY)
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS)
-        .build()
+    private val directSubscriptionClient by lazy {
+        OkHttpClient.Builder()
+            .proxy(Proxy.NO_PROXY)
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .build()
+    }
 
     fun initializeAsync() {
         // Keep only tiny SharedPreferences rule reads on the main thread so the proxy gate knows
@@ -565,13 +576,17 @@ class BrowserRuntimeHub(private val appContext: Context) {
         return outFile
     }
 
+    // Preserve the order of UI edits when writing bookmarks to SQLite.
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val bookmarkWrites = Dispatchers.IO.limitedParallelism(1)
+
     fun addBookmark(url: String, title: String) {
         val clean = url.trim()
         if (clean.isEmpty()) return
         val entry = BookmarkEntry(clean, title.ifBlank { clean })
         bookmarks.removeAll { it.url == clean }
         bookmarks.add(0, entry)
-        scope.launch(Dispatchers.IO) {
+        scope.launch(bookmarkWrites) {
             runCatching { db.upsertBookmark(entry.url, entry.title, addedAtMs = entry.addedAtMs) }
         }
     }
@@ -586,7 +601,7 @@ class BrowserRuntimeHub(private val appContext: Context) {
         } else {
             BookmarkEntry(cleanUrl, cleanTitle).also { bookmarks.add(0, it) }
         }
-        scope.launch(Dispatchers.IO) {
+        scope.launch(bookmarkWrites) {
             runCatching { db.upsertBookmark(updated.url, updated.title, addedAtMs = updated.addedAtMs) }
         }
     }
@@ -595,7 +610,7 @@ class BrowserRuntimeHub(private val appContext: Context) {
         val clean = url.trim()
         if (clean.isEmpty()) return
         bookmarks.removeAll { it.url == clean }
-        scope.launch(Dispatchers.IO) {
+        scope.launch(bookmarkWrites) {
             runCatching { db.deleteBookmark(clean) }
         }
     }
