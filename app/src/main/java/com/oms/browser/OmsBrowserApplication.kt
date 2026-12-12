@@ -887,6 +887,12 @@ class BrowserRuntimeHub(private val appContext: Context) {
 
     /** Writes the latest tab snapshot synchronously (for simulated process death and tests). */
     fun persistTabsStateNow() {
+        // The process-death drill can run before async startup has finished.
+        if (loadingTabSession) {
+            restoreTabsStateFromCandidates(DurableProtocolStoreIo.readPrimaryThenBackup(File(stateDir, "tabs_state.json")))
+            loadingTabSession = false
+            deferredTabWrite = false
+        }
         val snapshot = captureTabsStateJson(captureNavigation = true) ?: return
         tabsPersistJob?.cancel()
         tabsPersistJob = null
@@ -930,15 +936,11 @@ class BrowserRuntimeHub(private val appContext: Context) {
                 val active = tabPool.tabs.firstOrNull { it.tabId == savedActive }
                     ?: tabPool.humanTabs.lastOrNull()
                     ?: tabPool.tabs.lastOrNull()
-                if (tabPool.activeTab == null && active != null) {
+                if (tabPool.activeTabId == null && active != null) {
                     tabPool.activeTabId = active.tabId
                     tabPool.resumeRestoredTab(active)
                 }
             }
-        }
-        // Reconcile any unfinished tasks in localCoordinator after cold restart!
-        localCoordinator.allTasksSnapshot().forEach { task ->
-            localCoordinator.recoverTaskAfterRestart(task.taskId)
         }
     }
 
@@ -1051,8 +1053,13 @@ class BrowserRuntimeHub(private val appContext: Context) {
             ambientVault.applyLoadedFromDb(loaded.ambientItems, loaded.ambientDismissed)
 
             // A cold VIEW intent may already have opened a tab during the disk read.
-            restoreTabsStateFromCandidates(loaded.tabStateCandidates)
-            loadingTabSession = false
+            if (loadingTabSession) {
+                restoreTabsStateFromCandidates(loaded.tabStateCandidates)
+                loadingTabSession = false
+            }
+            localCoordinator.allTasksSnapshot().forEach { task ->
+                localCoordinator.recoverTaskAfterRestart(task.taskId)
+            }
             if (deferredTabWrite) {
                 deferredTabWrite = false
                 flushTabsStateAsync()
