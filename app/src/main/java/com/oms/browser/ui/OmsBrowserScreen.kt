@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -105,11 +106,14 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.oms.browser.BrowserRuntimeHub
 import com.oms.browser.ai.AiSearchRouter
+import com.oms.browser.ai.AiEndpointConfig
+import com.oms.browser.ai.SelectionAction
 import com.oms.browser.ai.SearchEngineTarget
 import com.oms.browser.ipc.MacChromeHandoffManager
 import com.oms.browser.ipc.MacHandoffStatus
 import com.oms.browser.ota.BrowserOtaUiState
 import com.oms.browser.page.LReadSnapshot
+import com.oms.browser.page.BrowserDocumentScripts
 import com.oms.browser.page.TextQuoteLocator
 import com.oms.browser.pdf.PdfDocumentEngine
 import com.oms.browser.protocol.CapabilityLevel
@@ -288,6 +292,7 @@ fun OmsBrowserScreen(
             activeTab != null && (activeTab.pdfState != null || activeTab.isPdfLoading) -> {
                 pool.exitPdfInTab(activeTab)
             }
+            activeTab != null && activeTab.selectedText.isNotBlank() -> activeTab.dismissSelection()
             activeTab != null && pool.goBackOrHome(activeTab) -> Unit
             else -> onExitToCallerApp()
         }
@@ -1316,33 +1321,18 @@ fun OmsBrowserScreen(
                     }
                 }
 
-                // Selection-Triggered AI Floating Bar vs Sleek Bottom Capsule Dock
-                if (activeTab != null && activeTab.selectedText.isNotBlank() && !activeTab.readerModeActive) {
-                    SelectionFloatingActionBar(
-                        selectedLength = activeTab.selectedText.length,
-                        onAskQingJian = {
-                            companionInitialQuestion = null
-                            companionAutoStart = false
-                            showCompanionSheet = true
-                        },
-                        onSaveVault = {
-                            runtime.saveNoteToVault(
-                                title = activeTab.title,
-                                url = activeTab.url,
-                                markdown = "> ${activeTab.selectedText}\n\n来源：${activeTab.url}",
-                                handoffToQingJianApp = false
-                            )
-                            BrowserFeedbackController.show("已将选段归档至知识库", BrowserToastKind.SUCCESS)
-                            activeTab.selectedText = ""
-                        },
-                        onCopy = {
-                            val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                            cm?.setPrimaryClip(ClipData.newPlainText("quote", activeTab.selectedText))
-                            BrowserFeedbackController.show("已复制选中文本", BrowserToastKind.SUCCESS)
-                            activeTab.selectedText = ""
-                        },
-                        onDismiss = { activeTab.selectedText = "" }
-                    )
+                if (activeTab != null && activeTab.plane == TabPlane.HUMAN && activeTab.selectedText.isNotBlank() &&
+                    !activeTab.readerModeActive && activeTab.pdfState == null && !activeTab.isPdfLoading
+                ) {
+                    key(activeTab, activeTab.documentId, activeTab.url, activeTab.selectedText) {
+                        SelectionFloatingActionBar(runtime, activeTab, settingsSection != null,
+                            onConfigure = { settingsSection = SettingsSection.AI },
+                            onAskQingJian = {
+                                companionInitialQuestion = null
+                                companionAutoStart = false
+                                showCompanionSheet = true
+                            })
+                    }
                 } else if (activeTab != null && activeTab.dockCollapsed && !showFindBar &&
                     activeTab.url.isNotBlank() && activeTab.loadError == null && !activeTab.isLoading &&
                     activeTab.pdfState == null && activeTab.stoppedLoad == null
@@ -2879,34 +2869,141 @@ private fun FocusedOmnibarOverlay(
     }
 }
 
+private fun BrowserTabItem.dismissSelection() {
+    selectedText = ""
+    webView?.evaluateJavascript("window.getSelection()?.removeAllRanges()", null)
+    showDock()
+}
+
 @Composable
 private fun SelectionFloatingActionBar(
-    selectedLength: Int,
-    onAskQingJian: () -> Unit,
-    onSaveVault: () -> Unit,
-    onCopy: () -> Unit,
-    onDismiss: () -> Unit
+    runtime: BrowserRuntimeHub,
+    tab: BrowserTabItem,
+    settingsOpen: Boolean,
+    onConfigure: () -> Unit,
+    onAskQingJian: () -> Unit
 ) {
     val palette = BrowserTheme.colors
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(palette.barSurface)
-            .border(0.6.dp, palette.accent.copy(alpha = 0.5f))
-            .padding(horizontal = 12.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
-    ) {
-        BrowserPrimaryButton(
-            label = "问青简 ($selectedLength 字)",
-            icon = BrowserIcons.Sparkles,
-            height = 36.dp,
-            onClick = onAskQingJian
-        )
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-            BrowserSecondaryButton(label = "存知识库", height = 34.dp, onClick = onSaveVault)
-            BrowserCircleIconButton(icon = BrowserIcons.Copy, contentDescription = "复制", size = 34.dp, iconSize = 16.dp, containerColor = palette.subtleSurface, onClick = onCopy)
-            BrowserCircleIconButton(icon = BrowserIcons.Close, contentDescription = "关闭", size = 34.dp, iconSize = 16.dp, onClick = onDismiss)
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val text = tab.selectedText
+    val document = tab.documentId
+    val url = tab.url
+    val pool = runtime.tabPool
+    var config by remember { mutableStateOf<AiEndpointConfig?>(null) }
+    var request by remember { mutableStateOf<CancellationSignal?>(null) }
+    var action by remember { mutableStateOf<SelectionAction?>(null) }
+    var result by remember { mutableStateOf("") }
+    var failed by remember { mutableStateOf(false) }
+    var more by remember { mutableStateOf(false) }
+    LaunchedEffect(settingsOpen) {
+        if (!tab.isIncognito && !settingsOpen) {
+            config = withContext(Dispatchers.IO) { runtime.aiClient.loadConfig() }
+        }
+    }
+    DisposableEffect(Unit) { onDispose { request?.cancel() } }
+    fun stillSelected() = pool.activeTab === tab && !tab.isIncognito && tab.documentId == document &&
+        tab.url == url && tab.selectedText == text && !tab.readerModeActive
+    fun runAction(next: SelectionAction) {
+        val cfg = config ?: return
+        if (!cfg.isLiveModelConfigured) return onConfigure()
+        if (request != null || !stillSelected()) return
+        val signal = CancellationSignal()
+        request = signal
+        action = next
+        result = ""
+        failed = false
+        more = false
+        scope.launch {
+            try {
+                val current = pool.evaluateJs(tab, BrowserDocumentScripts.selectionTextScript)
+                if (!stillSelected() || signal.isCanceled) return@launch
+                if (current != text) {
+                    tab.selectedText = ""
+                    BrowserFeedbackController.show("选段已变化，请重新选择", BrowserToastKind.INFO)
+                    return@launch
+                }
+                val answer = withContext(Dispatchers.IO) {
+                    runtime.aiClient.processSelectionBlocking(next, text, cfg, signal)
+                }
+                if (!signal.isCanceled && stillSelected()) result = answer
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                if (!signal.isCanceled && stillSelected()) failed = true
+            } finally {
+                if (request === signal) request = null
+            }
+        }
+    }
+    fun copy(value: String) {
+        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("quote", value))
+        BrowserFeedbackController.show("已复制", BrowserToastKind.SUCCESS)
+    }
+    Column(Modifier.fillMaxWidth().background(palette.barSurface).padding(horizontal = 12.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            val destination = config?.takeIf { it.isLiveModelConfigured }?.let { Uri.parse(it.effectiveBaseUrl).host }
+            val hint = when {
+                tab.isIncognito -> "无痕选段"
+                config == null -> "已选中"
+                destination == null -> "点下方操作配置模型"
+                else -> "仅发送${if (text.length >= 2000) "前 2000 字" else "选段"}至 $destination"
+            }
+            Column(Modifier.weight(1f).padding(top = 6.dp)) {
+                Text(text, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, color = palette.textPrimary)
+                Text(hint, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, color = palette.textSecondary)
+            }
+            BrowserCircleIconButton(icon = BrowserIcons.Copy, contentDescription = "复制选段",
+                size = 40.dp, iconSize = 16.dp, onClick = { copy(text); tab.dismissSelection() })
+            BrowserCircleIconButton(icon = BrowserIcons.Close, contentDescription = "关闭选段",
+                size = 40.dp, iconSize = 16.dp, onClick = { tab.dismissSelection() })
+        }
+        if (tab.isIncognito) return@Column
+        if (result.isNotBlank()) {
+            key(result) {
+                Text(result, Modifier.heightIn(max = (LocalConfiguration.current.screenHeightDp / 4).dp)
+                    .verticalScroll(rememberScrollState()).padding(vertical = 6.dp),
+                    color = palette.textPrimary, fontSize = 15.sp, lineHeight = 23.sp)
+            }
+        }
+        if (request != null || failed) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(if (failed) "${action?.label}失败，请检查网络或模型配置" else "正在${action?.label}…",
+                    Modifier.weight(1f), color = palette.textPrimary, fontSize = 14.sp)
+                if (failed) {
+                    TextButton(onClick = { action?.let(::runAction) }) { Text("重试") }
+                    TextButton(onClick = onConfigure) { Text("设置") }
+                } else {
+                    TextButton(onClick = { request?.cancel(); request = null }) { Text("取消") }
+                }
+            }
+        }
+        if (request == null) {
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                verticalAlignment = Alignment.CenterVertically) {
+                SelectionAction.entries.forEach { item ->
+                    TextButton(enabled = config != null, onClick = { runAction(item) }) {
+                        Text(item.label, color = if (action == item && result.isNotBlank()) palette.accent else palette.textPrimary)
+                    }
+                }
+                if (result.isNotBlank()) {
+                    TextButton(onClick = { copy(result) }) { Text("复制结果") }
+                }
+                TextButton(onClick = { more = !more }) { Text(if (more) "收起" else "更多") }
+            }
+            if (more) {
+                Row {
+                    TextButton(onClick = onAskQingJian) { Text("问青简") }
+                    TextButton(onClick = {
+                        runtime.saveNoteToVault(title = tab.title, url = url, markdown = "> $text\n\n来源：$url",
+                            handoffToQingJianApp = false)
+                        BrowserFeedbackController.show("已将选段归档至知识库", BrowserToastKind.SUCCESS)
+                        tab.dismissSelection()
+                    }) { Text("存知识库") }
+                    TextButton(onClick = onConfigure) { Text("配置模型") }
+                }
+            }
         }
     }
 }

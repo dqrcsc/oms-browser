@@ -861,6 +861,7 @@ class BrowserTabPool(
         preserveRestoreScroll: Boolean
     ) {
         tab.longPressTarget = null
+        tab.selectedText = ""
         tab.url = url
         tab.awaitingRestore = false
         if (!preserveRestoreScroll) {
@@ -1665,7 +1666,9 @@ class BrowserTabPool(
             cm.setAcceptThirdPartyCookies(this, !tab.isIncognito)
 
             // Install modern AndroidX DocumentStartJavaScript + WebMessageListener (replaces @JavascriptInterface!)
-            if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+            val hasBridge = WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
+            val hasDocumentStart = WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
+            if (hasBridge) {
                 WebViewCompat.addWebMessageListener(
                     this,
                     "omsBridge",
@@ -1719,7 +1722,7 @@ class BrowserTabPool(
                     }
                 }
             }
-            if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            if (hasDocumentStart) {
                 WebViewCompat.addDocumentStartJavaScript(
                     this,
                     BrowserDocumentScripts.buildDocumentStartBootstrapScript(
@@ -1872,6 +1875,9 @@ class BrowserTabPool(
                             // Clear search result digest pill when user clicks through into an article/paper detail page
                             tab.aiSearchSummaryBadge = null
                         }
+                    }
+                    if (hasBridge && !hasDocumentStart && tab.plane == TabPlane.HUMAN) {
+                        view?.evaluateJavascript(BrowserDocumentScripts.buildSelectionWatcherScript(), null)
                     }
                     val pageTitle = view?.title?.trim().orEmpty()
                     if (pageTitle.isNotBlank()) tab.title = pageTitle

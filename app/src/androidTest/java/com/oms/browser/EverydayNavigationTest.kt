@@ -98,6 +98,8 @@ class EverydayNavigationTest : ActivityInstrumentationTestCase2<MainActivity>(Ma
     private class Pages : java.io.Closeable {
         private val server = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
         val origin = "http://127.0.0.1:${server.localPort}"
+        val selectionRequests = java.util.concurrent.CopyOnWriteArrayList<String>()
+        @Volatile var selectionResult = "fixture"
         @Volatile var started = CountDownLatch(1)
         @Volatile var release = CountDownLatch(1)
         @Volatile var answered = CountDownLatch(1)
@@ -118,7 +120,16 @@ class EverydayNavigationTest : ActivityInstrumentationTestCase2<MainActivity>(Ma
                 if (header.isNullOrEmpty()) break
                 if (header.startsWith("Content-Length:", ignoreCase = true)) length = header.substringAfter(':').trim().toInt()
             }
-            repeat(length) { check(input.read() >= 0) }
+            val payload = ByteArray(length) { input.read().also { check(it >= 0) }.toByte() }
+            if (request.startsWith("POST /selection/chat/completions ")) {
+                val reply = selectionResult
+                selectionRequests.add(String(payload, Charsets.UTF_8))
+                if (reply == "late") release.await(12, TimeUnit.SECONDS)
+                val content = org.json.JSONObject.quote(if (reply.isEmpty()) "{}" else """{"result":"$reply"}""")
+                val response = """{"choices":[{"message":{"content":$content}}]}"""
+                client.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${response.toByteArray().size}\r\nConnection: close\r\n\r\n$response".toByteArray())
+                return
+            }
             if (request.startsWith("GET /cover.svg ")) {
                 val svg = """<svg xmlns="http://www.w3.org/2000/svg" width="300" height="300"><rect width="300" height="300" fill="teal"/></svg>"""
                 client.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Type: image/svg+xml\r\nContent-Length: ${svg.length}\r\nConnection: close\r\n\r\n$svg".toByteArray())
@@ -160,6 +171,82 @@ class EverydayNavigationTest : ActivityInstrumentationTestCase2<MainActivity>(Ma
             if (delayed) signal.countDown()
         }
         override fun close() { release.countDown(); server.close() }
+    }
+
+    private fun selectParagraph(tab: BrowserTabItem, index: Int) {
+        main {
+            tab.webView!!.evaluateJavascript("""
+                (function(){
+                    var r=document.createRange();
+                    r.selectNodeContents(document.querySelectorAll('p')[$index]);
+                    var s=window.getSelection();
+                    s.removeAllRanges();
+                    s.addRange(r);
+                })()
+            """.trimIndent(), null)
+        }
+        until("WebView paragraph $index selected") {
+            main { tab.selectedText.startsWith("Section ${index + 1}.") } && label("翻译") != null
+        }
+    }
+
+    fun testSelectionActionsSendOnlyExplicitSelectionAndDiscardLateResults() {
+        val hub = runtime
+        val pool = hub.tabPool
+        until("Session ready") { main { hub.isPersistedStateLoaded } }
+        val config = hub.aiClient.loadConfig()
+        Pages().use { pages ->
+            val tab = main { pool.openHumanTab(pages.origin + "/reading") }
+            try {
+                hub.aiClient.saveConfig(AiEndpointConfig(AiProviderKind.OPENAI_COMPAT, "fixture", pages.origin + "/selection", "fixture"))
+                until("Article ready") { main { tab.webView?.title == "Long article" && !tab.isLoading } }
+                // A stale bridge event must not be enough to send text to the model.
+                main { tab.selectedText = "No longer selected" }
+                click("翻译")
+                until("Stale selection discarded") { main { tab.selectedText.isEmpty() } }
+                assertTrue(pages.selectionRequests.isEmpty())
+                selectParagraph(tab, 0)
+                val quote = main { tab.selectedText }
+                assertTrue(pages.selectionRequests.isEmpty())
+                val instructions = mutableSetOf<String>()
+                for (action in listOf("翻译", "解释", "总结")) {
+                    pages.selectionResult = "$action 成功"
+                    click(action)
+                    until("Inline $action result") { label("$action 成功") != null }
+                    val payload = org.json.JSONObject(pages.selectionRequests.last())
+                    val messages = payload.getJSONArray("messages")
+                    assertEquals(2, messages.length())
+                    instructions.add(messages.getJSONObject(0).getString("content"))
+                    assertEquals(quote, messages.getJSONObject(1).getString("content"))
+                    assertFalse(payload.toString().contains("Section 2"))
+                    assertFalse(payload.toString().contains("Long article"))
+                    assertFalse(payload.toString().contains("127.0.0.1"))
+                }
+                assertEquals(3, instructions.size)
+                assertEquals(3, pages.selectionRequests.size)
+                click("复制结果")
+                val clipboard = activity.getSystemService(ClipboardManager::class.java)
+                until("Result copied") { clipboard.primaryClip?.getItemAt(0)?.text.toString() == "总结 成功" }
+                pages.selectionResult = ""
+                click("解释")
+                until("Malformed response can be retried") { label("重试") != null }
+                assertEquals(4, pages.selectionRequests.size)
+                pages.selectionResult = "late"
+                click("重试")
+                until("Retry sent") { pages.selectionRequests.size == 5 }
+                selectParagraph(tab, 1)
+                pages.release.countDown()
+                SystemClock.sleep(500)
+                assertNull(label("late"))
+                assertNull(label("复制结果"))
+                assertEquals(5, pages.selectionRequests.size)
+                click("关闭选段")
+                until("Browser controls restored") { main { tab.selectedText.isEmpty() } && label("更多功能与主题") != null }
+            } finally {
+                hub.aiClient.saveConfig(config)
+                main { pool.closeTab(tab.tabId) }
+            }
+        }
     }
 
     fun testBackAndNewAddressWinOverLateModelResult() {
@@ -331,6 +418,12 @@ class EverydayNavigationTest : ActivityInstrumentationTestCase2<MainActivity>(Ma
             main {
                 pool.tabs.add(privateTab)
                 pool.activeTabId = privateTab.tabId
+                privateTab.selectedText = "Private text"
+            }
+            until("Private copy available") { label("复制选段") != null }
+            listOf("翻译", "解释", "总结", "问青简", "存知识库").forEach { assertNull(label(it)) }
+            click("关闭选段")
+            main {
                 privateTab.longPressTarget = LongPressHitTarget("https://example.test/post", "https://example.test/img")
             }
             until("Local actions remain available") { label("复制图片地址") != null && label("复制链接地址") != null }
