@@ -57,6 +57,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -79,6 +80,8 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -103,6 +106,7 @@ import com.oms.browser.protocol.CapabilityLevel
 import com.oms.browser.protocol.ScopePolicy
 import com.oms.browser.proxy.RouteAction
 import com.oms.browser.tabs.BrowserTabItem
+import com.oms.browser.tabs.StoppedLoad
 import com.oms.browser.tabs.TabPlane
 import com.oms.browser.vault.AmbientVaultManager
 import com.oms.browser.ui.theme.BrowserCircleIconButton
@@ -229,7 +233,7 @@ fun OmsBrowserScreen(
     ) {
         val tab = activeTab ?: return@LaunchedEffect
         if (!runtime.settings.ambientCaptureEnabled || !activeTabEngaged) return@LaunchedEffect
-        if (tab.plane != TabPlane.HUMAN || tab.isIncognito || tab.url.isBlank() || tab.isLoading || tab.loadError != null) return@LaunchedEffect
+        if (tab.plane != TabPlane.HUMAN || tab.isIncognito || tab.url.isBlank() || tab.isLoading || tab.stoppedLoad != null || tab.loadError != null) return@LaunchedEffect
         delay(runtime.settings.ambientDwellSeconds * 1000L)
         val stillEngaged = AmbientVaultManager.shouldTriggerAmbientDwell(
             scrollDeltaPx = tab.maxScrollDeltaPx,
@@ -244,7 +248,7 @@ fun OmsBrowserScreen(
     // Passive Mac Vault related-notes background prefetch (zero popups; surfaced quietly in `✦ 记忆`)
     LaunchedEffect(activeTab?.tabId, activeTab?.url, activeTab?.isLoading) {
         val tab = activeTab ?: return@LaunchedEffect
-        if (tab.plane == TabPlane.HUMAN && !tab.isIncognito && !tab.isLoading && tab.loadError == null && tab.url.startsWith("http")) {
+        if (tab.plane == TabPlane.HUMAN && !tab.isIncognito && !tab.isLoading && tab.stoppedLoad == null && tab.loadError == null && tab.url.startsWith("http")) {
             runtime.vaultRelatedLookup.prefetchForTab(tab.title, tab.url)
         }
     }
@@ -797,16 +801,6 @@ fun OmsBrowserScreen(
                     }
                 }
 
-                // Hairline Luminous Progress Bar
-                if (activeTab?.isLoading == true) {
-                    LinearProgressIndicator(
-                        progress = { (activeTab.progress / 100f).coerceIn(0.06f, 1f) },
-                        color = palette.accent,
-                        trackColor = Color.Transparent,
-                        modifier = Modifier.fillMaxWidth().height(2.dp)
-                    )
-                }
-
                 // Main Viewport
                 Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                     when {
@@ -898,6 +892,16 @@ fun OmsBrowserScreen(
                                 onExitReader = { activeTab.readerModeActive = false }
                             )
                         }
+                        activeTab.stoppedLoad == StoppedLoad.BEFORE_CONTENT -> {
+                            Column(
+                                modifier = Modifier.align(Alignment.Center),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Text("已停止加载", color = palette.textSecondary)
+                                BrowserPrimaryButton(label = "重新加载", onClick = { pool.reloadPage(activeTab) })
+                            }
+                        }
                         activeTab.loadError != null -> {
                             RouteErrorStateView(
                                 runtime = runtime,
@@ -907,7 +911,7 @@ fun OmsBrowserScreen(
                                     if (PdfDocumentEngine.isLikelyPdfUrl(activeTab.url)) {
                                         pool.openPdfInTab(activeTab, activeTab.url)
                                     } else {
-                                        activeTab.webView?.reload()
+                                        pool.reloadPage(activeTab)
                                     }
                                 },
                                 onAddStrictProxyAndRetry = { host ->
@@ -916,7 +920,7 @@ fun OmsBrowserScreen(
                                     if (PdfDocumentEngine.isLikelyPdfUrl(activeTab.url)) {
                                         pool.openPdfInTab(activeTab, activeTab.url)
                                     } else {
-                                        activeTab.webView?.reload()
+                                        pool.reloadPage(activeTab)
                                     }
                                 },
                                 onOpenProxyNodes = {
@@ -938,10 +942,24 @@ fun OmsBrowserScreen(
                                     }
                                 }
                             )
+                            if (activeTab.plane == TabPlane.HUMAN && activeTab.isLoading) {
+                                SlowPageHint(activeTab, Modifier.align(Alignment.BottomCenter)) {
+                                    pool.stopPageLoad(activeTab)
+                                }
+                            }
                             if (activeTab.plane == TabPlane.HUMAN && !activeTab.isLoading && activeTab.selectedText.isBlank()) {
                                 ReadingPositionControls(activeTab, Modifier.align(Alignment.BottomEnd))
                             }
                         }
+                    }
+                    // Overlay the indicator so finishing a load does not move or resize the WebView.
+                    if (activeTab?.isLoading == true && activeTab.loadError == null) {
+                        LinearProgressIndicator(
+                            progress = { (activeTab.progress / 100f).coerceIn(0.06f, 1f) },
+                            color = palette.accent,
+                            trackColor = Color.Transparent,
+                            modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth().height(2.dp)
+                        )
                     }
                 }
 
@@ -1340,9 +1358,9 @@ fun OmsBrowserScreen(
                             } else if (activeTab != null && (activeTab.pdfState != null || PdfDocumentEngine.isLikelyPdfUrl(activeTab.url))) {
                                 pool.openPdfInTab(activeTab, activeTab.pdfState?.sourceUrl ?: activeTab.url)
                             } else if (activeTab?.isLoading == true) {
-                                activeTab.webView?.stopLoading()
-                            } else {
-                                activeTab?.webView?.reload()
+                                pool.stopPageLoad(activeTab)
+                            } else if (activeTab != null) {
+                                pool.reloadPage(activeTab)
                             }
                         },
                         onOpenCompanion = {
@@ -1731,7 +1749,6 @@ private fun StartHomeScreen(
     val proxyVer = runtime.proxyStateVersion
     val nodeCount = remember(proxyVer) { runtime.proxyNodeCount }
     val privateMode = runtime.tabPool.activeTab?.isIncognito == true
-    val proxyDesc = remember(proxyVer) { runtime.router.describeSelection() }
     val otaState = runtime.otaManager.uiState
 
     Column(
@@ -1775,11 +1792,9 @@ private fun StartHomeScreen(
                         color = palette.textPrimary,
                         letterSpacing = (-0.3).sp
                     )
-                    Text(
-                        if (privateMode) "关闭所有无痕页后结束会话" else "素笺静读 · 按站分流 · 语音直搜",
-                        fontSize = 11.5.sp,
-                        color = palette.textTertiary
-                    )
+                    if (privateMode) {
+                        Text("关闭所有无痕页后结束会话", fontSize = 11.5.sp, color = palette.textTertiary)
+                    }
                 }
             }
 
@@ -1883,49 +1898,6 @@ private fun StartHomeScreen(
             else -> Unit
         }
 
-        // One-Tap Default Browser Setup Card (Shown until browser is set as default or dismissed)
-        if (!runtime.isDefaultBrowser && !runtime.defaultBrowserPromptDismissed) {
-            BrowserSurfaceCard(
-                cornerRadius = 16.dp,
-                containerColor = palette.subtleSurface,
-                borderColor = palette.hairline,
-                contentPadding = PaddingValues(horizontal = 13.dp, vertical = 10.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(9.dp),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Icon(BrowserIcons.Globe, contentDescription = null, tint = palette.accent, modifier = Modifier.size(18.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("设为手机默认浏览器", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
-                            Text("微信/外部链接与系统网页搜索一键直达", fontSize = 11.sp, color = palette.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                    }
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        BrowserPrimaryButton(
-                            label = "设为默认",
-                            height = 31.dp,
-                            onClick = onRequestSetDefaultBrowser
-                        )
-                        BrowserCircleIconButton(
-                            icon = BrowserIcons.Close,
-                            contentDescription = "暂不提示",
-                            size = 28.dp,
-                            iconSize = 14.dp,
-                            contentColor = palette.textTertiary,
-                            onClick = { runtime.dismissDefaultBrowserPrompt() }
-                        )
-                    }
-                }
-            }
-        }
-
         // Hero Search / URL + Voice Direct Search Capsule
         Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
             val heroShape = RoundedCornerShape(26.dp)
@@ -1950,7 +1922,7 @@ private fun StartHomeScreen(
                 ) {
                     Icon(BrowserIcons.Search, contentDescription = null, tint = palette.textTertiary, modifier = Modifier.size(18.dp))
                     Text(
-                        "语音或输入需求 · AI 直搜 Google / arXiv…",
+                        "输入网址或搜索内容",
                         fontSize = 14.2.sp,
                         color = palette.textTertiary,
                         maxLines = 1,
@@ -1979,99 +1951,6 @@ private fun StartHomeScreen(
                         Icon(BrowserIcons.Sparkles, contentDescription = "青简伴读", tint = palette.textPrimary, modifier = Modifier.size(15.5.dp))
                     }
                 }
-            }
-
-            // AI Direct Search Quick Pills (1-tap voice paper search or pre-scoped vertical search!)
-            Row(
-                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                AiQuickSearchChip(
-                    icon = BrowserIcons.Mic,
-                    label = "语音搜论文",
-                    highlighted = true,
-                    onClick = { onStartVoiceSearch(SearchEngineTarget.ARXIV) }
-                )
-                AiQuickSearchChip(
-                    icon = BrowserIcons.Sparkles,
-                    label = "arXiv 直搜",
-                    onClick = { onOpenSearchOverlay(SearchEngineTarget.ARXIV) }
-                )
-                AiQuickSearchChip(
-                    icon = BrowserIcons.Search,
-                    label = "Google 直搜",
-                    onClick = { onOpenSearchOverlay(SearchEngineTarget.GOOGLE) }
-                )
-                AiQuickSearchChip(
-                    icon = BrowserIcons.BookOpen,
-                    label = "Scholar 学术",
-                    onClick = { onOpenSearchOverlay(SearchEngineTarget.SCHOLAR) }
-                )
-                AiQuickSearchChip(
-                    icon = BrowserIcons.Terminal,
-                    label = "GitHub 仓库",
-                    onClick = { onOpenSearchOverlay(SearchEngineTarget.GITHUB) }
-                )
-            }
-        }
-
-        // First-Class Interactive Proxy Shield Status Pill Card (Never hidden!)
-        BrowserSurfaceCard(
-            cornerRadius = 16.dp,
-            containerColor = if (nodeCount > 0) palette.cardSurface else palette.warningSoft,
-            borderColor = if (nodeCount > 0) palette.hairline else palette.warning.copy(alpha = 0.5f),
-            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
-            onClick = onOpenProxyHub
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .size(34.dp)
-                            .background(
-                                if (nodeCount > 0) palette.accentSoft else palette.warning.copy(alpha = 0.18f),
-                                CircleShape
-                            )
-                    ) {
-                        Icon(
-                            imageVector = if (nodeCount > 0) BrowserIcons.ShieldCheck else BrowserIcons.ShieldAlert,
-                            contentDescription = null,
-                            tint = if (nodeCount > 0) palette.accent else palette.warning,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = if (nodeCount > 0) "免 VPN 按站分流网关 · $nodeCount 节点在线"
-                            else "尚未导入代理节点 · 点此一键配置",
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (nodeCount > 0) palette.textPrimary else palette.warning
-                        )
-                        Text(
-                            text = if (nodeCount > 0) proxyDesc else "导入订阅或节点后，Google / GitHub / YouTube 自动免 VPN 直达",
-                            fontSize = 11.5.sp,
-                            color = palette.textSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-                Text(
-                    text = if (nodeCount > 0) "节点池 ›" else "去导入 ›",
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = if (nodeCount > 0) palette.accent else palette.warning
-                )
             }
         }
 
@@ -2270,6 +2149,20 @@ private fun StartHomeScreen(
             )
         }
 
+        Row(
+            modifier = Modifier.fillMaxWidth().clickable(onClick = onOpenProxyHub).padding(vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(if (nodeCount > 0) BrowserIcons.ShieldCheck else BrowserIcons.ShieldAlert,
+                null, tint = if (nodeCount > 0) palette.accent else palette.warning, modifier = Modifier.size(17.dp))
+            Text(
+                if (nodeCount > 0) "按站分流 · 已配置 $nodeCount 个节点" else "未配置代理，需代理的网站暂不可用",
+                modifier = Modifier.weight(1f), fontSize = 12.sp, color = palette.textSecondary
+            )
+            Text("管理 ›", color = palette.accent, fontSize = 12.sp)
+        }
+
         // Recent History Chips (Clean editorial list when history exists)
         if (!privateMode && runtime.history.isNotEmpty()) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -2278,7 +2171,16 @@ private fun StartHomeScreen(
                     BrowserSurfaceCard(
                         cornerRadius = 14.dp,
                         contentPadding = PaddingValues(horizontal = 13.dp, vertical = 10.dp),
-                        onClick = { onNavigateUrl(item.url) }
+                        onClick = {
+                            val pool = runtime.tabPool
+                            val open = pool.humanTabs.filter { !it.isIncognito && it.url == item.url }
+                                .maxByOrNull { it.lastSelectedAt }
+                            if (open == null) onNavigateUrl(item.url)
+                            else {
+                                pool.activeTabId = open.tabId
+                                runtime.persistTabsState()
+                            }
+                        }
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -2295,45 +2197,18 @@ private fun StartHomeScreen(
                 }
             }
         }
+        if (!privateMode && !runtime.isDefaultBrowser && !runtime.defaultBrowserPromptDismissed) {
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = onRequestSetDefaultBrowser) { Text("设为手机默认浏览器", color = palette.accent) }
+                Spacer(Modifier.weight(1f))
+                BrowserCircleIconButton(
+                    icon = BrowserIcons.Close,
+                    contentDescription = "暂不提示",
+                    onClick = { runtime.dismissDefaultBrowserPrompt() }
+                )
+            }
+        }
         Spacer(Modifier.height(16.dp))
-    }
-}
-
-@Composable
-private fun AiQuickSearchChip(
-    icon: ImageVector,
-    label: String,
-    highlighted: Boolean = false,
-    onClick: () -> Unit
-) {
-    val palette = BrowserTheme.colors
-    val shape = RoundedCornerShape(16.dp)
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(5.dp),
-        modifier = Modifier
-            .height(31.dp)
-            .browserBounceClick(scaleDown = 0.94f, shape = shape, onClick = onClick)
-            .background(if (highlighted) palette.accentSoft else palette.subtleSurface, shape)
-            .border(
-                width = 0.6.dp,
-                color = if (highlighted) palette.accent.copy(alpha = 0.48f) else palette.hairline,
-                shape = shape
-            )
-            .padding(horizontal = 11.dp)
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = if (highlighted) palette.accent else palette.textSecondary,
-            modifier = Modifier.size(13.5.dp)
-        )
-        Text(
-            text = label,
-            fontSize = 12.sp,
-            fontWeight = if (highlighted) FontWeight.SemiBold else FontWeight.Medium,
-            color = if (highlighted) palette.accent else palette.textSecondary
-        )
     }
 }
 
@@ -2502,18 +2377,22 @@ private fun FloatingCapsuleBottomDock(
                     )
                 }
                 if (url.isNotBlank()) {
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .size(29.dp)
-                            .browserBounceClick(scaleDown = 0.86f, shape = CircleShape, onClick = onReloadOrStop)
-                    ) {
-                        Icon(
-                            imageVector = if (activeTab?.isLoading == true) BrowserIcons.Close else BrowserIcons.Refresh,
-                            contentDescription = "刷新或停止",
-                            tint = palette.textSecondary,
-                            modifier = Modifier.size(15.dp)
-                        )
+                    val loading = activeTab?.isLoading == true
+                    key(loading) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(36.dp)
+                                .browserBounceClick(scaleDown = 0.86f, shape = CircleShape, onClick = onReloadOrStop)
+                                .semantics { contentDescription = if (loading) "停止加载" else "刷新页面" }
+                        ) {
+                            Icon(
+                                imageVector = if (loading) BrowserIcons.Close else BrowserIcons.Refresh,
+                                contentDescription = null,
+                                tint = palette.textSecondary,
+                                modifier = Modifier.size(15.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -2556,6 +2435,30 @@ private fun FloatingCapsuleBottomDock(
                 onClick = onOpenQuickMenu
             )
         }
+    }
+}
+
+@Composable
+private fun SlowPageHint(tab: BrowserTabItem, modifier: Modifier, onStop: () -> Unit) {
+    var visible by remember(tab, tab.documentId) { mutableStateOf(false) }
+    LaunchedEffect(tab, tab.documentId) {
+        delay(6_000)
+        visible = true
+    }
+    if (!visible) return
+    val palette = BrowserTheme.colors
+    Row(
+        modifier = modifier.padding(12.dp).shadow(3.dp, CircleShape)
+            .background(palette.pillSurface, CircleShape).padding(start = 16.dp, end = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text("页面仍在加载", fontSize = 13.sp, color = palette.textSecondary)
+        TextButton(onClick = onStop) { Text("停止", color = palette.accent) }
+        BrowserCircleIconButton(
+            icon = BrowserIcons.Close,
+            contentDescription = "隐藏提示并继续加载",
+            onClick = { visible = false }
+        )
     }
 }
 
@@ -2652,24 +2555,136 @@ private fun FocusedOmnibarOverlay(
     }
 
     val placeholderText = when (selectedEngine) {
-        SearchEngineTarget.AUTO_AI -> "输入自然语言或网址（AI 自动搜 Google / arXiv）…"
-        SearchEngineTarget.ARXIV -> "输入中文或英文课题，AI 转专业词直搜 arXiv…"
-        SearchEngineTarget.GOOGLE -> "输入搜索问题，经内置代理直达 Google…"
-        SearchEngineTarget.SCHOLAR -> "输入文献主题，直达 Google Scholar…"
-        SearchEngineTarget.GITHUB -> "输入开源项目或技术关键词，直搜 GitHub…"
-        SearchEngineTarget.BING -> "输入关键词直连必应搜索…"
+        SearchEngineTarget.AUTO_AI -> "输入网址或搜索内容"
+        else -> "搜索 ${selectedEngine.shortLabel}"
     }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(palette.canvas.copy(alpha = 0.98f))
+            .background(palette.canvas)
             .statusBarsPadding()
             .navigationBarsPadding()
             .imePadding()
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(11.dp)
     ) {
+        val suggestions by remember(currentTab, initialEngine) {
+            derivedStateOf {
+                addressSuggestions(tfv.text, currentTab, runtime.tabPool.tabs, runtime.bookmarks, runtime.quickSites, runtime.history)
+            }
+        }
+        if (!isRoutingAi) {
+            LazyColumn(modifier = Modifier.weight(1f), reverseLayout = true) {
+                items(suggestions, key = { it.url }) { item ->
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth().clickable {
+                            if (item.tabId != null) {
+                                keyboard?.hide()
+                                onSwitchTab(item)
+                            } else submit(item.url, SearchEngineTarget.AUTO_AI)
+                        }.padding(vertical = 6.dp)
+                    ) {
+                        val icon = when (item.source) {
+                            AddressSource.OPEN -> BrowserIcons.Layers
+                            AddressSource.BOOKMARK -> BrowserIcons.Bookmark
+                            AddressSource.QUICK_SITE -> BrowserIcons.Globe
+                            AddressSource.HISTORY -> BrowserIcons.History
+                        }
+                        Icon(icon, null, tint = palette.textSecondary, modifier = Modifier.size(18.dp))
+                        Column(Modifier.weight(1f).padding(horizontal = 10.dp)) {
+                            Text(item.title, fontSize = 14.sp, color = palette.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(item.url, fontSize = 12.sp, color = palette.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        Text(item.source.label, fontSize = 12.sp, color = palette.accent)
+                        BrowserCircleIconButton(
+                            icon = BrowserIcons.ArrowUp,
+                            contentDescription = "填入地址：${item.title}",
+                            size = 44.dp,
+                            onClick = {
+                                onEdit()
+                                tfv = TextFieldValue(item.url, selection = TextRange(item.url.length))
+                                focusRequester.requestFocus()
+                                keyboard?.show()
+                            }
+                        )
+                    }
+                }
+            }
+        } else {
+            Spacer(Modifier.weight(1f))
+        }
+
+        if (isRoutingAi) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.padding(horizontal = 4.dp)
+            ) {
+                Icon(BrowserIcons.Sparkles, contentDescription = null, tint = palette.accent, modifier = Modifier.size(15.dp))
+                Text("AI 正在优化检索词并直达目标站点…", fontSize = 12.5.sp, color = palette.accent)
+            }
+        }
+
+        if (!isRoutingAi && (tfv.text.isBlank() || tfv.text == seedText) && !clipboardPreview.isNullOrBlank() && clipboardPreview != initialUrl) {
+            BrowserSurfaceCard(
+                cornerRadius = 14.dp,
+                containerColor = palette.accentSoft,
+                borderColor = palette.accent.copy(alpha = 0.45f),
+                contentPadding = PaddingValues(horizontal = 13.dp, vertical = 10.dp),
+                onClick = {
+                    submit(clipboardPreview, selectedEngine)
+                }
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("粘贴并直搜 / 前往", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.accent)
+                        Text(clipboardPreview, fontSize = 12.sp, color = palette.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    Icon(BrowserIcons.ArrowRight, contentDescription = null, tint = palette.accent, modifier = Modifier.size(16.dp))
+                }
+            }
+        }
+
+        // Engine Scope Selector Chips
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(7.dp)
+        ) {
+            SearchEngineTarget.entries.forEach { eng ->
+                val active = selectedEngine == eng
+                val chipShape = RoundedCornerShape(15.dp)
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .height(36.dp)
+                        .browserBounceClick(scaleDown = 0.94f, shape = chipShape) {
+                            onEdit()
+                            selectedEngine = eng
+                        }
+                        .background(if (active) palette.accentSoft else palette.subtleSurface, chipShape)
+                        .border(
+                            width = if (active) 0.9.dp else 0.5.dp,
+                            color = if (active) palette.accent else palette.hairline,
+                            shape = chipShape
+                        )
+                        .padding(horizontal = 11.dp)
+                ) {
+                    Text(
+                        text = eng.shortLabel,
+                        fontSize = 12.sp,
+                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                        color = if (active) palette.accent else palette.textSecondary
+                    )
+                }
+            }
+        }
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -2683,7 +2698,7 @@ private fun FocusedOmnibarOverlay(
                     .height(46.dp)
                     .background(palette.pillSurface, barShape)
                     .border(1.2.dp, palette.accent, barShape)
-                    .padding(horizontal = 13.dp)
+                    .padding(start = 12.dp, end = 5.dp)
             ) {
                 Icon(
                     imageVector = if (selectedEngine == SearchEngineTarget.AUTO_AI) BrowserIcons.Sparkles else BrowserIcons.Search,
@@ -2724,7 +2739,7 @@ private fun FocusedOmnibarOverlay(
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
-                            .size(26.dp)
+                            .size(36.dp)
                             .browserBounceClick(scaleDown = 0.85f, shape = CircleShape) {
                                 onEdit()
                                 tfv = TextFieldValue("")
@@ -2738,7 +2753,7 @@ private fun FocusedOmnibarOverlay(
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
-                        .size(28.dp)
+                        .size(36.dp)
                         .browserBounceClick(scaleDown = 0.85f, shape = CircleShape) {
                             onSwitchToVoice(selectedEngine)
                         }
@@ -2751,7 +2766,7 @@ private fun FocusedOmnibarOverlay(
             if (tfv.text.isNotBlank() && !isRoutingAi) {
                 BrowserPrimaryButton(
                     label = "前往",
-                    height = 38.dp,
+                    height = 44.dp,
                     onClick = {
                         submit(tfv.text, selectedEngine)
                     }
@@ -2759,120 +2774,6 @@ private fun FocusedOmnibarOverlay(
             } else {
                 TextButton(onClick = onDismiss) {
                     Text("取消", fontSize = 14.sp, color = palette.textSecondary)
-                }
-            }
-        }
-
-        // Engine Scope Selector Chips
-        Row(
-            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(7.dp)
-        ) {
-            SearchEngineTarget.entries.forEach { eng ->
-                val active = selectedEngine == eng
-                val chipShape = RoundedCornerShape(15.dp)
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .height(30.dp)
-                        .browserBounceClick(scaleDown = 0.94f, shape = chipShape) {
-                            onEdit()
-                            selectedEngine = eng
-                        }
-                        .background(if (active) palette.accentSoft else palette.subtleSurface, chipShape)
-                        .border(
-                            width = if (active) 0.9.dp else 0.5.dp,
-                            color = if (active) palette.accent else palette.hairline,
-                            shape = chipShape
-                        )
-                        .padding(horizontal = 11.dp)
-                ) {
-                    Text(
-                        text = eng.shortLabel,
-                        fontSize = 12.sp,
-                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                        color = if (active) palette.accent else palette.textSecondary
-                    )
-                }
-            }
-        }
-
-        if (isRoutingAi) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.padding(horizontal = 4.dp)
-            ) {
-                Icon(BrowserIcons.Sparkles, contentDescription = null, tint = palette.accent, modifier = Modifier.size(15.dp))
-                Text("AI 正在优化检索词并直达目标站点…", fontSize = 12.5.sp, color = palette.accent)
-            }
-        }
-
-        if (!isRoutingAi && (tfv.text.isBlank() || tfv.text == seedText) && !clipboardPreview.isNullOrBlank() && clipboardPreview != initialUrl) {
-            BrowserSurfaceCard(
-                cornerRadius = 14.dp,
-                containerColor = palette.accentSoft,
-                borderColor = palette.accent.copy(alpha = 0.45f),
-                contentPadding = PaddingValues(horizontal = 13.dp, vertical = 10.dp),
-                onClick = {
-                    submit(clipboardPreview, selectedEngine)
-                }
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("粘贴并直搜 / 前往", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.accent)
-                        Text(clipboardPreview, fontSize = 12.sp, color = palette.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                    Icon(BrowserIcons.ArrowRight, contentDescription = null, tint = palette.accent, modifier = Modifier.size(16.dp))
-                }
-            }
-        }
-
-        val suggestions by remember(currentTab, initialEngine) {
-            derivedStateOf {
-                addressSuggestions(tfv.text, currentTab, runtime.tabPool.tabs, runtime.bookmarks, runtime.quickSites, runtime.history)
-            }
-        }
-        if (!isRoutingAi) {
-            LazyColumn(modifier = Modifier.weight(1f)) {
-                items(suggestions, key = { it.url }) { item ->
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth().clickable {
-                            if (item.tabId != null) {
-                                keyboard?.hide()
-                                onSwitchTab(item)
-                            } else submit(item.url, SearchEngineTarget.AUTO_AI)
-                        }.padding(vertical = 6.dp)
-                    ) {
-                        val icon = when (item.source) {
-                            AddressSource.OPEN -> BrowserIcons.Layers
-                            AddressSource.BOOKMARK -> BrowserIcons.Bookmark
-                            AddressSource.QUICK_SITE -> BrowserIcons.Globe
-                            AddressSource.HISTORY -> BrowserIcons.History
-                        }
-                        Icon(icon, null, tint = palette.textSecondary, modifier = Modifier.size(18.dp))
-                        Column(Modifier.weight(1f).padding(horizontal = 10.dp)) {
-                            Text(item.title, fontSize = 14.sp, color = palette.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(item.url, fontSize = 12.sp, color = palette.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                        Text(item.source.label, fontSize = 12.sp, color = palette.accent)
-                        BrowserCircleIconButton(
-                            icon = BrowserIcons.ArrowUp,
-                            contentDescription = "填入地址：${item.title}",
-                            size = 44.dp,
-                            onClick = {
-                                onEdit()
-                                tfv = TextFieldValue(item.url, selection = TextRange(item.url.length))
-                                focusRequester.requestFocus()
-                                keyboard?.show()
-                            }
-                        )
-                    }
                 }
             }
         }

@@ -73,6 +73,8 @@ import java.io.File
 import java.security.MessageDigest
 import kotlin.coroutines.resume
 
+internal enum class StoppedLoad { BEFORE_CONTENT, PARTIAL }
+
 enum class TabPlane {
     HUMAN, // 「我的标签」
     AGENT  // 「✦ 青简协作」后台标签组
@@ -152,6 +154,8 @@ class BrowserTabItem(
     var title by mutableStateOf(initialUrl)
     var progress by mutableIntStateOf(0)
     var isLoading by mutableStateOf(false)
+    internal var stoppedLoad by mutableStateOf<StoppedLoad?>(null)
+    internal var waitingForResponse = false
     var readerModeActive by mutableStateOf(false)
     var bilingualActive by mutableStateOf(false)
     var bilingualStatusText by mutableStateOf("")
@@ -625,6 +629,8 @@ class BrowserTabPool(
         }
         tab.url = ""
         tab.title = "新标签页"
+        tab.isLoading = false
+        tab.stoppedLoad = null
         tab.loadError = null
         tab.savedNavigation = null
         tab.awaitingRestore = false
@@ -640,6 +646,39 @@ class BrowserTabPool(
         }
         runtime.persistTabsState()
         return true
+    }
+
+    fun stopPageLoad(tab: BrowserTabItem) {
+        if (tab !== activeTab || !tab.isLoading || tab.isPdfLoading) return
+        val view = tab.webView ?: return
+        tab.stoppedLoad = if (view.copyBackForwardList().currentItem?.url == tab.url) {
+            StoppedLoad.PARTIAL
+        } else StoppedLoad.BEFORE_CONTENT
+        tab.waitingForResponse = false
+        tab.isLoading = false
+        view.stopLoading()
+        runtime.adAndSchemeGuard.clearTemporaryRawLoadForTab(tab.tabId)
+        if (tab.stoppedLoad == StoppedLoad.PARTIAL) lastToastMessage = "已停止加载，可点刷新重试"
+    }
+
+    fun reloadPage(tab: BrowserTabItem) {
+        val view = tab.webView
+        tab.loadError = null
+        if (view == null || tab.stoppedLoad == StoppedLoad.BEFORE_CONTENT) {
+            navigateTab(tab, tab.url)
+        } else {
+            beginWebRequest(tab)
+            view.reload()
+        }
+    }
+
+    // Some providers delay onPageStarted until the server sends its response.
+    private fun beginWebRequest(tab: BrowserTabItem) {
+        if (tab.plane != TabPlane.HUMAN) return
+        tab.stoppedLoad = null
+        tab.waitingForResponse = true
+        tab.progress = 0
+        tab.isLoading = true
     }
 
     fun navigateTab(tab: BrowserTabItem, rawInput: String, preserveRestoreScroll: Boolean = false) {
@@ -1096,6 +1135,7 @@ class BrowserTabPool(
             )
             wv.layout(0, 0, 1080, 2340)
         }
+        beginWebRequest(tab)
         val history = tab.savedNavigation.takeIf { tab.savedNavigationUrl == url && wv.url == null }
         if (history == null || !ReadingNavigationState.restore(wv, history)) wv.loadUrl(url)
         if (isBackgroundAgentRead && tab.boundTaskId != null && tab.boundPageId != null) {
@@ -1614,8 +1654,13 @@ class BrowserTabPool(
                 }
 
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                    if (view !== tab.webView) return
                     runtime.youtubeSubtitles.stopFor(tab.tabId)
                     tab.documentId = java.util.UUID.randomUUID().toString()
+                    tab.stoppedLoad = null
+                    tab.waitingForResponse = false
+                    tab.loadError = null
+                    tab.progress = 0
                     tab.isLoading = true
                     tab.updateReadingProgress(0, 0, 0)
                     tab.selectedText = ""
@@ -1649,9 +1694,10 @@ class BrowserTabPool(
                 }
 
                 override fun onPageFinished(view: WebView?, url: String?) {
-                    if (view !== tab.webView) return
+                    if (view !== tab.webView || tab.stoppedLoad != null) return
                     tab.isLoading = false
                     runtime.adAndSchemeGuard.clearTemporaryRawLoadForTab(tab.tabId)
+                    if (tab.loadError != null) return
                     if (!url.isNullOrBlank()) {
                         tab.url = url
                         val detectedBadge = AiSearchRouter.detectResultPageBadge(url)
@@ -1699,7 +1745,9 @@ class BrowserTabPool(
                     request: WebResourceRequest?,
                     error: WebResourceError?
                 ) {
-                    if (request?.isForMainFrame != true) return
+                    if (request?.isForMainFrame != true || view !== tab.webView || tab.stoppedLoad != null) return
+                    tab.waitingForResponse = false
+                    tab.isLoading = false
                     val failedHost = request.url?.host.orEmpty()
                     val decision = runtime.ruleEngine.decide(failedHost)
                     val latestDiag = runtime.proxyGateway.diagnostics.latestForHost(failedHost)
@@ -1716,7 +1764,14 @@ class BrowserTabPool(
 
             webChromeClient = object : WebChromeClient() {
                 override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                    if (view !== tab.webView || tab.isPdfLoading) return
                     tab.progress = newProgress
+                    // Only end requests without a document (e.g. HTTP 204) here.
+                    // WebView may report 100 while a document still waits for images.
+                    if (newProgress == 100 && tab.waitingForResponse) {
+                        tab.waitingForResponse = false
+                        tab.isLoading = false
+                    }
                 }
 
                 override fun onReceivedTitle(view: WebView?, title: String?) {

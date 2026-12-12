@@ -109,6 +109,14 @@ class EverydayNavigationTest : ActivityInstrumentationTestCase2<MainActivity>(Ma
                 if (header.startsWith("Content-Length:", ignoreCase = true)) length = header.substringAfter(':').trim().toInt()
             }
             repeat(length) { check(input.read() >= 0) }
+            if (request.startsWith("GET /held-image ") || request.startsWith("GET /delayed ")) {
+                started.countDown()
+                release.await(25, TimeUnit.SECONDS)
+            }
+            if (request.startsWith("GET /held-image ")) {
+                client.getOutputStream().write("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".toByteArray())
+                return
+            }
             val delayed = request.startsWith("POST ")
             val signal = answered
             if (delayed) {
@@ -119,7 +127,8 @@ class EverydayNavigationTest : ActivityInstrumentationTestCase2<MainActivity>(Ma
                 val content = org.json.JSONObject.quote("""{"directUrl":"$origin/late-result"}""")
                 """{"choices":[{"message":{"content":$content}}]}"""
             } else {
-                "<meta name='viewport' content='width=device-width'><title>Fixture</title><body style='height:6000px'>Local article</body>"
+                val image = if (request.startsWith("GET /slow ")) "<img src='/held-image'>" else ""
+                "<meta name='viewport' content='width=device-width'><title>Fixture</title><body style='height:6000px'>Local article$image</body>"
             }
             val mime = if (delayed) "application/json" else "text/html"
             client.getOutputStream().apply {
@@ -319,6 +328,85 @@ class EverydayNavigationTest : ActivityInstrumentationTestCase2<MainActivity>(Ma
             main {
                 pool.tabs.removeAll(tabs.toSet())
                 pool.activeTabId = original
+            }
+        }
+    }
+
+    fun testStopBeforeFirstResponseAndRetry() {
+        val pool = runtime.tabPool
+        until("Session ready") { main { runtime.isPersistedStateLoaded } }
+        Pages().use { pages ->
+            val url = pages.origin + "/delayed"
+            val tab = main { pool.openHumanTab(url) }
+            try {
+                assertTrue("Waiting for response", pages.started.await(8, TimeUnit.SECONDS))
+                click("停止加载")
+                until("Stop shows recovery instead of an empty view") { label("已停止加载") != null }
+                assertFalse(main { runtime.history.any { it.url == url } })
+                pages.release.countDown()
+                click("重新加载")
+                until("Original request retried") { main {
+                    !tab.isLoading && tab.loadError == null && tab.webView?.url == url && tab.webView?.title == "Fixture"
+                } }
+            } finally { main { pool.closeTab(tab.tabId) } }
+        }
+    }
+
+    fun testSlowLoadStopAndRefreshPreservesViewport() {
+        val pool = runtime.tabPool
+        until("Session ready") { main { runtime.isPersistedStateLoaded } }
+        Pages().use { pages ->
+            val url = pages.origin + "/slow"
+            val tab = main { pool.openHumanTab(url) }
+            try {
+                assertTrue("Image request reached the server", pages.started.await(8, TimeUnit.SECONDS))
+                until("Slow load hint") { label("页面仍在加载") != null && label("停止加载") != null }
+                val document = main { tab.documentId }
+                val height = main { tab.webView!!.height }
+                assertTrue(height > 0)
+                click("停止")
+                until("Stop ends progress") { main { !tab.isLoading } }
+                until("Stop hides the hint") { label("页面仍在加载") == null }
+                until("Stop restores Refresh") { label("刷新页面") != null }
+                assertNull(main { tab.loadError })
+                assertEquals(url, main { tab.webView?.url })
+                pages.release.countDown()
+                instrumentation.waitForIdleSync()
+                assertEquals(height, main { tab.webView!!.height })
+                click("刷新页面")
+                until("Refresh completes in the same tab") { main {
+                    tab.documentId != document && !tab.isLoading && tab.loadError == null &&
+                        tab.webView?.url == url && tab.webView?.title == "Fixture"
+                } }
+                assertEquals(height, main { tab.webView!!.height })
+            } finally { main { pool.closeTab(tab.tabId) } }
+        }
+    }
+
+    fun testRecentVisitSwitchesToOpenArticleWithoutReload() {
+        val pool = runtime.tabPool
+        until("Session ready") { main { runtime.isPersistedStateLoaded } }
+        Pages().use { pages ->
+            val url = pages.origin + "/existing"
+            val tab = main { pool.openHumanTab(url) }
+            var home: BrowserTabItem? = null
+            try {
+                until("Visit recorded") { main { runtime.history.firstOrNull()?.url == url && !tab.isLoading } }
+                val document = main { tab.documentId }
+                main { tab.webView!!.scrollTo(0, 600) }
+                until("Article scrolled") { main { tab.webView!!.scrollY == 600 } }
+                home = main { pool.openHumanTab("") }
+                until("Search visible on start page") { label("输入网址或搜索内容") != null }
+                click(url)
+                until("Existing article selected") { main { pool.activeTab === tab } }
+                assertEquals(document, main { tab.documentId })
+                assertEquals(600, main { tab.webView!!.scrollY })
+                assertTrue(main { home.url.isBlank() })
+            } finally {
+                main {
+                    home?.let { pool.closeTab(it.tabId) }
+                    pool.closeTab(tab.tabId)
+                }
             }
         }
     }

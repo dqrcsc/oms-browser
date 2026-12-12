@@ -75,11 +75,12 @@ class Device:
             time.sleep(0.15)
         raise AssertionError(f"Unexpected screen: {[x for x in labels if x]}")
 
-    def tap(self, label):
-        screen = self.wait(lambda labels: label in labels)
+    def tap(self, label, *alternatives):
+        choices = (label, *alternatives)
+        screen = self.wait(lambda labels: any(choice in labels for choice in choices))
         parents = {child: parent for parent in screen.iter() for child in parent}
         for node in screen.iter("node"):
-            if label not in (node.get("text"), node.get("content-desc")):
+            if node.get("text") not in choices and node.get("content-desc") not in choices:
                 continue
             while node.get("bounds") == "[0,0][0,0]" and node in parents:
                 node = parents[node]
@@ -143,7 +144,7 @@ def check(device, origin):
     device.document("D")
     device.back()
     for action in ("SEND", "VIEW"):
-        device.tap("语音或输入需求 · AI 直搜 Google / arXiv…")
+        device.tap("输入网址或搜索内容", "语音或输入需求 · AI 直搜 Google / arXiv…")
         device.wait(lambda labels: "取消" in labels)
         if action == "SEND":
             device.launch("-a", "android.intent.action.SEND", "-t", "text/plain",
