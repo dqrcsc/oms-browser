@@ -170,13 +170,18 @@ def check(device, origin):
                  x, str(top + (bottom - top) // 4), "500")
     time.sleep(0.8)
     scrolled = device.wait(lambda labels: any(x and re.fullmatch(r"Offset [1-9]\d*", x) for x in labels))
+    if any(n.get("content-desc") == "显示工具栏" for n in scrolled.iter("node")):
+        # Some API 30 emulators clip the bottom handle to zero bounds in uiautomator.
+        # Reveal the dock with a short reverse drag, then measure the actual position.
+        device.shell("input", "swipe", x, str(top + (bottom - top) // 3),
+                     x, str(top + (bottom - top) // 2), "550")
+        scrolled = device.wait(lambda labels: "更多功能与主题" in labels and
+                               any(x and re.fullmatch(r"Offset [1-9]\d*", x) for x in labels))
     offset = next(int(n.get("text").split()[1]) for n in scrolled.iter("node")
                   if n.get("text", "").startswith("Offset "))
     print(f"Reading position before restart: {offset} CSS pixels", flush=True)
     print("PASS warm Back returns to the list", flush=True)
 
-    if any(n.get("content-desc") == "显示工具栏" for n in scrolled.iter("node")):
-        device.tap("显示工具栏")
     count = next(n.get("text") for n in device.screen().iter("node") if n.get("text", "").isdigit())
     device.tap(count)
     device.tap("关闭标签：Reading C " + origin.rsplit(":", 1)[1])
