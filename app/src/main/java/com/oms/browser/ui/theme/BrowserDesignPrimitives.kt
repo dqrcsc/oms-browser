@@ -52,6 +52,8 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -147,6 +149,7 @@ fun BrowserCircleIconButton(
         modifier = modifier
             .size(size)
             .browserBounceClick(enabled = enabled, scaleDown = 0.88f, shape = CircleShape, onClick = onClick)
+            .semantics { if (contentDescription != null) this.contentDescription = contentDescription }
             .background(containerColor, CircleShape)
             .then(
                 if (borderColor != Color.Transparent) Modifier.border(0.6.dp, borderColor, CircleShape)
@@ -155,7 +158,7 @@ fun BrowserCircleIconButton(
     ) {
         Icon(
             imageVector = icon,
-            contentDescription = contentDescription,
+            contentDescription = null,
             tint = contentColor,
             modifier = Modifier.size(iconSize)
         )
@@ -186,7 +189,7 @@ fun BrowserTabCounterButton(
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
-            .size(38.dp)
+            .size(40.dp)
             .browserCombinedBounce(
                 scaleDown = 0.88f,
                 shape = CircleShape,

@@ -835,6 +835,7 @@ fun QuickMenuAndThemeSheet(
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .heightIn(max = 420.dp)
             .navigationBarsPadding()
             .padding(horizontal = 18.dp, vertical = 8.dp)
             .verticalScroll(rememberScrollState()),
@@ -899,8 +900,191 @@ fun QuickMenuAndThemeSheet(
             }
         }
 
+        // 2x4 Tactile Action Grid
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                QuickActionTile(
+                    icon = BrowserIcons.ArrowRight,
+                    label = "前进",
+                    enabled = activeTab?.webView?.canGoForward() == true,
+                    modifier = Modifier.weight(1f),
+                    onClick = {
+                        activeTab?.webView?.goForward()
+                        onDismiss()
+                    }
+                )
+                QuickActionTile(
+                    icon = if (activeTab?.isLoading == true) BrowserIcons.Close else BrowserIcons.Refresh,
+                    label = if (activeTab?.isLoading == true) "停止" else "刷新",
+                    enabled = activeTab?.url?.isNotBlank() == true,
+                    modifier = Modifier.weight(1f),
+                    onClick = {
+                        activeTab?.let(runtime.tabPool::reloadOrStop)
+                        onDismiss()
+                    }
+                )
+                QuickActionTile(
+                    icon = BrowserIcons.BookOpen,
+                    label = if (activeTab?.readerModeActive == true) "退出阅读" else "清爽阅读",
+                    highlighted = activeTab?.readerModeActive == true,
+                    enabled = activeTab?.url?.isNotBlank() == true,
+                    modifier = Modifier.weight(1f),
+                    onClick = {
+                        activeTab?.let { tab -> runtime.scope.launch { runtime.tabPool.toggleReaderMode(tab) } }
+                        onDismiss()
+                    }
+                )
+                QuickActionTile(
+                    icon = BrowserIcons.Desktop,
+                    label = "桌面视图",
+                    highlighted = activeTab?.desktopMode == true,
+                    enabled = activeTab != null && activeTab.url.isNotBlank() && activeTab.pdfState == null && !activeTab.isPdfLoading,
+                    modifier = Modifier.weight(1f),
+                    onClick = {
+                        activeTab?.let { tab ->
+                            tab.desktopMode = !tab.desktopMode
+                            runtime.tabPool.applyUserAgentMode(tab)
+                            runtime.persistTabsState()
+                            runtime.tabPool.reloadPage(tab)
+                            BrowserFeedbackController.show(if (tab.desktopMode) "已切换为桌面版网页" else "已切回移动版网页")
+                        }
+                        onDismiss()
+                    }
+                )
+            }
+
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                QuickActionTile(
+                    icon = if (isBookmarked) BrowserIcons.BookmarkFilled else BrowserIcons.Bookmark,
+                    label = if (isBookmarked) "已收藏" else "加书签",
+                    highlighted = isBookmarked,
+                    enabled = activeTab?.url?.isNotBlank() == true,
+                    modifier = Modifier.weight(1f),
+                    onClick = {
+                        activeTab?.let {
+                            runtime.addBookmark(it.url, it.title)
+                            BrowserFeedbackController.show("已保存至书签", BrowserToastKind.SUCCESS)
+                        }
+                        onDismiss()
+                    }
+                )
+                QuickActionTile(
+                    icon = BrowserIcons.History,
+                    label = "书签·历史",
+                    modifier = Modifier.weight(1f),
+                    onClick = {
+                        onDismiss()
+                        onOpenBookmarksHistory()
+                    }
+                )
+                QuickActionTile(
+                    icon = BrowserIcons.Search,
+                    label = "页内查找",
+                    enabled = activeTab?.url?.isNotBlank() == true,
+                    modifier = Modifier.weight(1f),
+                    onClick = {
+                        onDismiss()
+                        onOpenFindInPage()
+                    }
+                )
+                QuickActionTile(
+                    icon = BrowserIcons.ShieldCheck,
+                    label = "分流网关",
+                    highlighted = runtime.proxyNodeCount > 0,
+                    modifier = Modifier.weight(1f),
+                    onClick = {
+                        onDismiss()
+                        onOpenProxyHub()
+                    }
+                )
+            }
+
+            // Download Manager quick entry bar
+            val downloadRevision by runtime.downloadFiles.revision.collectAsState()
+            val tasks = runtime.tabPool.downloadTasks
+            val downloadCount = remember(downloadRevision) {
+                runtime.downloadsDir.listFiles()?.count { it.isFile } ?: 0
+            }
+            BrowserSurfaceCard(
+                cornerRadius = 15.dp,
+                containerColor = palette.cardSurface,
+                borderColor = palette.hairline,
+                contentPadding = PaddingValues(horizontal = 13.dp, vertical = 10.dp),
+                onClick = {
+                    onDismiss()
+                    onOpenDownloads()
+                }
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(BrowserIcons.Download, contentDescription = null, tint = palette.accent, modifier = Modifier.size(18.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("下载管理", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                            Text(
+                                if (tasks.isNotEmpty()) "下载中 ${tasks.count { !it.failed }} · 失败 ${tasks.count { it.failed }}"
+                                else if (downloadCount > 0) "已保存 $downloadCount 个文件"
+                                else "查看已下载的 PDF 与附件",
+                                fontSize = 11.5.sp,
+                                color = palette.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    Text(
+                        text = if (downloadCount > 0) "$downloadCount 项 ›" else "查看 ›",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.accent
+                    )
+                }
+            }
+        }
+
+        BrowserSurfaceCard(
+            cornerRadius = 15.dp,
+            contentPadding = PaddingValues(horizontal = 13.dp, vertical = 11.dp),
+            onClick = {
+                onDismiss()
+                onOpenSettings()
+            }
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(BrowserIcons.Settings, contentDescription = null, tint = palette.accent, modifier = Modifier.size(19.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("浏览器设置", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
+                        Text(
+                            "搜索引擎、网站权限、AI 与伴读",
+                            fontSize = 11.5.sp,
+                            color = palette.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                Text("设置 ›", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = palette.accent)
+            }
+        }
+
         // Prominent Phone -> Mac Chrome Handoff Card (when active tab is http/https)
-        if (activeTab != null && MacChromeHandoffManager.isValidHttpUrl(activeTab.url)) {
+        if (activeTab != null && !activeTab.isIncognito && MacChromeHandoffManager.isValidHttpUrl(activeTab.url)) {
             val handoff = runtime.macChromeHandoff
             val openInBg = handoff.defaultOpenInBackground
             val pendingCount = handoff.pendingOfflineCount
@@ -1021,40 +1205,6 @@ fun QuickMenuAndThemeSheet(
             }
         }
 
-        BrowserSurfaceCard(
-            cornerRadius = 15.dp,
-            contentPadding = PaddingValues(horizontal = 13.dp, vertical = 11.dp),
-            onClick = {
-                onDismiss()
-                onOpenSettings()
-            }
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Icon(BrowserIcons.Settings, contentDescription = null, tint = palette.accent, modifier = Modifier.size(19.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("浏览器设置", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
-                        Text(
-                            "搜索引擎、网站权限、AI 与伴读",
-                            fontSize = 11.5.sp,
-                            color = palette.textSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-                Text("设置 ›", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = palette.accent)
-            }
-        }
-
         // 1-Tap Immersive Block-Level Bilingual Translation Bar
         if (activeTab != null && activeTab.url.isNotBlank()) {
             val isBilingualOn = activeTab.bilingualActive
@@ -1095,7 +1245,7 @@ fun QuickMenuAndThemeSheet(
                                 text = when {
                                     activeTab.bilingualStatusText.isNotBlank() -> activeTab.bilingualStatusText
                                     isBilingualOn -> "沉浸式段落双语已开启 · 点击切回原文"
-                                    else -> "保留原文逐段对照 · 本地 SQLite 缓存秒开"
+                                    else -> "逐段翻译，保留原文"
                                 },
                                 fontSize = 11.5.sp,
                                 color = palette.textSecondary,
@@ -1118,155 +1268,6 @@ fun QuickMenuAndThemeSheet(
                             color = if (isBilingualOn) Color.White else palette.accent
                         )
                     }
-                }
-            }
-        }
-
-        // 2x4 Tactile Action Grid
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                QuickActionTile(
-                    icon = BrowserIcons.ArrowRight,
-                    label = "前进",
-                    enabled = activeTab?.webView?.canGoForward() == true,
-                    modifier = Modifier.weight(1f),
-                    onClick = {
-                        activeTab?.webView?.goForward()
-                        onDismiss()
-                    }
-                )
-                QuickActionTile(
-                    icon = BrowserIcons.Refresh,
-                    label = "刷新",
-                    enabled = activeTab?.url?.isNotBlank() == true,
-                    modifier = Modifier.weight(1f),
-                    onClick = {
-                        activeTab?.webView?.reload()
-                        onDismiss()
-                    }
-                )
-                QuickActionTile(
-                    icon = BrowserIcons.BookOpen,
-                    label = if (activeTab?.readerModeActive == true) "退出阅读" else "清爽阅读",
-                    highlighted = activeTab?.readerModeActive == true,
-                    enabled = activeTab?.url?.isNotBlank() == true,
-                    modifier = Modifier.weight(1f),
-                    onClick = {
-                        activeTab?.let { scope.launch { runtime.tabPool.toggleReaderMode(it) } }
-                        onDismiss()
-                    }
-                )
-                QuickActionTile(
-                    icon = BrowserIcons.Desktop,
-                    label = "桌面视图",
-                    highlighted = activeTab?.desktopMode == true,
-                    enabled = activeTab != null,
-                    modifier = Modifier.weight(1f),
-                    onClick = {
-                        activeTab?.let { tab ->
-                            tab.desktopMode = !tab.desktopMode
-                            runtime.tabPool.applyUserAgentMode(tab)
-                            runtime.persistTabsState()
-                            tab.webView?.reload()
-                            BrowserFeedbackController.show(if (tab.desktopMode) "已切换为桌面版网页" else "已切回移动版网页")
-                        }
-                        onDismiss()
-                    }
-                )
-            }
-
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                QuickActionTile(
-                    icon = if (isBookmarked) BrowserIcons.BookmarkFilled else BrowserIcons.Bookmark,
-                    label = if (isBookmarked) "已收藏" else "加书签",
-                    highlighted = isBookmarked,
-                    enabled = activeTab?.url?.isNotBlank() == true,
-                    modifier = Modifier.weight(1f),
-                    onClick = {
-                        activeTab?.let {
-                            runtime.addBookmark(it.url, it.title)
-                            BrowserFeedbackController.show("已保存至书签", BrowserToastKind.SUCCESS)
-                        }
-                        onDismiss()
-                    }
-                )
-                QuickActionTile(
-                    icon = BrowserIcons.History,
-                    label = "书签·历史",
-                    modifier = Modifier.weight(1f),
-                    onClick = {
-                        onDismiss()
-                        onOpenBookmarksHistory()
-                    }
-                )
-                QuickActionTile(
-                    icon = BrowserIcons.Search,
-                    label = "页内查找",
-                    enabled = activeTab?.url?.isNotBlank() == true,
-                    modifier = Modifier.weight(1f),
-                    onClick = {
-                        onDismiss()
-                        onOpenFindInPage()
-                    }
-                )
-                QuickActionTile(
-                    icon = BrowserIcons.ShieldCheck,
-                    label = "分流网关",
-                    highlighted = runtime.proxyNodeCount > 0,
-                    modifier = Modifier.weight(1f),
-                    onClick = {
-                        onDismiss()
-                        onOpenProxyHub()
-                    }
-                )
-            }
-
-            // Download Manager quick entry bar
-            val downloadRevision by runtime.downloadFiles.revision.collectAsState()
-            val tasks = runtime.tabPool.downloadTasks
-            val downloadCount = remember(downloadRevision) {
-                runtime.downloadsDir.listFiles()?.count { it.isFile } ?: 0
-            }
-            BrowserSurfaceCard(
-                cornerRadius = 15.dp,
-                containerColor = palette.cardSurface,
-                borderColor = palette.hairline,
-                contentPadding = PaddingValues(horizontal = 13.dp, vertical = 10.dp),
-                onClick = {
-                    onDismiss()
-                    onOpenDownloads()
-                }
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Icon(BrowserIcons.Download, contentDescription = null, tint = palette.accent, modifier = Modifier.size(18.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("下载管理", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
-                            Text(
-                                if (tasks.isNotEmpty()) "下载中 ${tasks.count { !it.failed }} · 失败 ${tasks.count { it.failed }}"
-                                else if (downloadCount > 0) "已保存 $downloadCount 个文件 · 支持 PDF 直读与推送 Mac Inbox"
-                                else "查看已下载的 PDF 与附件 · 支持推送至 Mac Inbox",
-                                fontSize = 11.5.sp,
-                                color = palette.textSecondary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                    Text(
-                        text = if (downloadCount > 0) "$downloadCount 项 ›" else "查看 ›",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = palette.accent
-                    )
                 }
             }
         }
@@ -1426,7 +1427,7 @@ private fun QuickActionTile(
     ) {
         Icon(
             imageVector = icon,
-            contentDescription = label,
+            contentDescription = null,
             tint = if (highlighted) palette.accent else palette.textPrimary,
             modifier = Modifier.size(20.dp)
         )

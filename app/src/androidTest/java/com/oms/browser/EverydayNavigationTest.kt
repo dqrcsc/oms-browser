@@ -1,14 +1,18 @@
 package com.oms.browser
 
+import android.content.ClipboardManager
 import android.os.Bundle
 import android.os.SystemClock
 import android.test.ActivityInstrumentationTestCase2
 import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.ViewConfiguration
 import android.view.WindowInsets
 import android.view.accessibility.AccessibilityNodeInfo
 import com.oms.browser.ai.AiEndpointConfig
 import com.oms.browser.ai.AiProviderKind
 import com.oms.browser.tabs.BrowserTabItem
+import com.oms.browser.tabs.LongPressHitTarget
 import com.oms.browser.tabs.TabPlane
 import java.net.InetAddress
 import java.net.ServerSocket
@@ -52,6 +56,12 @@ class EverydayNavigationTest : ActivityInstrumentationTestCase2<MainActivity>(Ma
         var node = label(text)
         while (node != null && !node.isClickable) node = node.parent
         node?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true
+    }
+
+    private fun longClick(text: String) = until("Expected long-clickable label: $text") {
+        var node = label(text)
+        while (node != null && !node.isLongClickable) node = node.parent
+        node?.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK) == true
     }
 
     private fun enter(text: String) = until("Expected editable address field") {
@@ -109,6 +119,11 @@ class EverydayNavigationTest : ActivityInstrumentationTestCase2<MainActivity>(Ma
                 if (header.startsWith("Content-Length:", ignoreCase = true)) length = header.substringAfter(':').trim().toInt()
             }
             repeat(length) { check(input.read() >= 0) }
+            if (request.startsWith("GET /cover.svg ")) {
+                val svg = """<svg xmlns="http://www.w3.org/2000/svg" width="300" height="300"><rect width="300" height="300" fill="teal"/></svg>"""
+                client.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Type: image/svg+xml\r\nContent-Length: ${svg.length}\r\nConnection: close\r\n\r\n$svg".toByteArray())
+                return
+            }
             if (request.startsWith("GET /held-image ") || request.startsWith("GET /delayed ")) {
                 started.countDown()
                 release.await(25, TimeUnit.SECONDS)
@@ -126,6 +141,9 @@ class EverydayNavigationTest : ActivityInstrumentationTestCase2<MainActivity>(Ma
             val body = if (delayed) {
                 val content = org.json.JSONObject.quote("""{"directUrl":"$origin/late-result"}""")
                 """{"choices":[{"message":{"content":$content}}]}"""
+            } else if (request.startsWith("GET /linked-image ")) {
+                """<meta name="viewport" content="width=device-width"><title>Cover</title>
+                    <body style="margin:0"><a href="/story"><img src="/cover.svg" style="width:100vw;height:100vh"></a></body>"""
             } else {
                 val image = if (request.startsWith("GET /slow ")) "<img src='/held-image'>" else ""
                 "<meta name='viewport' content='width=device-width'><title>Fixture</title><body style='height:6000px'>Local article$image</body>"
@@ -284,11 +302,7 @@ class EverydayNavigationTest : ActivityInstrumentationTestCase2<MainActivity>(Ma
             assertNull(label("最近访问"))
             assertNull(label("Ordinary visit"))
             val count = main { pool.humanTabs.size.toString() }
-            until("Long press tab count") {
-                var node = label(count)
-                while (node != null && !node.isLongClickable) node = node.parent
-                node?.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK) == true
-            }
+            longClick(count)
             instrumentation.waitForIdleSync()
             assertTrue(main { pool.activeTab?.isIncognito == true })
             assertTrue(main { pool.tabs.filter { it !in before }.all { it.isIncognito } })
@@ -299,6 +313,31 @@ class EverydayNavigationTest : ActivityInstrumentationTestCase2<MainActivity>(Ma
             main {
                 pool.tabs.filter { it !in before }.forEach { pool.closeTab(it.tabId) }
                 hub.history.remove(visit)
+                pool.activeTabId = original
+            }
+        }
+    }
+
+    fun testPrivateLongPressOmitsExternalActionsAndDismissesOnSwitch() {
+        val pool = runtime.tabPool
+        until("Session ready") { main { runtime.isPersistedStateLoaded } }
+        val original = main { pool.activeTabId }
+        val privateTab = BrowserTabItem("private-actions", TabPlane.HUMAN, "", isIncognito = true)
+        try {
+            main {
+                pool.tabs.add(privateTab)
+                pool.activeTabId = privateTab.tabId
+                privateTab.longPressTarget = LongPressHitTarget("https://example.test/post", "https://example.test/img")
+            }
+            until("Local actions remain available") { label("复制图片地址") != null && label("复制链接地址") != null }
+            assertNull(label("在 Mac Chrome 打开"))
+            assertNull(label("用青简预读链接"))
+            assertNull(label("青简识图与提表"))
+            main { pool.activeTabId = original }
+            assertNull(main { privateTab.longPressTarget })
+        } finally {
+            main {
+                pool.tabs.remove(privateTab)
                 pool.activeTabId = original
             }
         }
@@ -328,6 +367,75 @@ class EverydayNavigationTest : ActivityInstrumentationTestCase2<MainActivity>(Ma
             main {
                 pool.tabs.removeAll(tabs.toSet())
                 pool.activeTabId = original
+            }
+        }
+    }
+
+    fun testHoldBackJumpsWithinTabAndMenuGoesForward() {
+        val pool = runtime.tabPool
+        until("Session ready") { main { runtime.isPersistedStateLoaded } }
+        Pages().use { pages ->
+            val tab = main { pool.openHumanTab(pages.origin + "/one") }
+            fun ready(path: String) = until("Loaded $path") { main {
+                tab.webView?.url == pages.origin + path && !tab.isLoading && tab.webView?.title == "Fixture"
+            } }
+            try {
+                ready("/one")
+                for (path in listOf("/two", "/three")) {
+                    main { pool.navigateTab(tab, pages.origin + path) }
+                    ready(path)
+                }
+                longClick("127.0.0.1")
+                until("Address copied without leaving the page") { main {
+                    val clipboard = activity.getSystemService(ClipboardManager::class.java)
+                    clipboard?.primaryClip?.getItemAt(0)?.text?.toString() == pages.origin + "/three"
+                } }
+                longClick("后退")
+                click(pages.origin + "/one")
+                ready("/one")
+                click("更多功能与主题")
+                click("前进")
+                ready("/two")
+                assertSame(tab, main { pool.activeTab })
+                assertTrue(main { tab.webView!!.canGoForward() })
+            } finally { main { pool.closeTab(tab.tabId) } }
+        }
+    }
+
+    fun testLongPressLinkedImageOpensAnchorInBackground() {
+        val pool = runtime.tabPool
+        until("Session ready") { main { runtime.isPersistedStateLoaded } }
+        Pages().use { pages ->
+            val before = main { pool.tabs.toList() }
+            val tab = main { pool.openHumanTab(pages.origin + "/linked-image") }
+            try {
+                until("Image page ready") { main { tab.webView?.title == "Cover" && !tab.isLoading } }
+                val bounds = main {
+                    val view = tab.webView!!
+                    android.graphics.Rect().also { check(view.getGlobalVisibleRect(it)) }
+                }
+                val start = SystemClock.uptimeMillis()
+                fun send(action: Int) {
+                    val event = MotionEvent.obtain(start, SystemClock.uptimeMillis(), action,
+                        bounds.exactCenterX(), bounds.exactCenterY(), 0)
+                    try { instrumentation.sendPointerSync(event) } finally { event.recycle() }
+                }
+                send(MotionEvent.ACTION_DOWN)
+                SystemClock.sleep(ViewConfiguration.getLongPressTimeout() + 350L)
+                send(MotionEvent.ACTION_UP)
+                until("Both image and link actions visible") {
+                    label("复制链接地址") != null && label("复制图片地址") != null
+                }
+                assertEquals(LongPressHitTarget(pages.origin + "/story", pages.origin + "/cover.svg"),
+                    main { tab.longPressTarget })
+                click("在后台新标签页打开")
+                until("Article opened in background") { main {
+                    pool.humanTabs.any { it !== tab && it.url == pages.origin + "/story" }
+                } }
+                assertSame(tab, main { pool.activeTab })
+                assertNull(main { tab.longPressTarget })
+            } finally {
+                main { pool.tabs.filter { it !in before }.forEach { pool.closeTab(it.tabId) } }
             }
         }
     }

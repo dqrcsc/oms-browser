@@ -9,6 +9,8 @@ import android.content.MutableContextWrapper
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.os.Message
 import android.util.Base64
 import android.view.MotionEvent
@@ -66,6 +68,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -89,7 +92,19 @@ data class BlockedHijackPrompt(
 data class LongPressHitTarget(
     val linkUrl: String? = null,
     val imageUrl: String? = null
-)
+) {
+    companion object {
+        internal fun fromWebView(link: String?, image: String?, allowInline: Boolean = true): LongPressHitTarget? {
+            fun webUrl(value: String?): String? {
+                val parsed = value?.toHttpUrlOrNull() ?: return null
+                return value.takeIf { parsed.username.isEmpty() && parsed.password.isEmpty() }
+            }
+            val href = webUrl(link)
+            val src = webUrl(image) ?: image?.takeIf { allowInline && it.startsWith("data:image/", ignoreCase = true) }
+            return if (href == null && src == null) null else LongPressHitTarget(href, src)
+        }
+    }
+}
 
 data class TabLoadErrorInfo(
     val failedHost: String,
@@ -236,7 +251,10 @@ class BrowserTabPool(
     var activeTabId: String?
         get() = selectedTabId
         set(value) {
-            if (value != selectedTabId) selectedTabId?.let { runtime.youtubeSubtitles.stopFor(it) }
+            if (value != selectedTabId) selectedTabId?.let { previous ->
+                tabs.firstOrNull { it.tabId == previous }?.longPressTarget = null
+                runtime.youtubeSubtitles.stopFor(previous)
+            }
             selectedTabId = value
             tabs.firstOrNull { it.tabId == value }?.let {
                 lastSelectionTime = maxOf(System.currentTimeMillis(), lastSelectionTime + 1)
@@ -661,6 +679,17 @@ class BrowserTabPool(
         if (tab.stoppedLoad == StoppedLoad.PARTIAL) lastToastMessage = "已停止加载，可点刷新重试"
     }
 
+    fun reloadOrStop(tab: BrowserTabItem) {
+        if (tab !== activeTab) return
+        when {
+            tab.isPdfLoading -> exitPdfInTab(tab)
+            tab.pdfState != null || PdfDocumentEngine.isLikelyPdfUrl(tab.url) ->
+                openPdfInTab(tab, tab.pdfState?.sourceUrl ?: tab.url)
+            tab.isLoading -> stopPageLoad(tab)
+            tab.url.isNotBlank() -> reloadPage(tab)
+        }
+    }
+
     fun reloadPage(tab: BrowserTabItem) {
         val view = tab.webView
         tab.loadError = null
@@ -722,6 +751,7 @@ class BrowserTabPool(
         badge: String?,
         preserveRestoreScroll: Boolean
     ) {
+        tab.longPressTarget = null
         tab.url = url
         tab.awaitingRestore = false
         if (!preserveRestoreScroll) {
@@ -1277,7 +1307,9 @@ class BrowserTabPool(
             tab.readerModeActive = false
             return
         }
+        val document = tab.documentId
         val snap = captureLReadSnapshotFromTab(tab)
+        if (tab !== activeTab || tab.documentId != document) return
         if (snap != null && snap.blocks.isNotEmpty()) {
             tab.readerSnapshot = snap
             tab.readerModeActive = true
@@ -1473,7 +1505,11 @@ class BrowserTabPool(
 
         if (tab.isIncognito && !IncognitoWebProfile.isolationAvailable) throw IncognitoWebProfile.Unavailable()
         val wv = TouchUnimpededWebView(wrapper).apply {
-            onTouchDown = { tab.pendingRestoreScrollY = 0 }
+            var touchSequence = 0
+            onTouchDown = {
+                touchSequence++
+                tab.pendingRestoreScrollY = 0
+            }
             // Profile binding must happen before the WebView is used for anything else.
             val cm = if (tab.isIncognito) {
                 try {
@@ -1656,6 +1692,7 @@ class BrowserTabPool(
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                     if (view !== tab.webView) return
                     runtime.youtubeSubtitles.stopFor(tab.tabId)
+                    tab.longPressTarget = null
                     tab.documentId = java.util.UUID.randomUUID().toString()
                     tab.stoppedLoad = null
                     tab.waitingForResponse = false
@@ -1679,6 +1716,7 @@ class BrowserTabPool(
 
                 override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
                     super.doUpdateVisitedHistory(view, url, isReload)
+                    if (tab.url != url) tab.longPressTarget = null
                     if (!url.isNullOrBlank() &&
                         (url.startsWith("http://") || url.startsWith("https://")) &&
                         url.substringBefore('#') != tab.url.substringBefore('#')
@@ -1866,26 +1904,35 @@ class BrowserTabPool(
                 }
             }
 
-            // Native long-press menu on links & images (`HitTestResult`)
-            setOnLongClickListener { v ->
-                val wvSelf = v as? WebView ?: return@setOnLongClickListener false
-                val hit = wvSelf.hitTestResult
-                val extra = hit.extra?.takeIf { it.isNotBlank() } ?: return@setOnLongClickListener false
-                when (hit.type) {
-                    WebView.HitTestResult.SRC_ANCHOR_TYPE -> {
-                        tab.longPressTarget = LongPressHitTarget(linkUrl = extra, imageUrl = null)
-                        true
-                    }
-                    WebView.HitTestResult.IMAGE_TYPE -> {
-                        tab.longPressTarget = LongPressHitTarget(linkUrl = null, imageUrl = extra)
-                        true
-                    }
+            setOnLongClickListener {
+                if (tab !== activeTab || this !== tab.webView) return@setOnLongClickListener false
+                val hit = hitTestResult
+                val target = when (hit.type) {
+                    WebView.HitTestResult.SRC_ANCHOR_TYPE -> LongPressHitTarget.fromWebView(hit.extra, null)
+                    WebView.HitTestResult.IMAGE_TYPE -> LongPressHitTarget.fromWebView(null, hit.extra, allowInline = !tab.isIncognito)
                     WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE -> {
-                        tab.longPressTarget = LongPressHitTarget(linkUrl = extra, imageUrl = extra)
-                        true
+                        // HitTestResult.extra cannot distinguish the surrounding anchor from its image.
+                        val document = tab.documentId
+                        val touch = touchSequence
+                        val selection = tab.lastSelectedAt
+                        val page = tab.url
+                        val reply = Handler(Looper.getMainLooper()) { message ->
+                            if (tab === activeTab && this === tab.webView && document == tab.documentId &&
+                                touch == touchSequence && page == tab.url && selection == tab.lastSelectedAt && tab in tabs
+                            ) {
+                                tab.longPressTarget = LongPressHitTarget.fromWebView(
+                                    message.data.getString("url"), message.data.getString("src"), allowInline = !tab.isIncognito
+                                )
+                            }
+                            true
+                        }
+                        requestFocusNodeHref(reply.obtainMessage())
+                        return@setOnLongClickListener true
                     }
-                    else -> false
-                }
+                    else -> null
+                } ?: return@setOnLongClickListener false
+                tab.longPressTarget = target
+                true
             }
 
             // P1-5 & B0: Self-governed proxy-aware downloader & native PDF interception

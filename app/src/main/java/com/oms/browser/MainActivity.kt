@@ -3,6 +3,7 @@ package com.oms.browser
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
 import android.view.View
@@ -75,6 +76,9 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         // Android 15/16 (SDK 35/36) Edge-to-Edge + IME keyboard inset coordination
         WindowCompat.setDecorFitsSystemWindows(window, false)
+        // Draw the browser palette behind the system icons instead of the device theme's black bars.
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.TRANSPARENT
         val runtime = (application as OmsBrowserApplication).runtime
         runtime.tabPool.attachActivity(this)
         runtime.tabPool.onRequestOpenFileChooser = { fileChooserLauncher.launch(it) }
@@ -97,11 +101,12 @@ class MainActivity : ComponentActivity() {
 
     private fun showBrowser(runtime: BrowserRuntimeHub) {
         setContent {
+            val fullscreen = runtime.tabPool.fullscreenCustomView != null
             BrowserThemeRoot(
                 onDarkResolved = { isDark ->
                     val ctrl = WindowCompat.getInsetsController(window, window.decorView)
-                    ctrl.isAppearanceLightStatusBars = !isDark
-                    ctrl.isAppearanceLightNavigationBars = !isDark
+                    ctrl.isAppearanceLightStatusBars = !isDark && !fullscreen
+                    ctrl.isAppearanceLightNavigationBars = !isDark && !fullscreen
                 }
             ) {
                 key(externalNavigation) {

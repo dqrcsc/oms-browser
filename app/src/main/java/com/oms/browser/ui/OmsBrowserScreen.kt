@@ -3,16 +3,20 @@ package com.oms.browser.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.os.CancellationSignal
 import android.os.OperationCanceledException
 import android.view.ViewGroup
+import android.webkit.WebBackForwardList
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -34,6 +38,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -49,6 +54,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -77,6 +83,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -1352,17 +1359,7 @@ fun OmsBrowserScreen(
                             isEditingOmnibar = true
                         },
                         onTapVoiceMic = { openVoiceSearchWithEngine(SearchEngineTarget.AUTO_AI) },
-                        onReloadOrStop = {
-                            if (activeTab?.isPdfLoading == true) {
-                                pool.exitPdfInTab(activeTab)
-                            } else if (activeTab != null && (activeTab.pdfState != null || PdfDocumentEngine.isLikelyPdfUrl(activeTab.url))) {
-                                pool.openPdfInTab(activeTab, activeTab.pdfState?.sourceUrl ?: activeTab.url)
-                            } else if (activeTab?.isLoading == true) {
-                                pool.stopPageLoad(activeTab)
-                            } else if (activeTab != null) {
-                                pool.reloadPage(activeTab)
-                            }
-                        },
+                        onReloadOrStop = { activeTab?.let(pool::reloadOrStop) },
                         onOpenCompanion = {
                             companionInitialQuestion = null
                             companionAutoStart = false
@@ -1433,95 +1430,115 @@ fun OmsBrowserScreen(
         BrowserFloatingToastHost(modifier = Modifier.align(Alignment.TopCenter))
     }
 
-    // Native Long-Press Link / Image Context Sheet
     activeTab?.longPressTarget?.let { hit ->
+        fun copyAddress(address: String, message: String) {
+            activeTab.longPressTarget = null
+            ctx.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("url", address))
+            BrowserFeedbackController.show(message, BrowserToastKind.SUCCESS)
+        }
         ModalBottomSheet(
             onDismissRequest = { activeTab.longPressTarget = null },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
             containerColor = palette.sheetSurface,
             contentColor = palette.textPrimary
         ) {
             Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(horizontal = 18.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                modifier = Modifier.fillMaxWidth().navigationBarsPadding().verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text(
-                    text = hit.linkUrl ?: hit.imageUrl.orEmpty(),
-                    fontSize = 12.sp,
-                    color = palette.textTertiary,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Spacer(Modifier.height(2.dp))
-
                 hit.linkUrl?.let { link ->
-                    ContextMenuActionRow(BrowserIcons.Plus, "在后台新标签页打开") {
-                        activeTab.longPressTarget = null
-                        if (pool.openLinkFrom(activeTab, link, switchToTab = false) != null)
-                            BrowserFeedbackController.show("已在后台新标签打开", BrowserToastKind.SUCCESS)
-                    }
-                    ContextMenuActionRow(BrowserIcons.ExternalLink, "立即在新标签页查看") {
-                        activeTab.longPressTarget = null
-                        pool.openLinkFrom(activeTab, link, switchToTab = true)
-                    }
-                    if (MacChromeHandoffManager.isValidHttpUrl(link)) {
-                        ContextMenuActionRow(BrowserIcons.Desktop, "发给 Mac Chrome 同步打开", tint = palette.accent) {
+                    ContextTargetHeader("链接", link)
+                    BrowserSurfaceCard(contentPadding = PaddingValues(0.dp)) {
+                        ContextMenuActionRow(BrowserIcons.Plus, "在后台新标签页打开") {
                             activeTab.longPressTarget = null
-                            scope.launch {
-                                val outcome = runtime.macChromeHandoff.sendUrlToMacChrome(link, link)
-                                val kind = when (outcome.status) {
-                                    MacHandoffStatus.OPENED_ON_MAC,
-                                    MacHandoffStatus.OPENED_ON_MAC_BACKGROUND -> BrowserToastKind.SUCCESS
-                                    MacHandoffStatus.QUEUED_OFFLINE -> BrowserToastKind.INFO
-                                    else -> BrowserToastKind.WARNING
-                                }
-                                BrowserFeedbackController.show(outcome.message, kind)
+                            if (pool.openLinkFrom(activeTab, link, switchToTab = false) != null)
+                                BrowserFeedbackController.show("已在后台新标签打开", BrowserToastKind.SUCCESS)
+                        }
+                        ContextMenuActionRow(BrowserIcons.ExternalLink, "在新标签页打开") {
+                            activeTab.longPressTarget = null
+                            pool.openLinkFrom(activeTab, link, switchToTab = true)
+                        }
+                        ContextMenuActionRow(BrowserIcons.Copy, "复制链接地址") {
+                            copyAddress(link, "已复制链接地址")
+                        }
+                        ContextMenuActionRow(BrowserIcons.Share, "分享链接") {
+                            activeTab.longPressTarget = null
+                            val share = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/plain"
+                                putExtra(Intent.EXTRA_TEXT, link)
+                            }
+                            ctx.startActivity(Intent.createChooser(share, "分享链接"))
+                        }
+                    }
+                }
+                hit.imageUrl?.let { imageUrl ->
+                    val inline = imageUrl.startsWith("data:", ignoreCase = true)
+                    ContextTargetHeader("图片", if (inline) "网页内嵌图片" else imageUrl)
+                    BrowserSurfaceCard(contentPadding = PaddingValues(0.dp)) {
+                        if (!inline) {
+                            ContextMenuActionRow(BrowserIcons.ExternalLink, "在新标签页查看图片") {
+                                activeTab.longPressTarget = null
+                                pool.openLinkFrom(activeTab, imageUrl, switchToTab = true)
+                            }
+                            ContextMenuActionRow(BrowserIcons.Copy, "复制图片地址") {
+                                copyAddress(imageUrl, "已复制图片地址")
+                            }
+                            ContextMenuActionRow(BrowserIcons.Download, "保存图片") {
+                                activeTab.longPressTarget = null
+                                pool.downloadUrlControlled(imageUrl, activeTab)
+                            }
+                        }
+                        if (!activeTab.isIncognito) {
+                            ContextMenuActionRow(BrowserIcons.Sparkles, "青简识图与提表", tint = palette.accent) {
+                                activeTab.longPressTarget = null
+                                visionPageTitle = activeTab.title
+                                visionPageUrl = activeTab.url
+                                visionImageUrl = imageUrl
                             }
                         }
                     }
-                    ContextMenuActionRow(BrowserIcons.Sparkles, "交由「✦ 青简协作」后台静默预读", tint = palette.accent) {
-                        activeTab.longPressTarget = null
-                        val tid = "PRE_${System.currentTimeMillis()}"
-                        val host = runCatching { Uri.parse(link).host.orEmpty() }.getOrDefault("")
-                        if (host.isNotEmpty()) {
-                            runtime.localCoordinator.createMultiPageVerificationTask(
-                                taskId = tid,
-                                question = "预读提取此链接核心要点",
-                                pageTargets = linkedMapOf("A" to link),
-                                scopePolicy = ScopePolicy(
-                                    capabilityLevel = CapabilityLevel.L1_SCOPED_READ,
-                                    allowedHosts = setOf(host)
+                }
+                if (!activeTab.isIncognito && hit.linkUrl != null) {
+                    val link = hit.linkUrl
+                    BrowserSurfaceCard(contentPadding = PaddingValues(0.dp)) {
+                        if (MacChromeHandoffManager.isValidHttpUrl(link)) {
+                            ContextMenuActionRow(BrowserIcons.Desktop, "在 Mac Chrome 打开", tint = palette.accent) {
+                                activeTab.longPressTarget = null
+                                scope.launch {
+                                    val outcome = runtime.macChromeHandoff.sendUrlToMacChrome(link, link)
+                                    val kind = when (outcome.status) {
+                                        MacHandoffStatus.OPENED_ON_MAC,
+                                        MacHandoffStatus.OPENED_ON_MAC_BACKGROUND -> BrowserToastKind.SUCCESS
+                                        MacHandoffStatus.QUEUED_OFFLINE -> BrowserToastKind.INFO
+                                        else -> BrowserToastKind.WARNING
+                                    }
+                                    BrowserFeedbackController.show(outcome.message, kind)
+                                }
+                            }
+                        }
+                        ContextMenuActionRow(BrowserIcons.Sparkles, "用青简预读链接", tint = palette.accent) {
+                            activeTab.longPressTarget = null
+                            val tid = "PRE_${System.currentTimeMillis()}"
+                            val host = runCatching { Uri.parse(link).host.orEmpty() }.getOrDefault("")
+                            if (host.isNotEmpty()) {
+                                runtime.localCoordinator.createMultiPageVerificationTask(
+                                    taskId = tid,
+                                    question = "预读提取此链接核心要点",
+                                    pageTargets = linkedMapOf("A" to link),
+                                    scopePolicy = ScopePolicy(
+                                        capabilityLevel = CapabilityLevel.L1_SCOPED_READ,
+                                        allowedHosts = setOf(host)
+                                    )
                                 )
-                            )
-                            runtime.localCoordinator.dispatchReadsToBrowser(tid)
-                            pool.openOrReuseAgentTab(tid, "A", link)
-                            activeTaskIdForPanel = tid
-                            BrowserFeedbackController.show("已交由青简后台静默预读", BrowserToastKind.INFO)
+                                runtime.localCoordinator.dispatchReadsToBrowser(tid)
+                                pool.openOrReuseAgentTab(tid, "A", link)
+                                activeTaskIdForPanel = tid
+                                BrowserFeedbackController.show("已交由青简后台静默预读", BrowserToastKind.INFO)
+                            }
                         }
                     }
-                    ContextMenuActionRow(BrowserIcons.Copy, "复制链接地址") {
-                        activeTab.longPressTarget = null
-                        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                        cm?.setPrimaryClip(ClipData.newPlainText("url", link))
-                        BrowserFeedbackController.show("已复制链接地址", BrowserToastKind.SUCCESS)
-                    }
                 }
-
-                hit.imageUrl?.let { img ->
-                    ContextMenuActionRow(BrowserIcons.Sparkles, "✦ 青简解图 / 提图表数据", tint = palette.accent) {
-                        activeTab.longPressTarget = null
-                        visionPageTitle = activeTab.title
-                        visionPageUrl = activeTab.url
-                        visionImageUrl = img
-                    }
-                    ContextMenuActionRow(BrowserIcons.Download, "安全保存图片（严格遵循按站代理）") {
-                        activeTab.longPressTarget = null
-                        pool.downloadUrlControlled(img, activeTab)
-                    }
-                }
-                Spacer(Modifier.height(12.dp))
             }
         }
     }
@@ -1564,6 +1581,7 @@ fun OmsBrowserScreen(
     if (showQuickMenuSheet) {
         ModalBottomSheet(
             onDismissRequest = { showQuickMenuSheet = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
             containerColor = palette.sheetSurface,
             contentColor = palette.textPrimary
         ) {
@@ -2215,6 +2233,7 @@ private fun StartHomeScreen(
 /**
  * Safari / Arc-inspired Sleek Floating Capsule Bottom Dock (`54.dp`)
  */
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 private fun FloatingCapsuleBottomDock(
     runtime: BrowserRuntimeHub,
@@ -2247,6 +2266,59 @@ private fun FloatingCapsuleBottomDock(
     val hasNodes = remember(proxyVer) { runtime.proxyNodeCount > 0 }
     val canGoBack = activeTab?.webView?.canGoBack() == true || url.isNotBlank()
 
+    val ctx = LocalContext.current
+    val compact = LocalConfiguration.current.screenWidthDp < 390
+    var history by remember(activeTab, activeTab?.documentId, url) { mutableStateOf<WebBackForwardList?>(null) }
+    val canShowHistory = activeTab?.webView != null && activeTab.pdfState == null &&
+        !activeTab.isPdfLoading && !activeTab.readerModeActive && url.isNotBlank()
+    history?.let { snapshot ->
+        ModalBottomSheet(
+            onDismissRequest = { history = null },
+            containerColor = palette.sheetSurface,
+            contentColor = palette.textPrimary,
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ) {
+            Text("当前标签页的浏览记录", fontWeight = FontWeight.SemiBold, fontSize = 16.sp,
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp))
+            LazyColumn(
+                modifier = Modifier.navigationBarsPadding(),
+                state = rememberLazyListState((snapshot.currentIndex - 1).coerceAtLeast(0))
+            ) {
+                items(snapshot.size) { index ->
+                    val entry = snapshot.getItemAtIndex(index)
+                    val offset = index - snapshot.currentIndex
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                            .background(if (offset == 0) palette.accentSoft else Color.Transparent)
+                            .clickable(enabled = offset != 0) {
+                                history = null
+                                val view = activeTab?.webView ?: return@clickable
+                                val live = view.copyBackForwardList()
+                                if (activeTab === pool.activeTab && live.currentIndex == snapshot.currentIndex &&
+                                    index < live.size && live.getItemAtIndex(index).url == entry.url
+                                ) view.goBackOrForward(offset)
+                            }.padding(horizontal = 20.dp, vertical = 12.dp)
+                    ) {
+                        Icon(when {
+                            offset < 0 -> BrowserIcons.ArrowLeft
+                            offset > 0 -> BrowserIcons.ArrowRight
+                            else -> BrowserIcons.Globe
+                        }, null, tint = palette.accent, modifier = Modifier.size(18.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(entry.title.orEmpty().ifBlank { entry.url }, fontSize = 14.sp, maxLines = 1,
+                                overflow = TextOverflow.Ellipsis)
+                            Text(entry.url, color = palette.textSecondary, fontSize = 12.sp,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        if (offset == 0) Text("当前页", color = palette.accent, fontSize = 12.sp)
+                    }
+                }
+            }
+        }
+    }
+
     Column(modifier = Modifier.fillMaxWidth().background(palette.barSurface)) {
         HorizontalDivider(thickness = 0.5.dp, color = palette.hairline)
         Row(
@@ -2256,22 +2328,31 @@ private fun FloatingCapsuleBottomDock(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            BrowserCircleIconButton(
-                icon = BrowserIcons.ArrowLeft,
-                contentDescription = "后退",
-                enabled = canGoBack,
-                size = 38.dp,
-                iconSize = 19.dp,
-                onClick = onBack
-            )
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier.size(40.dp).clip(CircleShape)
+                    .combinedClickable(
+                        enabled = canGoBack,
+                        onClick = onBack,
+                        onLongClickLabel = "查看当前标签页的浏览记录",
+                        onLongClick = if (!canShowHistory) null else ({
+                            val snapshot = activeTab?.webView?.copyBackForwardList()
+                            if (snapshot != null && snapshot.size > 1) history = snapshot
+                            else BrowserFeedbackController.show("当前标签页没有其他浏览记录")
+                        })
+                    ).semantics { contentDescription = "后退" }
+            ) {
+                Icon(BrowserIcons.ArrowLeft, null, tint = if (canGoBack) palette.textPrimary else palette.textTertiary,
+                    modifier = Modifier.size(20.dp))
+            }
 
             // Center Floating Domain / Search Capsule (supports horizontal swipe to switch adjacent tabs!)
-            val capsuleShape = RoundedCornerShape(21.dp)
+            val capsuleShape = RoundedCornerShape(22.dp)
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
                     .weight(1f)
-                    .height(41.dp)
+                    .height(44.dp)
                     .shadow(elevation = if (palette.isDark) 0.dp else 1.5.dp, shape = capsuleShape, clip = false)
                     .clip(capsuleShape)
                     .background(palette.pillSurface, capsuleShape)
@@ -2320,14 +2401,14 @@ private fun FloatingCapsuleBottomDock(
                     url.startsWith("https://") -> BrowserIcons.Lock to palette.textSecondary
                     else -> BrowserIcons.Globe to palette.textTertiary
                 }
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(30.dp)
-                        .browserBounceClick(scaleDown = 0.86f, shape = CircleShape, onClick = onTapShield)
-                ) {
-                    Icon(shieldIcon, contentDescription = "分流网关与站点保护", tint = shieldTint, modifier = Modifier.size(16.dp))
-                }
+                BrowserCircleIconButton(
+                    icon = shieldIcon,
+                    contentDescription = "分流网关与站点保护",
+                    contentColor = shieldTint,
+                    size = 36.dp,
+                    iconSize = 17.dp,
+                    onClick = onTapShield
+                )
 
                 // Clean Domain / Title Trigger + Subtle Incognito Badge
                 Row(
@@ -2335,8 +2416,16 @@ private fun FloatingCapsuleBottomDock(
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                     modifier = Modifier
                         .weight(1f)
-                        .height(41.dp)
-                        .clickable(onClick = onTapOmnibar)
+                        .height(44.dp)
+                        .combinedClickable(
+                            onClick = onTapOmnibar,
+                            onLongClickLabel = "复制网址",
+                            onLongClick = if (url.isBlank()) null else ({
+                                ctx.getSystemService(ClipboardManager::class.java)
+                                    ?.setPrimaryClip(ClipData.newPlainText("url", url))
+                                BrowserFeedbackController.show("已复制网址", BrowserToastKind.SUCCESS)
+                            })
+                        )
                         .padding(horizontal = 4.dp)
                 ) {
                     if (isIncognito) {
@@ -2362,37 +2451,28 @@ private fun FloatingCapsuleBottomDock(
                     )
                 }
 
-                // Voice Mic + Reload / Stop buttons inside right of capsule
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(29.dp)
-                        .browserBounceClick(scaleDown = 0.86f, shape = CircleShape, onClick = onTapVoiceMic)
-                ) {
-                    Icon(
-                        imageVector = BrowserIcons.Mic,
+                // On narrow screens the editor still provides voice input.
+                if (!compact || url.isBlank()) {
+                    BrowserCircleIconButton(
+                        icon = BrowserIcons.Mic,
                         contentDescription = "语音搜索",
-                        tint = palette.accent,
-                        modifier = Modifier.size(15.5.dp)
+                        contentColor = palette.accent,
+                        size = 36.dp,
+                        iconSize = 17.dp,
+                        onClick = onTapVoiceMic
                     )
                 }
                 if (url.isNotBlank()) {
                     val loading = activeTab?.isLoading == true
                     key(loading) {
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .size(36.dp)
-                                .browserBounceClick(scaleDown = 0.86f, shape = CircleShape, onClick = onReloadOrStop)
-                                .semantics { contentDescription = if (loading) "停止加载" else "刷新页面" }
-                        ) {
-                            Icon(
-                                imageVector = if (loading) BrowserIcons.Close else BrowserIcons.Refresh,
-                                contentDescription = null,
-                                tint = palette.textSecondary,
-                                modifier = Modifier.size(15.dp)
-                            )
-                        }
+                        BrowserCircleIconButton(
+                            icon = if (loading) BrowserIcons.Close else BrowserIcons.Refresh,
+                            contentDescription = if (loading) "停止加载" else "刷新页面",
+                            contentColor = palette.textSecondary,
+                            size = 36.dp,
+                            iconSize = 17.dp,
+                            onClick = onReloadOrStop
+                        )
                     }
                 }
             }
@@ -2407,8 +2487,8 @@ private fun FloatingCapsuleBottomDock(
             BrowserCircleIconButton(
                 icon = BrowserIcons.Sparkles,
                 contentDescription = "青简伴读与待审沉淀箱",
-                size = 38.dp,
-                iconSize = 18.5.dp,
+                size = 40.dp,
+                iconSize = 19.dp,
                 containerColor = palette.accentSoft,
                 contentColor = palette.accent,
                 badgeColor = companionBadgeColor,
@@ -2429,7 +2509,7 @@ private fun FloatingCapsuleBottomDock(
             BrowserCircleIconButton(
                 icon = BrowserIcons.MoreHorizontal,
                 contentDescription = "更多功能与主题",
-                size = 36.dp,
+                size = 40.dp,
                 iconSize = 19.dp,
                 badgeColor = if (hasReadyUpdate) palette.accent else null,
                 onClick = onOpenQuickMenu
@@ -3035,21 +3115,29 @@ private fun RouteErrorStateView(
 }
 
 @Composable
+private fun ContextTargetHeader(kind: String, target: String) {
+    val palette = BrowserTheme.colors
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text(kind, fontSize = 13.sp, color = palette.accent, fontWeight = FontWeight.SemiBold)
+        Text(target, fontSize = 12.sp, color = palette.textSecondary, maxLines = 2, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+@Composable
 private fun ContextMenuActionRow(
     icon: ImageVector,
     label: String,
     tint: Color = BrowserTheme.colors.textPrimary,
     onClick: () -> Unit
 ) {
-    BrowserSurfaceCard(
-        cornerRadius = 14.dp,
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
-        onClick = onClick
+    Row(
+        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(18.dp))
-            Text(label, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = tint)
-        }
+        Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp))
+        Text(label, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = tint)
     }
 }
 
