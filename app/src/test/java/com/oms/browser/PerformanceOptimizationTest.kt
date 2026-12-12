@@ -9,6 +9,7 @@ import com.oms.browser.protocol.BrowserAgentEngine
 import com.oms.browser.protocol.DEFAULT_ACTIVE_SNAPSHOT_TTL_MS
 import com.oms.browser.protocol.DurableProtocolStoreIo
 import com.oms.browser.protocol.ScopePolicy
+import com.oms.browser.proxy.RouteAction
 import com.oms.browser.ui.PdfBitmapCache
 import com.oms.browser.ui.defaultPdfBitmapCacheBudgetBytes
 import kotlinx.coroutines.delay
@@ -103,6 +104,67 @@ class PerformanceOptimizationTest {
             (0 until arr.length()).map { arr.getJSONObject(it).getString("url") }
         }
         assertTrue(recoveredUrls.contains("https://example.com/two"))
+    }
+
+    @Test
+    fun readingTabAndRoutingAreReadyWhileLibraryDatabaseIsBlocked() {
+        val app = RuntimeEnvironment.getApplication() as OmsBrowserApplication
+        val runtime = BrowserRuntimeHub(app)
+        File(app.filesDir, "state/tabs_state.json").writeText(
+            """{"activeTabId":"article","tabs":[{"tabId":"article","url":"https://reading.example.org/a","scrollY":320}]}"""
+        )
+        app.getSharedPreferences("oms_browser_prefs", Context.MODE_PRIVATE).edit()
+            .putString("cached_sub_raw", "proxies:\nrules:\n  - DOMAIN-SUFFIX,reading.example.org,PROXY")
+            .putBoolean("sub_rules_enabled", true)
+            .commit()
+
+        runtime.db.migrateLegacyStorageIfNeeded(
+            app.getSharedPreferences("oms_browser_prefs", Context.MODE_PRIVATE),
+            File(app.filesDir, "state/ambient_vault_queue.json")
+        )
+
+        // SQLiteOpenHelper takes this monitor when opening its database. Hold it while pumping
+        // Main so the test checks ordering independently of disk speed.
+        synchronized(runtime.db) {
+            runtime.initializeAsync()
+            val deadline = System.nanoTime() + 3_000_000_000L
+            while (runtime.tabPool.activeTabId == null && System.nanoTime() < deadline) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                Thread.sleep(10)
+            }
+            assertEquals("article", runtime.tabPool.activeTabId)
+            assertEquals(320, runtime.tabPool.activeTab?.pendingRestoreScrollY)
+            assertEquals(RouteAction.STRICT_PROXY, runtime.ruleEngine.decide("reading.example.org").action)
+            assertFalse(runtime.isPersistedStateLoaded)
+        }
+        val deadline = System.nanoTime() + 5_000_000_000L
+        while (!runtime.isPersistedStateLoaded && System.nanoTime() < deadline) {
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            Thread.sleep(10)
+        }
+        assertTrue(runtime.isPersistedStateLoaded)
+    }
+
+    @Test
+    fun firstActivityCanConsumeReadySessionWithoutWaitingForAnotherMainLoopTurn() {
+        val app = RuntimeEnvironment.getApplication() as OmsBrowserApplication
+        val runtime = BrowserRuntimeHub(app)
+        File(app.filesDir, "state/tabs_state.json").writeText(
+            """{"activeTabId":"saved","tabs":[{"tabId":"saved","url":"https://example.org/saved"}]}"""
+        )
+        runtime.initializeAsync()
+        // Simulate Activity.onCreate on the same main-loop turn, without draining posted callbacks.
+        val deadline = System.nanoTime() + 5_000_000_000L
+        while (runtime.tabPool.activeTabId == null && System.nanoTime() < deadline) {
+            runtime.applyPendingStartupNavigation()
+            Thread.sleep(10)
+        }
+        assertEquals("saved", runtime.tabPool.activeTabId)
+        val selected = runtime.tabPool.openHumanTab("", switchToTab = true)
+        runtime.applyPendingStartupNavigation()
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(selected.tabId, runtime.tabPool.activeTabId)
+        assertEquals(1, runtime.tabPool.tabs.count { it.tabId == "saved" })
     }
 
     @Test
