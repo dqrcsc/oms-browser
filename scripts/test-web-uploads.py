@@ -152,13 +152,14 @@ def main():
         rule = f"tcp:{port}"
         device.run("reverse", "--no-rebind", rule, rule)
         try:
+            device.shell("input", "keyevent", "KEYCODE_WAKEUP")
+            device.shell("wm", "dismiss-keyguard")
+            device.shell("mkdir", "-p", remote)
             for name, data in files.items():
                 path = Path(tmp.name)
                 path.write_bytes(data)
                 device.run("push", str(path), remote + "/" + name)
                 device.shell("am", "broadcast", "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE", "-d", "file://" + remote + "/" + name)
-            device.shell("input", "keyevent", "KEYCODE_WAKEUP")
-            device.shell("wm", "dismiss-keyguard")
             check(device, f"http://127.0.0.1:{port}", list(files), {k: hashlib.sha256(v).hexdigest() for k,v in files.items()}, server.results)
         finally:
             device.run("reverse", "--remove", rule)
