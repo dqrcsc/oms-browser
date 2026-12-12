@@ -50,7 +50,7 @@ class DailyBrowserV1FeaturesTest {
             })
         }
         pool.activeTabId = "tab1"
-        runtime.persistTabsState(captureNavigation = true)
+        runtime.persistTabsStateNow()
         val file = File(app.filesDir, "state/tabs_state.json")
         val state = JSONObject(file.readText())
         assertFalse(file.readText().contains("private.example"))
@@ -66,13 +66,13 @@ class DailyBrowserV1FeaturesTest {
             """{"activeTabId":"b","tabs":[{"tabId":"a","url":"https://example.org/a"},
                 {"tabId":"b","url":"https://example.org/b","scrollY":640}]}"""
         )
-        runtime.restoreTabsState()
+        runtime.restoreTabsStateFromCandidates(listOf(File(app.filesDir, "state/tabs_state.json").readText()))
         assertEquals("b", runtime.tabPool.activeTabId)
         val current = requireNotNull(runtime.tabPool.activeTab)
         assertEquals(640, current.pendingRestoreScrollY)
         assertNull(current.savedNavigation)
         assertTrue(runtime.tabPool.tabs.first().awaitingRestore)
-        runtime.persistTabsState()
+        runtime.persistTabsStateNow()
         assertEquals(640, JSONObject(File(app.filesDir, "state/tabs_state.json").readText())
             .getJSONArray("tabs").getJSONObject(1).getInt("scrollY"))
     }
@@ -88,7 +88,7 @@ class DailyBrowserV1FeaturesTest {
         assertTrue(incognitoTab.isIncognito)
 
         // Persist tabs state -> normal tab is saved, incognito tab MUST be excluded
-        runtime.persistTabsState()
+        runtime.persistTabsStateNow()
         val stateFile = File(app.filesDir, "state/tabs_state.json")
         assertTrue("tabs_state.json should exist", stateFile.exists())
         val parsed = JSONObject(stateFile.readText(Charsets.UTF_8))

@@ -55,6 +55,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableFloatStateOf
@@ -199,11 +200,17 @@ fun OmsBrowserScreen(
     }
 
     // Zero-disruption Ambient Dwell Watcher: requires foreground + active scroll or video engagement!
-    val activeTabEngaged = activeTab != null && AmbientVaultManager.shouldTriggerAmbientDwell(
-        scrollDeltaPx = activeTab.maxScrollDeltaPx,
-        isAppInForeground = runtime.isAppInForeground,
-        hasVideoProgress = activeTab.maxVideoWatchedSec >= 10
-    )
+    // Read through derivedStateOf: maxScrollDeltaPx changes on every scroll event, and reading it
+    // directly here would recompose this whole screen per frame instead of once when the flag flips.
+    val activeTabEngaged by remember(activeTab) {
+        derivedStateOf {
+            activeTab != null && AmbientVaultManager.shouldTriggerAmbientDwell(
+                scrollDeltaPx = activeTab.maxScrollDeltaPx,
+                isAppInForeground = runtime.isAppInForeground,
+                hasVideoProgress = activeTab.maxVideoWatchedSec >= 10
+            )
+        }
+    }
     LaunchedEffect(
         activeTab?.tabId,
         activeTab?.url,

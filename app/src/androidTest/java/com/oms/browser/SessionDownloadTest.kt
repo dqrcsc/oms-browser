@@ -2,6 +2,7 @@ package com.oms.browser
 
 import android.test.ActivityInstrumentationTestCase2
 import android.webkit.CookieManager
+import com.oms.browser.ipc.SessionDownloads
 import com.oms.browser.ipc.DownloadSessionException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -67,22 +68,34 @@ class SessionDownloadTest : ActivityInstrumentationTestCase2<MainActivity>(MainA
                         while (tab.title != "Attachment fixture" || tab.url != page || tab.isLoading || tab.webView?.url != page ||
                             !cookies.getCookie(page).orEmpty().contains("session_fixture=yes")) delay(50)
                     }
+                    // The production desktop path must reject this loopback fixture before asking for cookies.
+                    val blocked = runCatching {
+                        runtime.sessionDownloads.fetch("${site.origin}/direct.pdf", "direct.pdf", "", 4096, "test-mac")
+                    }.exceptionOrNull()
+                    assertTrue("Expected private-network denial, got $blocked", blocked is SecurityException)
+                    assertNull(runtime.sessionDownloads.pending)
+
+                    // Exercise the approval flow against the two in-process HTTP servers only.
+                    val sessions = SessionDownloads(pool) { url, limit, sessionCookies ->
+                        require(url.startsWith("${site.origin}/"))
+                        runtime.proxyGateway.executeControlledDownload(url, maxBytes = limit, sessionCookies = sessionCookies)
+                    }
                     suspend fun fetch(file: String, token: String = "", peer: String = "test-mac") =
-                        runtime.sessionDownloads.fetch("${site.origin}/$file", file, token, 4096, peer)
+                        sessions.fetch("${site.origin}/$file", file, token, 4096, peer)
                     suspend fun approval(file: String): String {
                         val ex = runCatching { fetch(file) }.exceptionOrNull() as DownloadSessionException
                         assertEquals("AWAITING_PHONE_APPROVAL", ex.response.getString("code"))
                         val token = ex.response.getString("sessionApproval")
                         val pending = runCatching { fetch(file, token) }.exceptionOrNull() as DownloadSessionException
                         assertEquals("AWAITING_PHONE_APPROVAL", pending.response.getString("code"))
-                        runtime.sessionDownloads.decide(token, true)
+                        sessions.decide(token, true)
                         return token
                     }
                     val first = runCatching { fetch("declined.pdf") }.exceptionOrNull() as DownloadSessionException
                     assertEquals("response=${first.response}; open=${tab in pool.humanTabs}; page=${tab.url}; web=${tab.webView?.url}; loading=${tab.isLoading}; error=${tab.loadError?.description}; hasCookie=${!cookies.getCookie(site.origin + "/declined.pdf").isNullOrBlank()}",
                         "AWAITING_PHONE_APPROVAL", first.response.optString("code"))
                     val declined = first.response.getString("sessionApproval")
-                    runtime.sessionDownloads.decide(declined, false)
+                    sessions.decide(declined, false)
                     val denied = runCatching { fetch("declined.pdf", declined) }.exceptionOrNull() as DownloadSessionException
                     assertEquals("SESSION_APPROVAL_INVALID", denied.response.getString("code"))
                     val direct = approval("direct.pdf")

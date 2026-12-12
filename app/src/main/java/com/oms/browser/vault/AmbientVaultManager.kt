@@ -109,7 +109,8 @@ class AmbientVaultManager(
     private val aiClient: BrowserAiClient,
     private val onRecordLocalCuratedNote: (title: String, url: String, summaryMd: String) -> Unit,
     private val db: OmsBrowserDb = OmsBrowserDb(appContext),
-    private val bridgeCall: (suspend (method: String, params: JSONObject) -> JSONObject)? = null
+    private val bridgeCall: (suspend (method: String, params: JSONObject) -> JSONObject)? = null,
+    loadOnInit: Boolean = true
 ) {
     val items = mutableStateListOf<PendingVaultReviewItem>()
     private val dismissedCanonicalUrls = LinkedHashSet<String>()
@@ -132,7 +133,9 @@ class AmbientVaultManager(
         }
 
     init {
-        reloadFromDb()
+        if (loadOnInit) {
+            reloadFromDb()
+        }
     }
 
     companion object {
@@ -883,11 +886,29 @@ class AmbientVaultManager(
         runCatching {
             val loadedItems = db.listAmbientItems()
             val loadedDismissed = db.listDismissedAmbientUrls()
-            items.clear()
-            items.addAll(loadedItems)
-            dismissedCanonicalUrls.clear()
-            dismissedCanonicalUrls.addAll(loadedDismissed)
+            applyLoadedFromDb(loadedItems, loadedDismissed)
         }
+    }
+
+    /**
+     * Applies DB-loaded records on the Main thread without clobbering items that were already
+     * captured or dismissed while asynchronous cold-start loading was in flight.
+     */
+    fun applyLoadedFromDb(
+        loadedItems: List<PendingVaultReviewItem>,
+        loadedDismissed: Collection<String>
+    ) {
+        val existingById = items.associateBy { it.captureId }
+        val merged = ArrayList<PendingVaultReviewItem>(items.size + loadedItems.size)
+        merged.addAll(items)
+        loadedItems.forEach { loaded ->
+            if (loaded.captureId !in existingById) {
+                merged.add(loaded)
+            }
+        }
+        items.clear()
+        items.addAll(merged)
+        dismissedCanonicalUrls.addAll(loadedDismissed)
     }
 
     private fun persistItemAsync(item: PendingVaultReviewItem) {

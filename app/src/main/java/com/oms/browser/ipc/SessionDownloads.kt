@@ -34,7 +34,14 @@ data class DownloadApproval(
 
 /** A paired desktop can fetch public files immediately. Using WebView credentials
  * requires a one-use approval for one file and one currently open human document. */
-class SessionDownloads(private val tabs: BrowserTabPool, private val gateway: BrowserStrictProxyGateway) {
+class SessionDownloads internal constructor(
+    private val tabs: BrowserTabPool,
+    private val download: (String, Int, ((String) -> String?)?) -> ControlledDownloadResult
+) {
+    constructor(tabs: BrowserTabPool, gateway: BrowserStrictProxyGateway) : this(tabs, { url, limit, cookies ->
+        gateway.executeControlledDownload(url, maxBytes = limit, sessionCookies = cookies, denyPrivateNetwork = true)
+    })
+
     var pending by mutableStateOf<DownloadApproval?>(null)
         private set
 
@@ -89,9 +96,7 @@ class SessionDownloads(private val tabs: BrowserTabPool, private val gateway: Br
 
         val result = withContext(Dispatchers.IO) {
             try {
-                gateway.executeControlledDownload(initialUrl = url, maxBytes = maxBytes,
-                    sessionCookies = if (grant == null) null else { hop -> CookieManager.getInstance().getCookie(hop) },
-                    denyPrivateNetwork = true)
+                download(url, maxBytes, if (grant == null) null else { hop -> CookieManager.getInstance().getCookie(hop) })
             } catch (e: DownloadHttpException) {
                 if (e.status == 401 || e.status == 403) null else throw e
             }

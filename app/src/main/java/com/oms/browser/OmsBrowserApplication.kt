@@ -29,6 +29,7 @@ import com.oms.browser.page.AdAndSchemeGuard
 import com.oms.browser.page.LReadSnapshot
 import com.oms.browser.protocol.BrowserAgentEngine
 import com.oms.browser.protocol.BrowserPersistentDiskState
+import com.oms.browser.protocol.DurableProtocolStoreIo
 import com.oms.browser.protocol.FaultInjectionController
 import com.oms.browser.protocol.QingJianPersistentDiskState
 import com.oms.browser.protocol.QingJianTaskCoordinator
@@ -50,6 +51,7 @@ import com.oms.core.proxy.SubscriptionParser
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -123,7 +125,7 @@ class BrowserRuntimeHub(private val appContext: Context) {
     val settings = BrowserSettingsStore(appContext)
     val aiClient = BrowserAiClient(appContext, proxyGateway)
     val otaManager = BrowserOtaManager(appContext, scope, proxyGateway)
-    val voiceController = VoiceCaptureController(appContext, scope)
+    val voiceController by lazy { VoiceCaptureController(appContext, scope) }
     val ambientVault = AmbientVaultManager(
         appContext = appContext,
         scope = scope,
@@ -133,7 +135,8 @@ class BrowserRuntimeHub(private val appContext: Context) {
             saveNoteToVault(title, url, summaryMd, handoffToQingJianApp = false)
         },
         db = db,
-        bridgeCall = hostBridge::call
+        bridgeCall = hostBridge::call,
+        loadOnInit = false
     )
     val vaultRelatedLookup = VaultRelatedLookupManager(
         scope = scope,
@@ -150,16 +153,37 @@ class BrowserRuntimeHub(private val appContext: Context) {
     val faultController = FaultInjectionController()
     val browserDisk = BrowserPersistentDiskState()
     val localCoordinatorDisk = QingJianPersistentDiskState()
+    private var loadingTabSession = false
+    private var deferredTabWrite = false
+    private val tabsFileLock = Any()
+    private val protocolFlushLock = Any()
+
+    @Volatile
+    private var tabsPersistJob: Job? = null
+
+    @Volatile
+    private var browserStateFlushJob: Job? = null
+
+    @Volatile
+    private var coordinatorStateFlushJob: Job? = null
+
+    internal var tabsPersistDebounceMs: Long = 450L
+    internal var protocolFlushDebounceMs: Long = 250L
+
     val agentEngine = BrowserAgentEngine(
         disk = browserDisk,
         faultController = faultController,
-        persistenceFile = File(stateDir, "browser_agent_state.json")
+        persistenceFile = File(stateDir, "browser_agent_state.json"),
+        loadOnInit = false,
+        persistScheduler = { flush -> scheduleProtocolFlush(isCoordinator = false, flush = flush) }
     )
     val localCoordinator = QingJianTaskCoordinator(
         disk = localCoordinatorDisk,
         browserEngine = agentEngine,
         faultController = faultController,
-        persistenceFile = File(stateDir, "coordinator_state.json")
+        persistenceFile = File(stateDir, "coordinator_state.json"),
+        loadOnInit = false,
+        persistScheduler = { flush -> scheduleProtocolFlush(isCoordinator = true, flush = flush) }
     )
 
     val tabPool = BrowserTabPool(appContext, this)
@@ -174,6 +198,10 @@ class BrowserRuntimeHub(private val appContext: Context) {
     val downloadsDir: File = File(appContext.filesDir, "downloads").apply { mkdirs() }
 
     private val proxyGateDeferred = CompletableDeferred<Boolean>()
+    private val persistedStateDeferred = CompletableDeferred<Boolean>()
+
+    var isPersistedStateLoaded by mutableStateOf(false)
+        private set
 
     var proxyOverrideSupported by mutableStateOf(false)
         private set
@@ -252,11 +280,15 @@ class BrowserRuntimeHub(private val appContext: Context) {
         .build()
 
     fun initializeAsync() {
-        loadPersistedState()
+        // Keep only tiny SharedPreferences rule reads on the main thread so the proxy gate knows
+        // immediately whether strict proxy rules exist; heavy DB, subscription, and JSON I/O run on IO.
+        loadFastSyncRulesFromPrefs()
         refreshDefaultBrowserState()
         detectWebViewPackage()
-        restoreTabsState()
+        loadingTabSession = true
         registerNetworkSwitchCallback()
+
+        startAsyncPersistedStateLoad()
 
         val supported = WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)
         proxyOverrideSupported = supported
@@ -301,6 +333,8 @@ class BrowserRuntimeHub(private val appContext: Context) {
     }
 
     suspend fun awaitProxyGateReady(): Boolean = proxyGateDeferred.await()
+
+    suspend fun awaitPersistedStateLoaded(): Boolean = persistedStateDeferred.await()
 
     fun refreshDefaultBrowserState() {
         isDefaultBrowser = DefaultBrowserHelper.isDefaultBrowser(appContext)
@@ -394,8 +428,8 @@ class BrowserRuntimeHub(private val appContext: Context) {
                 .putString("cached_sub_raw", rawText)
                 .putBoolean("sub_rules_enabled", enableSubRules)
                 .apply()
-            proxyStateVersion++
             scope.launch {
+                proxyStateVersion++
                 probeAllProxyNodes()
             }
         }
@@ -735,7 +769,62 @@ class BrowserRuntimeHub(private val appContext: Context) {
         return item
     }
 
-    fun persistTabsState(captureNavigation: Boolean = false) {
+    private fun scheduleProtocolFlush(isCoordinator: Boolean, flush: () -> Unit) {
+        synchronized(protocolFlushLock) {
+            if (isCoordinator) {
+                coordinatorStateFlushJob?.cancel()
+                coordinatorStateFlushJob = scope.launch(Dispatchers.IO) {
+                    delay(protocolFlushDebounceMs)
+                    runCatching { flush() }
+                }
+            } else {
+                browserStateFlushJob?.cancel()
+                browserStateFlushJob = scope.launch(Dispatchers.IO) {
+                    delay(protocolFlushDebounceMs)
+                    runCatching { flush() }
+                }
+            }
+        }
+    }
+
+    /** Immediately writes pending protocol states off the main thread (e.g. on Activity.onPause). */
+    fun flushProtocolStatesAsync() {
+        synchronized(protocolFlushLock) {
+            browserStateFlushJob?.cancel()
+            coordinatorStateFlushJob?.cancel()
+            browserStateFlushJob = scope.launch(Dispatchers.IO) {
+                runCatching { agentEngine.flushToDisk() }
+            }
+            coordinatorStateFlushJob = scope.launch(Dispatchers.IO) {
+                runCatching { localCoordinator.flushToDisk() }
+            }
+        }
+    }
+
+    /** Purges expired agent snapshots and deletes their orphaned `.md` files off the main thread. */
+    fun purgeExpiredAgentSnapshotsAsync() {
+        scope.launch(Dispatchers.IO) {
+            runCatching { purgeExpiredAgentSnapshotsBlocking() }
+        }
+    }
+
+    internal fun purgeExpiredAgentSnapshotsBlocking(): Int {
+        val purged = agentEngine.purgeExpiredSnapshots()
+        val purgedIds = agentEngine.purgedSnapshotIdsSnapshot()
+        if (purgedIds.isNotEmpty()) {
+            purgedIds.forEach { sid ->
+                val safe = sid.replace(Regex("""[^a-zA-Z0-9._-]"""), "_")
+                runCatching { File(snapshotsDir, "$safe.md").takeIf { it.exists() }?.delete() }
+            }
+        }
+        return purged
+    }
+
+    private fun captureTabsStateJson(captureNavigation: Boolean = false): String? {
+        if (loadingTabSession) {
+            deferredTabWrite = true
+            return null
+        }
         val arr = JSONArray()
         val persistedIds = HashSet<String>()
         val keep = tabPool.tabs.filter { !it.isIncognito && (it.url.isNotBlank() || it.plane == TabPlane.AGENT) }
@@ -760,68 +849,102 @@ class BrowserRuntimeHub(private val appContext: Context) {
             )
         }
         val activeToSave = tabPool.activeTabId?.takeIf { it in persistedIds } ?: ""
-        val root = JSONObject()
+        return JSONObject()
             .put("activeTabId", activeToSave)
             .put("tabs", arr)
-        val target = android.util.AtomicFile(File(stateDir, "tabs_state.json"))
-        runCatching {
-            val stream = target.startWrite()
-            try {
-                stream.write(root.toString().toByteArray(Charsets.UTF_8))
-                target.finishWrite(stream)
-            } catch (e: Exception) {
-                target.failWrite(stream)
-                throw e
+            .toString()
+    }
+
+    private fun writeTabsStateAtomically(json: String) {
+        synchronized(tabsFileLock) {
+            runCatching {
+                DurableProtocolStoreIo.writeAtomicText(File(stateDir, "tabs_state.json"), json)
             }
         }
     }
 
-    internal fun restoreTabsState() {
-        if (tabPool.tabs.isNotEmpty()) return
-        val file = File(stateDir, "tabs_state.json")
-        runCatching {
-            val root = JSONObject(android.util.AtomicFile(file).readFully().toString(Charsets.UTF_8))
-            val arr = root.optJSONArray("tabs") ?: return
-            for (i in 0 until arr.length()) {
-                val o = arr.optJSONObject(i) ?: continue
-                val url = o.optString("url")
-                if (url.isBlank()) continue
-                val plane = runCatching { TabPlane.valueOf(o.optString("plane", "HUMAN")) }.getOrDefault(TabPlane.HUMAN)
-                val item = BrowserTabItem(
-                    tabId = o.optString("tabId", "restored_$i"),
-                    plane = plane,
-                    initialUrl = url,
-                    boundTaskId = o.optString("boundTaskId").takeIf { it.isNotEmpty() },
-                    boundPageId = o.optString("boundPageId").takeIf { it.isNotEmpty() }
-                ).apply {
-                    title = o.optString("title", url)
-                    lastScrollY = o.optInt("scrollY", 0)
-                    pendingRestoreScrollY = lastScrollY
-                    lastSelectedAt = o.optLong("lastSelectedAt")
-                    savedNavigation = o.optJSONObject("navigation")
-                    savedNavigationUrl = url
-                    awaitingRestore = true
-                    desktopMode = o.optBoolean("desktopMode", false)
-                    awaitingHumanLogin = o.optBoolean("awaitingLogin", false)
+    /**
+     * Captures a lightweight snapshot on the calling thread and coalesces disk writes onto
+     * [Dispatchers.IO] so rapid tab/navigation callbacks never block the UI thread.
+     */
+    fun persistTabsState() {
+        val snapshot = captureTabsStateJson() ?: return
+        tabsPersistJob?.cancel()
+        tabsPersistJob = scope.launch(Dispatchers.IO) {
+            delay(tabsPersistDebounceMs)
+            writeTabsStateAtomically(snapshot)
+        }
+    }
+
+    /** Writes the latest tab snapshot off the main thread without debounce (for onPause). */
+    fun flushTabsStateAsync() {
+        val snapshot = captureTabsStateJson(captureNavigation = true) ?: return
+        tabsPersistJob?.cancel()
+        tabsPersistJob = scope.launch(Dispatchers.IO) {
+            writeTabsStateAtomically(snapshot)
+        }
+    }
+
+    /** Writes the latest tab snapshot synchronously (for simulated process death and tests). */
+    fun persistTabsStateNow() {
+        // The process-death drill can run before async startup has finished.
+        if (loadingTabSession) {
+            restoreTabsStateFromCandidates(DurableProtocolStoreIo.readPrimaryThenBackup(File(stateDir, "tabs_state.json")))
+            loadingTabSession = false
+            deferredTabWrite = false
+        }
+        val snapshot = captureTabsStateJson(captureNavigation = true) ?: return
+        tabsPersistJob?.cancel()
+        tabsPersistJob = null
+        writeTabsStateAtomically(snapshot)
+    }
+
+    internal fun restoreTabsStateFromCandidates(candidates: List<String>) {
+        if (candidates.isNotEmpty()) {
+            val root = candidates.firstNotNullOfOrNull { raw ->
+                runCatching { JSONObject(raw) }.getOrNull()
+            }
+            val arr = root?.optJSONArray("tabs")
+            if (root != null && arr != null) {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val url = o.optString("url")
+                    if (url.isBlank()) continue
+                    val plane = runCatching { TabPlane.valueOf(o.optString("plane", "HUMAN")) }.getOrDefault(TabPlane.HUMAN)
+                    val tabId = o.optString("tabId", "restored_$i")
+                    if (tabPool.tabs.any { it.tabId == tabId }) continue
+                    val item = BrowserTabItem(
+                        tabId = tabId,
+                        plane = plane,
+                        initialUrl = url,
+                        boundTaskId = o.optString("boundTaskId").takeIf { it.isNotEmpty() },
+                        boundPageId = o.optString("boundPageId").takeIf { it.isNotEmpty() }
+                    ).apply {
+                        title = o.optString("title", url)
+                        lastScrollY = o.optInt("scrollY", 0)
+                        pendingRestoreScrollY = lastScrollY
+                        lastSelectedAt = o.optLong("lastSelectedAt")
+                        savedNavigation = o.optJSONObject("navigation")
+                        savedNavigationUrl = url
+                        awaitingRestore = true
+                        desktopMode = o.optBoolean("desktopMode", false)
+                        awaitingHumanLogin = o.optBoolean("awaitingLogin", false)
+                    }
+                    tabPool.tabs.add(item)
                 }
-                tabPool.tabs.add(item)
-            }
-            val savedActive = root.optString("activeTabId")
-            val active = tabPool.tabs.firstOrNull { it.tabId == savedActive }
-                ?: tabPool.humanTabs.lastOrNull()
-                ?: tabPool.tabs.lastOrNull()
-            if (active != null) {
-                tabPool.activeTabId = active.tabId
-                tabPool.resumeRestoredTab(active)
-            }
-            // Reconcile any unfinished tasks in localCoordinator after cold restart!
-            localCoordinator.allTasksSnapshot().forEach { task ->
-                localCoordinator.recoverTaskAfterRestart(task.taskId)
+                val savedActive = root.optString("activeTabId")
+                val active = tabPool.tabs.firstOrNull { it.tabId == savedActive }
+                    ?: tabPool.humanTabs.lastOrNull()
+                    ?: tabPool.tabs.lastOrNull()
+                if (tabPool.activeTabId == null && active != null) {
+                    tabPool.activeTabId = active.tabId
+                    tabPool.resumeRestoredTab(active)
+                }
             }
         }
     }
 
-    private fun loadPersistedState() {
+    private fun loadFastSyncRulesFromPrefs() {
         prefs.getString("host_rules_v2", null)?.let { ruleEngine.loadSerializedRules(it) }
         if (ruleEngine.listUserRules().isEmpty()) {
             listOf(
@@ -846,38 +969,120 @@ class BrowserRuntimeHub(private val appContext: Context) {
         prefs.getString("site_ad_exceptions", null)?.split(',')?.filter { it.isNotBlank() }?.forEach {
             adAndSchemeGuard.addSiteException(it)
         }
-        val subRulesEnabled = prefs.getBoolean("sub_rules_enabled", false)
-        prefs.getString("cached_sub_raw", null)?.takeIf { it.isNotBlank() }?.let { raw ->
-            val bundle = SubscriptionParser.parseSubscriptionText(raw, source = "CACHED")
-            val cleanNodes = bundle.nodes.map { BrowserStrictProxyGateway.sanitizeNodeForBrowser(it) }
-            router.updateNodes(cleanNodes, bundle.rules, bundle.clockOffsetSec)
-            ruleEngine.updateSubscriptionRules(bundle.rules)
-            ruleEngine.subscriptionRulesEnabled = subRulesEnabled
-            prefs.getString("pinned_node_key", null)?.takeIf { it.isNotBlank() }?.let { pin ->
-                router.setRoutingPolicy("manual", pin)
+    }
+
+    private data class ColdStartLoadedData(
+        val subCleanNodes: List<com.oms.core.proxy.ProxyNode>,
+        val subRules: List<String>,
+        val subClockOffsetSec: Int,
+        val subRulesEnabled: Boolean,
+        val pinnedNodeKey: String?,
+        val bookmarks: List<BookmarkEntry>,
+        val history: List<HistoryEntry>,
+        val vaultNotes: List<VaultCuratedNote>,
+        val ambientItems: List<com.oms.browser.vault.PendingVaultReviewItem>,
+        val ambientDismissed: Collection<String>,
+        val tabStateCandidates: List<String>
+    )
+
+    private fun startAsyncPersistedStateLoad() {
+        scope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                runCatching { agentEngine.ensureLoaded() }
+                runCatching { localCoordinator.ensureLoaded() }
+                runCatching { purgeExpiredAgentSnapshotsBlocking() }
+
+                val subRulesEnabled = prefs.getBoolean("sub_rules_enabled", false)
+                val pinnedNodeKey = prefs.getString("pinned_node_key", null)?.takeIf { it.isNotBlank() }
+                var subCleanNodes = emptyList<com.oms.core.proxy.ProxyNode>()
+                var subRules = emptyList<String>()
+                var subClockOffsetSec = 0
+                runCatching {
+                    prefs.getString("cached_sub_raw", null)?.takeIf { it.isNotBlank() }?.let { raw ->
+                        val bundle = SubscriptionParser.parseSubscriptionText(raw, source = "CACHED")
+                        subCleanNodes = bundle.nodes.map { BrowserStrictProxyGateway.sanitizeNodeForBrowser(it) }
+                        subRules = bundle.rules
+                        subClockOffsetSec = bundle.clockOffsetSec
+                    }
+                }
+
+                runCatching {
+                    db.migrateLegacyStorageIfNeeded(prefs, File(stateDir, "ambient_vault_queue.json"))
+                }
+                val loadedBookmarks = runCatching { db.listBookmarks() }.getOrDefault(emptyList())
+                val loadedHistory = runCatching { db.listHistory() }.getOrDefault(emptyList())
+                val loadedNotes = runCatching { db.listVaultNotes() }.getOrDefault(emptyList())
+                val loadedAmbient = runCatching { db.listAmbientItems() }.getOrDefault(emptyList())
+                val loadedDismissed = runCatching { db.listDismissedAmbientUrls() }.getOrDefault(emptySet())
+                val tabCandidates = runCatching {
+                    DurableProtocolStoreIo.readPrimaryThenBackup(File(stateDir, "tabs_state.json"))
+                }.getOrDefault(emptyList())
+
+                ColdStartLoadedData(
+                    subCleanNodes = subCleanNodes,
+                    subRules = subRules,
+                    subClockOffsetSec = subClockOffsetSec,
+                    subRulesEnabled = subRulesEnabled,
+                    pinnedNodeKey = pinnedNodeKey,
+                    bookmarks = loadedBookmarks,
+                    history = loadedHistory,
+                    vaultNotes = loadedNotes,
+                    ambientItems = loadedAmbient,
+                    ambientDismissed = loadedDismissed,
+                    tabStateCandidates = tabCandidates
+                )
             }
-            proxyStateVersion++
-            if (cleanNodes.isNotEmpty()) {
-                scope.launch { probeAllProxyNodes() }
+
+            // Apply loaded state back on Main without clobbering entries created during startup.
+            if (loaded.subCleanNodes.isNotEmpty() || loaded.subRules.isNotEmpty()) {
+                if (router.allNodesSnapshot().isEmpty()) {
+                    router.updateNodes(loaded.subCleanNodes, loaded.subRules, loaded.subClockOffsetSec)
+                    ruleEngine.updateSubscriptionRules(loaded.subRules)
+                    ruleEngine.subscriptionRulesEnabled = loaded.subRulesEnabled
+                    loaded.pinnedNodeKey?.let { pin -> router.setRoutingPolicy("manual", pin) }
+                    proxyStateVersion++
+                    if (loaded.subCleanNodes.isNotEmpty()) {
+                        scope.launch { probeAllProxyNodes() }
+                    }
+                }
+            }
+
+            mergeUniquePreservingNew(bookmarks, loaded.bookmarks) { it.url }
+            mergeUniquePreservingNew(history, loaded.history) { it.url }
+            mergeUniquePreservingNew(curatedVaultNotes, loaded.vaultNotes) { it.id }
+            ambientVault.applyLoadedFromDb(loaded.ambientItems, loaded.ambientDismissed)
+
+            // A cold VIEW intent may already have opened a tab during the disk read.
+            if (loadingTabSession) {
+                restoreTabsStateFromCandidates(loaded.tabStateCandidates)
+                loadingTabSession = false
+            }
+            localCoordinator.allTasksSnapshot().forEach { task ->
+                localCoordinator.recoverTaskAfterRestart(task.taskId)
+            }
+            if (deferredTabWrite) {
+                deferredTabWrite = false
+                flushTabsStateAsync()
+            }
+            isPersistedStateLoaded = true
+            if (!persistedStateDeferred.isCompleted) {
+                persistedStateDeferred.complete(true)
+            }
+            snapshotMonitor.reloadFromDbAsync()
+        }
+    }
+
+    private fun <T, K> mergeUniquePreservingNew(
+        target: androidx.compose.runtime.snapshots.SnapshotStateList<T>,
+        loaded: List<T>,
+        keySelector: (T) -> K
+    ) {
+        val existingKeys = target.mapTo(HashSet(target.size)) { keySelector(it) }
+        loaded.forEach { item ->
+            if (keySelector(item) !in existingKeys) {
+                target.add(item)
             }
         }
-        runCatching {
-            db.migrateLegacyStorageIfNeeded(prefs, File(stateDir, "ambient_vault_queue.json"))
-        }
-        runCatching {
-            bookmarks.clear()
-            bookmarks.addAll(db.listBookmarks())
-        }
-        runCatching {
-            history.clear()
-            history.addAll(db.listHistory())
-        }
-        runCatching {
-            curatedVaultNotes.clear()
-            curatedVaultNotes.addAll(db.listVaultNotes())
-        }
-        ambientVault.reloadFromDb()
-        snapshotMonitor.reloadFromDbAsync()
     }
 
     fun persistSiteAdExceptions() {

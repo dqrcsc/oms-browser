@@ -40,6 +40,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -71,17 +72,70 @@ import kotlinx.coroutines.withContext
 import com.oms.browser.pdf.PdfPreviewFile
 import kotlin.math.roundToInt
 
-private class PdfRendererSession(preview: PdfPreviewFile) {
+internal fun defaultPdfBitmapCacheBudgetBytes(
+    maxMemoryBytes: Long = Runtime.getRuntime().maxMemory()
+): Int = (maxMemoryBytes / 8L)
+    .coerceIn(8L * 1024L * 1024L, 48L * 1024L * 1024L)
+    .toInt()
+
+/**
+ * Byte-budgeted LRU cache for rendered PDF page bitmaps (tracked in KiB to avoid int overflow).
+ * Prevents high-DPI zoomed bitmaps (up to ~30 MiB each) from causing OOM when capped only by count.
+ */
+internal class PdfBitmapCache(
+    maxBytes: Int = defaultPdfBitmapCacheBudgetBytes()
+) {
+    private val cache = object : LruCache<String, Bitmap>((maxBytes / 1024).coerceAtLeast(1)) {
+        override fun sizeOf(key: String, value: Bitmap): Int =
+            (value.allocationByteCount / 1024).coerceAtLeast(1)
+    }
+
+    fun get(key: String): Bitmap? = cache.get(key)
+
+    fun put(key: String, bitmap: Bitmap) {
+        cache.put(key, bitmap)
+    }
+
+    fun evictAll() {
+        cache.evictAll()
+    }
+
+    /** Drops cached bitmaps rendered for previous zoom widths so zoom changes free memory promptly. */
+    fun evictOtherWidths(keepWidthPx: Int) {
+        val suffix = "_$keepWidthPx"
+        for (key in cache.snapshot().keys) {
+            if (!key.endsWith(suffix)) {
+                cache.remove(key)
+            }
+        }
+    }
+
+    fun sizeKb(): Int = cache.size()
+
+    fun maxSizeKb(): Int = cache.maxSize()
+
+    fun entryCount(): Int = cache.snapshot().size
+}
+
+private class PdfRendererSession(private val preview: PdfPreviewFile) {
     private val mutex = Mutex()
     private var pfd: ParcelFileDescriptor? = null
     private var renderer: PdfRenderer? = null
+    private var openAttempted: Boolean = false
 
     @Volatile
     private var closed: Boolean = false
 
-    val pageCount: Int
+    var openedPageCount by mutableIntStateOf(0)
+        private set
 
-    init {
+    var openFailed by mutableStateOf(false)
+        private set
+
+    private suspend fun ensureOpenedLocked(): Boolean {
+        if (closed) return false
+        if (openAttempted) return renderer != null
+        openAttempted = true
         var openedPfd: ParcelFileDescriptor? = null
         var openedRenderer: PdfRenderer? = null
         var count = 0
@@ -96,15 +150,35 @@ private class PdfRendererSession(preview: PdfPreviewFile) {
             openedPfd = null
             count = 0
         }
+        if (closed) {
+            runCatching { openedRenderer?.close() }
+            runCatching { openedPfd?.close() }
+            return false
+        }
         pfd = openedPfd
         renderer = openedRenderer
-        pageCount = count
+        val failed = openedRenderer == null || count <= 0
+        withContext(Dispatchers.Main.immediate) {
+            openedPageCount = count
+            openFailed = failed
+        }
+        return !failed
+    }
+
+    suspend fun open() {
+        if (closed) return
+        withContext(Dispatchers.IO) {
+            mutex.withLock {
+                ensureOpenedLocked()
+            }
+        }
     }
 
     suspend fun renderPage(pageIndex: Int, targetWidthPx: Int): Bitmap? {
-        if (closed || pageIndex < 0 || pageIndex >= pageCount) return null
+        if (closed || pageIndex < 0) return null
         return withContext(Dispatchers.IO) {
             mutex.withLock {
+                if (!ensureOpenedLocked()) return@withLock null
                 val r = renderer
                 if (closed || r == null || pageIndex < 0 || pageIndex >= r.pageCount) {
                     return@withLock null
@@ -210,8 +284,10 @@ fun PdfReaderViewport(
     var zoomFactor by remember(pdfState.preview) { mutableFloatStateOf(1.0f) }
 
     val session = remember(pdfState.preview) { PdfRendererSession(pdfState.preview) }
-    val bitmapCache = remember(pdfState.preview) {
-        object : LruCache<String, Bitmap>(6) {}
+    val bitmapCache = remember(pdfState.preview) { PdfBitmapCache() }
+
+    LaunchedEffect(session) {
+        session.open()
     }
 
     DisposableEffect(session) {
@@ -221,7 +297,11 @@ fun PdfReaderViewport(
         }
     }
 
-    val totalVisualPages = if (session.pageCount > 0) session.pageCount else pdfState.pageCount
+    val totalVisualPages = when {
+        session.openFailed -> 0
+        session.openedPageCount > 0 -> session.openedPageCount
+        else -> pdfState.pageCount
+    }
     val totalPages = totalVisualPages.coerceAtLeast(1)
 
     val visualListState = rememberLazyListState()
@@ -460,6 +540,10 @@ fun PdfReaderViewport(
                     val zoomedWidthDp = baseWidthDp * zoomFactor
                     val renderWidthPx = with(density) { zoomedWidthDp.toPx().roundToInt() }.coerceIn(480, 2200)
 
+                    LaunchedEffect(bitmapCache, renderWidthPx) {
+                        bitmapCache.evictOtherWidths(renderWidthPx)
+                    }
+
                     LazyColumn(
                         state = visualListState,
                         modifier = Modifier
@@ -489,7 +573,7 @@ fun PdfReaderViewport(
 @Composable
 private fun PdfRenderedPageCard(
     session: PdfRendererSession,
-    bitmapCache: LruCache<String, Bitmap>,
+    bitmapCache: PdfBitmapCache,
     pageIndex: Int,
     totalPages: Int,
     zoomedWidthDp: androidx.compose.ui.unit.Dp,
