@@ -12,8 +12,8 @@ android {
         testInstrumentationRunner = "android.test.InstrumentationTestRunner"
         minSdk = 30
         targetSdk = 34
-        versionCode = 16
-        versionName = "1.2.0"
+        versionCode = 17
+        versionName = "1.2.1"
     }
 
     // Identical signing resolution to `com.oms.client` (OneMoreStep) so `protectionLevel="signature"`

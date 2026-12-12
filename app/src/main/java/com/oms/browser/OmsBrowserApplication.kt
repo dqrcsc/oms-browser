@@ -63,6 +63,7 @@ import org.json.JSONObject
 import java.io.File
 import java.net.Proxy
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 data class BookmarkEntry(
     val url: String,
@@ -153,6 +154,7 @@ class BrowserRuntimeHub(private val appContext: Context) {
     val faultController = FaultInjectionController()
     val browserDisk = BrowserPersistentDiskState()
     val localCoordinatorDisk = QingJianPersistentDiskState()
+    private val pendingStartupNavigation = AtomicReference<StartupNavigation?>()
     private var loadingTabSession = false
     private var deferredTabWrite = false
     private val tabsFileLock = Any()
@@ -971,19 +973,48 @@ class BrowserRuntimeHub(private val appContext: Context) {
         }
     }
 
-    private data class ColdStartLoadedData(
+    private data class StartupNavigation(
         val subCleanNodes: List<com.oms.core.proxy.ProxyNode>,
         val subRules: List<String>,
         val subClockOffsetSec: Int,
         val subRulesEnabled: Boolean,
         val pinnedNodeKey: String?,
+        val tabStateCandidates: List<String>
+    )
+
+    private data class ColdStartLoadedData(
         val bookmarks: List<BookmarkEntry>,
         val history: List<HistoryEntry>,
         val vaultNotes: List<VaultCuratedNote>,
         val ambientItems: List<com.oms.browser.vault.PendingVaultReviewItem>,
-        val ambientDismissed: Collection<String>,
-        val tabStateCandidates: List<String>
+        val ambientDismissed: Collection<String>
     )
+
+    /** Called on Main. The activity can consume a completed disk read before composing its first screen. */
+    internal fun applyPendingStartupNavigation() {
+        val loaded = pendingStartupNavigation.getAndSet(null) ?: return
+        if (loaded.subCleanNodes.isNotEmpty() || loaded.subRules.isNotEmpty()) {
+            if (router.allNodesSnapshot().isEmpty()) {
+                router.updateNodes(loaded.subCleanNodes, loaded.subRules, loaded.subClockOffsetSec)
+                ruleEngine.updateSubscriptionRules(loaded.subRules)
+                ruleEngine.subscriptionRulesEnabled = loaded.subRulesEnabled
+                loaded.pinnedNodeKey?.let { pin -> router.setRoutingPolicy("manual", pin) }
+                proxyStateVersion++
+                if (loaded.subCleanNodes.isNotEmpty()) {
+                    scope.launch { probeAllProxyNodes() }
+                }
+            }
+        }
+        // A cold VIEW intent may already have opened a tab during the disk read.
+        if (loadingTabSession) {
+            restoreTabsStateFromCandidates(loaded.tabStateCandidates)
+            loadingTabSession = false
+        }
+        if (deferredTabWrite) {
+            deferredTabWrite = false
+            flushTabsStateAsync()
+        }
+    }
 
     private fun startAsyncPersistedStateLoad() {
         scope.launch {
@@ -1009,60 +1040,43 @@ class BrowserRuntimeHub(private val appContext: Context) {
                 runCatching {
                     db.migrateLegacyStorageIfNeeded(prefs, File(stateDir, "ambient_vault_queue.json"))
                 }
-                val loadedBookmarks = runCatching { db.listBookmarks() }.getOrDefault(emptyList())
-                val loadedHistory = runCatching { db.listHistory() }.getOrDefault(emptyList())
-                val loadedNotes = runCatching { db.listVaultNotes() }.getOrDefault(emptyList())
-                val loadedAmbient = runCatching { db.listAmbientItems() }.getOrDefault(emptyList())
-                val loadedDismissed = runCatching { db.listDismissedAmbientUrls() }.getOrDefault(emptySet())
                 val tabCandidates = runCatching {
                     DurableProtocolStoreIo.readPrimaryThenBackup(File(stateDir, "tabs_state.json"))
                 }.getOrDefault(emptyList())
 
-                ColdStartLoadedData(
+                pendingStartupNavigation.set(StartupNavigation(
                     subCleanNodes = subCleanNodes,
                     subRules = subRules,
                     subClockOffsetSec = subClockOffsetSec,
                     subRulesEnabled = subRulesEnabled,
                     pinnedNodeKey = pinnedNodeKey,
+                    tabStateCandidates = tabCandidates
+                ))
+                scope.launch { applyPendingStartupNavigation() }
+
+                val loadedBookmarks = runCatching { db.listBookmarks() }.getOrDefault(emptyList())
+                val loadedHistory = runCatching { db.listHistory() }.getOrDefault(emptyList())
+                val loadedNotes = runCatching { db.listVaultNotes() }.getOrDefault(emptyList())
+                val loadedAmbient = runCatching { db.listAmbientItems() }.getOrDefault(emptyList())
+                val loadedDismissed = runCatching { db.listDismissedAmbientUrls() }.getOrDefault(emptySet())
+                ColdStartLoadedData(
                     bookmarks = loadedBookmarks,
                     history = loadedHistory,
                     vaultNotes = loadedNotes,
                     ambientItems = loadedAmbient,
-                    ambientDismissed = loadedDismissed,
-                    tabStateCandidates = tabCandidates
+                    ambientDismissed = loadedDismissed
                 )
             }
 
             // Apply loaded state back on Main without clobbering entries created during startup.
-            if (loaded.subCleanNodes.isNotEmpty() || loaded.subRules.isNotEmpty()) {
-                if (router.allNodesSnapshot().isEmpty()) {
-                    router.updateNodes(loaded.subCleanNodes, loaded.subRules, loaded.subClockOffsetSec)
-                    ruleEngine.updateSubscriptionRules(loaded.subRules)
-                    ruleEngine.subscriptionRulesEnabled = loaded.subRulesEnabled
-                    loaded.pinnedNodeKey?.let { pin -> router.setRoutingPolicy("manual", pin) }
-                    proxyStateVersion++
-                    if (loaded.subCleanNodes.isNotEmpty()) {
-                        scope.launch { probeAllProxyNodes() }
-                    }
-                }
-            }
-
+            applyPendingStartupNavigation()
             mergeUniquePreservingNew(bookmarks, loaded.bookmarks) { it.url }
             mergeUniquePreservingNew(history, loaded.history) { it.url }
             mergeUniquePreservingNew(curatedVaultNotes, loaded.vaultNotes) { it.id }
             ambientVault.applyLoadedFromDb(loaded.ambientItems, loaded.ambientDismissed)
 
-            // A cold VIEW intent may already have opened a tab during the disk read.
-            if (loadingTabSession) {
-                restoreTabsStateFromCandidates(loaded.tabStateCandidates)
-                loadingTabSession = false
-            }
             localCoordinator.allTasksSnapshot().forEach { task ->
                 localCoordinator.recoverTaskAfterRestart(task.taskId)
-            }
-            if (deferredTabWrite) {
-                deferredTabWrite = false
-                flushTabsStateAsync()
             }
             isPersistedStateLoaded = true
             if (!persistedStateDeferred.isCompleted) {

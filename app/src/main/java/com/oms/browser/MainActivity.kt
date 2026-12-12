@@ -89,6 +89,7 @@ class MainActivity : ComponentActivity() {
         BrowserThemeController.ensureLoaded(this)
         runtime.refreshDefaultBrowserState()
         if (savedInstanceState == null) handleIncomingIntent(intent, runtime)
+        runtime.applyPendingStartupNavigation()
 
         setContent {
             BrowserThemeRoot(

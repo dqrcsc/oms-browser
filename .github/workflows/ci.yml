@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Unit tests and APK builds
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      # settings.gradle.kts includes ../one_more_step/android-app/core/net-proxy, so both
+      # repositories are checked out side by side inside the workspace.
+      - name: Check out browser
+        uses: actions/checkout@v4
+        with:
+          path: browser_for_ai
+
+      - name: Read pinned QingJian commit
+        id: netproxy
+        run: echo "ref=$(tr -d '[:space:]' < browser_for_ai/.github/net-proxy.ref)" >> "$GITHUB_OUTPUT"
+
+      - name: Check out QingJian net-proxy at the pinned commit
+        uses: actions/checkout@v4
+        with:
+          repository: dqrcsc/one-more-step
+          ref: ${{ steps.netproxy.outputs.ref }}
+          path: one_more_step
+          sparse-checkout: android-app/core/net-proxy
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run JVM tests and build Debug/Release APKs
+        working-directory: browser_for_ai
+        # Release falls back to the debug signing config on CI; no secrets are needed or used.
+        run: ./gradlew --no-daemon test assembleDebug assembleRelease
+
+      - name: Upload test reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports
+          path: |
+            browser_for_ai/**/build/reports/tests/
+            browser_for_ai/**/build/test-results/
+          retention-days: 7
