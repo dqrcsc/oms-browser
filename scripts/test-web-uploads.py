@@ -17,7 +17,7 @@ from pathlib import Path
 Device = runpy.run_path(str(Path(__file__).with_name("test-reading-restart.py")))["Device"]
 HTML = b"""<meta name="viewport" content="width=device-width"><title>Upload acceptance</title>
 <input id="note" aria-label="Note"><button onclick="note.value='kept draft'">Fill draft</button><p>
-<button onclick="pdf.click()">Choose PDF</button><input hidden type="file" id="pdf" accept="application/pdf">
+<button onclick="pdf.click()">Choose PDF</button><input hidden type="file" id="pdf" accept="application/pdf" onchange="chosen.textContent=this.files[0]?.name || ''"><span id="chosen"></span>
 <button onclick="photos.click()">Choose photos</button><input hidden type="file" id="photos" accept="image/*" multiple>
 <button onclick="extra.click()">Optional attachment</button><input hidden type="file" id="extra">
 <button onclick="submitFiles()">Send form</button>
@@ -116,6 +116,7 @@ def check(device, origin, names, expected, results):
     nodes = list(device.screen().iter("node"))
     assert not any(n.get("text") in names[1:] and n.get("enabled") == "true" for n in nodes)
     touch(device, pdf)
+    device.wait(lambda labels: names[0] in labels and "Choose photos" in labels)
     device.tap("Choose photos")
     touch(device, locate_file(device, names[1]), hold=True)
     touch(device, find(device, names[2], document=True))
