@@ -40,6 +40,8 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+          cache: maven
+          cache-dependency-path: browser_for_ai/app/build.gradle.kts
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -47,6 +49,9 @@ jobs:
       - name: Run JVM tests and build Debug/Release APKs
         working-directory: browser_for_ai
         # Release falls back to the debug signing config on CI; no secrets are needed or used.
+        env:
+          # Robolectric resolves Android SDK jars at test runtime, outside Gradle.
+          JAVA_TOOL_OPTIONS: -Drobolectric.dependency.repo.url=https://maven-central.storage-download.googleapis.com/maven2
         run: ./gradlew --no-daemon test assembleDebug assembleRelease
 
       - name: Upload test reports
