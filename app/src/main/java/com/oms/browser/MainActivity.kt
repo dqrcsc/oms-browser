@@ -5,6 +5,8 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
+import android.view.View
+import android.view.ViewTreeObserver
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -91,6 +93,18 @@ class MainActivity : ComponentActivity() {
         if (savedInstanceState == null) handleIncomingIntent(intent, runtime)
         runtime.applyPendingStartupNavigation()
 
+        if (savedInstanceState == null && intent.action == Intent.ACTION_MAIN &&
+            runtime.tabPool.activeTab?.webView?.skipEmptyRestoreFrame == true
+        ) {
+            window.decorView.installAfterFirstTraversal {
+                if (!isFinishing && !isDestroyed) showBrowser(runtime)
+            }
+        } else {
+            showBrowser(runtime)
+        }
+    }
+
+    private fun showBrowser(runtime: BrowserRuntimeHub) {
         setContent {
             BrowserThemeRoot(
                 onDarkResolved = { isDark ->
@@ -269,4 +283,16 @@ class MainActivity : ComponentActivity() {
             runtime.tabPool.focusTabForHandoff(tab.tabId, bannerText = "✦ 请在下方完成登录或验证后点击「继续读取」")
         }
     }
+}
+
+/** Give the restored navigation's queued UI callbacks a turn before first composition.
+ * Cancel this empty draw so the system keeps its starting window until there is content. */
+internal fun View.installAfterFirstTraversal(install: () -> Unit) {
+    viewTreeObserver.addOnPreDrawListener(object : ViewTreeObserver.OnPreDrawListener {
+        override fun onPreDraw(): Boolean {
+            viewTreeObserver.removeOnPreDrawListener(this)
+            post { install() }
+            return false
+        }
+    })
 }

@@ -100,6 +100,15 @@ class OmsBrowserApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        // Load the provider alongside runtime construction. Proxy setup and WebView navigation
+        // still run through the normal main-thread gate.
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                WebView.getWebViewClassLoader()
+            } catch (e: RuntimeException) {
+                android.util.Log.w("OmsBrowser", "Could not preload the WebView provider", e)
+            }
+        }
         runtime = BrowserRuntimeHub(this)
         runtime.initializeAsync()
     }
@@ -275,11 +284,13 @@ class BrowserRuntimeHub(private val appContext: Context) {
         loadQuickSitesFromPrefs()
     }
 
-    private val directSubscriptionClient = OkHttpClient.Builder()
-        .proxy(Proxy.NO_PROXY)
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS)
-        .build()
+    private val directSubscriptionClient by lazy {
+        OkHttpClient.Builder()
+            .proxy(Proxy.NO_PROXY)
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .build()
+    }
 
     fun initializeAsync() {
         // Keep only tiny SharedPreferences rule reads on the main thread so the proxy gate knows
