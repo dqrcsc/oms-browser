@@ -200,6 +200,10 @@ def main():
         device.run("reverse", "--no-rebind", rule, rule)
         try:
             with ephemeral_user(device) as user:
+                # The emulator can re-enable Wi-Fi when switching Android users.
+                for setting, service in (("wifi", "wifi"), ("mobile_data", "data")):
+                    if metadata[setting] == "0":
+                        device.shell("svc", service, "disable")
                 rows = measure(device, site, user, args.out, args.blocks, args.samples)
         finally:
             device.run("reverse", "--remove", rule)

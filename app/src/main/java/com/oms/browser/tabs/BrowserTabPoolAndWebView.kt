@@ -1560,7 +1560,13 @@ class BrowserTabPool(
                                 tab.maxScrollDeltaPx = 0
                             } else view.postDelayed({ applyScroll(attempt + 1) }, 100L)
                         }
-                        view.post { applyScroll(0) }
+                        // The renderer may still adjust its history scroll for an image above the
+                        // viewport after onPageFinished. Wait for the loaded layout to reach a frame.
+                        view.postVisualStateCallback(0L, object : WebView.VisualStateCallback() {
+                            override fun onComplete(requestId: Long) {
+                                view.postOnAnimation { applyScroll(0) }
+                            }
+                        })
                     }
                     if (!url.isNullOrBlank()) {
                         recordPageVisitIfAllowed(tab, url, tab.title)
