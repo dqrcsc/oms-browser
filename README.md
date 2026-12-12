@@ -26,6 +26,8 @@
 
 ## 构建与测试
 
+在专用模拟器上比较冷启动后恢复到原段落的耗时，见[阅读恢复基准](scripts/reading-benchmark/README.md)。
+
 ```bash
 chmod +x scripts/run-gradle.sh
 

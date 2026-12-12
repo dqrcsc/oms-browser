@@ -180,9 +180,7 @@ fun OmsBrowserScreen(
     var visionImageUrl by remember { mutableStateOf<String?>(null) }
     var visionPageTitle by remember { mutableStateOf("") }
     var visionPageUrl by remember { mutableStateOf("") }
-    var activeTaskIdForPanel by remember {
-        mutableStateOf(runtime.localCoordinator.allTasksSnapshot().firstOrNull { it.selectedTabs.isEmpty() }?.taskId)
-    }
+    var activeTaskIdForPanel by remember { mutableStateOf<String?>(null) }
 
     val openVoiceSearchWithEngine: (SearchEngineTarget) -> Unit = { engine ->
         voicePreferredEngine = engine
@@ -1590,6 +1588,10 @@ fun OmsBrowserScreen(
             containerColor = palette.sheetSurface,
             contentColor = palette.textPrimary
         ) {
+            if (!runtime.isPersistedStateLoaded) {
+                androidx.compose.material3.CircularProgressIndicator()
+                return@ModalBottomSheet
+            }
             QingJianCompanionSheet(
                 onCompare = { chooseComparisonSources = false; showCompanionSheet = false; showTabComparison = true },
                 runtime = runtime,
@@ -1614,6 +1616,10 @@ fun OmsBrowserScreen(
     if (showTabComparison) {
         ModalBottomSheet(onDismissRequest = { showTabComparison = false; externalSelection = null },
             sheetState = androidx.compose.material3.rememberModalBottomSheetState(skipPartiallyExpanded = externalSelection != null), containerColor = palette.sheetSurface) {
+            if (!runtime.isPersistedStateLoaded) {
+                androidx.compose.material3.CircularProgressIndicator()
+                return@ModalBottomSheet
+            }
             TabComparisonSheet(runtime, chooseComparisonSources, externalSelection) { showTabComparison = false; externalSelection = null }
         }
     }

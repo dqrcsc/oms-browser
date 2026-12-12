@@ -1,0 +1,52 @@
+<!doctype html>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Reading benchmark</title>
+<style>
+* { box-sizing: border-box }
+body { margin: 0; font: 16px sans-serif }
+img { display: block; width: 100%; height: auto }
+section { height: 132px; padding: 12px; border-bottom: 1px solid #ccc }
+</style>
+<h1>Reading benchmark</h1>
+<img id="illustration" src="/image.svg?run=RUN_ID" alt="Delayed illustration">
+<!-- RECORDS -->
+<script>
+const config = RUN_CONFIG;
+const target = document.getElementById('record-32');
+const photo = document.getElementById('illustration');
+const topOfTarget = () => target.getBoundingClientRect().top;
+function report(event, data = {}) {
+  return fetch('/event/' + config.id + '/' + event, {method: 'POST', body: JSON.stringify(data)});
+}
+requestAnimationFrame(() => requestAnimationFrame(() => report('ready')));
+let seeded = false, since = null, matched = false, lost = false;
+let lastFrame = 0;
+function observe(now) {
+  if (now - lastFrame > 100) since = null;
+  lastFrame = now;
+  const decoded = photo.complete && photo.naturalWidth > 0;
+  if (config.seed && decoded && !seeded && innerHeight > 0) {
+    scrollBy(0, topOfTarget() - config.top);
+    seeded = true;
+  }
+  const top = topOfTarget();
+  const correct = Math.abs(top - config.top) <= 2 && top >= 0 && top + 20 < innerHeight;
+  if (matched && !correct) lost = true;
+  if (correct) matched = true;
+  if (correct && decoded) {
+    if (since === null) since = now;
+    if (now - since >= 300) {
+      report('stable', {top, scrollY, lost, segment: target.id});
+      return;
+    }
+  } else {
+    since = null;
+  }
+  if (now > 6500) {
+    report('miss', {top, scrollY, lost, decoded, matched, segment: target.id});
+    return;
+  }
+  requestAnimationFrame(observe);
+}
+requestAnimationFrame(observe);
+</script>

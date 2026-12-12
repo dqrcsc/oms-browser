@@ -1964,12 +1964,13 @@ fun QingJianCompanionSheet(
     val scope = rememberCoroutineScope()
     val pendingReviewList = runtime.ambientVault.pendingItems
     val comparison = runtime.tabComparison
+    val allSavedTasks = runtime.localCoordinator.allTasksSnapshot().filter { it.selectedTabs.isEmpty() }
     var modeTab by remember {
         mutableIntStateOf(
             when {
                 !initialQuestion.isNullOrBlank() || autoStartOnOpen || !activeTab?.selectedText.isNullOrBlank() -> 1
                 pendingReviewList.isNotEmpty() -> 0
-                comparison.busy || focusedTaskId != null -> 2
+                comparison.busy || focusedTaskId != null || allSavedTasks.isNotEmpty() -> 2
                 else -> 0
             }
         )
@@ -1978,7 +1979,6 @@ fun QingJianCompanionSheet(
     var isCapturingCurrent by remember { mutableStateOf(false) }
 
     val aiCfg = remember { runtime.aiClient.loadConfig() }
-    val allSavedTasks = runtime.localCoordinator.allTasksSnapshot().filter { it.selectedTabs.isEmpty() }
     val currentTask = focusedTaskId?.let { runtime.localCoordinator.getTask(it) } ?: allSavedTasks.firstOrNull()
 
     LaunchedEffect(autoStartOnOpen, initialQuestion) {
