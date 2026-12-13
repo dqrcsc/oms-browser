@@ -62,8 +62,9 @@ class BrowserOtaManager(
     var uiState by mutableStateOf<BrowserOtaUiState>(BrowserOtaUiState.Idle)
         private set
 
-    @Volatile
-    private var pendingAutoResumeInstall = false
+    private val pendingInstall = PendingOtaInstall(prefs)
+    private var resumed = false
+    private var handlingPermission = false
 
     private val directClient by lazy {
         OkHttpClient.Builder()
@@ -108,21 +109,37 @@ class BrowserOtaManager(
 
     fun canRequestPackageInstalls(): Boolean = appContext.packageManager.canRequestPackageInstalls()
 
-    /**
-     * Called from `MainActivity.onResume` so that right after the user toggles "Allow from this source"
-     * in Android / HyperOS settings, the verified APK installer launches automatically without extra taps.
-     */
+    fun onActivityPaused() {
+        resumed = false
+    }
+
     fun onActivityResumed() {
-        if (!pendingAutoResumeInstall || !canRequestPackageInstalls()) return
-        val cur = uiState
-        val (meta, file) = when (cur) {
-            is BrowserOtaUiState.NeedsInstallPermission -> cur.meta to cur.apkFile
-            is BrowserOtaUiState.ReadyToInstall -> cur.meta to cur.apkFile
-            else -> return
-        }
-        pendingAutoResumeInstall = false
+        resumed = true
+        if (handlingPermission || !pendingInstall.exists()) return
+        handlingPermission = true
         scope.launch {
-            runCatching { launchSystemInstaller(meta, file) }
+            try {
+                val meta = withContext(Dispatchers.IO) { pendingInstall.take() }
+                if (meta == null || !canRequestPackageInstalls()) {
+                    if (uiState is BrowserOtaUiState.NeedsInstallPermission) uiState = BrowserOtaUiState.Idle
+                    return@launch
+                }
+                // The cache may have been evicted or replaced while the app was dead.
+                val file = downloadMutex.withLock { getValidCachedApkOrNull(meta) }
+                if (file == null) {
+                    uiState = BrowserOtaUiState.Error("安装包已失效，请重新检查更新")
+                    return@launch
+                }
+                if (resumed && canRequestPackageInstalls()) {
+                    openInstaller(meta, file)
+                } else {
+                    uiState = BrowserOtaUiState.ReadyToInstall(meta, file)
+                }
+            } catch (e: Exception) {
+                uiState = BrowserOtaUiState.Error(e.message ?: "无法继续安装，请重新检查更新")
+            } finally {
+                handlingPermission = false
+            }
         }
     }
 
@@ -130,6 +147,7 @@ class BrowserOtaManager(
      * Checks Mac LAN first (if configured), then GitHub Releases (`dqrcsc/oms-browser` by default).
      */
     fun checkForUpdates(manual: Boolean = false) {
+        if (handlingPermission || pendingInstall.exists()) return
         if (!manual) {
             val lastCheck = prefs.getLong("last_auto_check_ms", 0L)
             val now = System.currentTimeMillis()
@@ -199,6 +217,7 @@ class BrowserOtaManager(
      * - If `ReadyToInstall` / `NeedsInstallPermission` / `InstallerLaunched` -> launches installer or permission screen.
      */
     fun triggerDownloadOrInstall() {
+        if (handlingPermission || pendingInstall.exists()) return
         val snapshot = uiState
         scope.launch {
             when (snapshot) {
@@ -317,25 +336,45 @@ class BrowserOtaManager(
     }
 
     private suspend fun launchSystemInstaller(meta: OtaReleaseMetadata, apkFile: File) {
-        check(apkFile.exists() && apkFile.length() > 0L) { "安装包缓存已清理，请重新点击下载" }
-        if (!canRequestPackageInstalls()) {
-            pendingAutoResumeInstall = true
-            uiState = BrowserOtaUiState.NeedsInstallPermission(meta, apkFile)
-            withContext(Dispatchers.Main) {
-                val permIntent = Intent(
-                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                    Uri.parse("package:${appContext.packageName}")
-                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                appContext.startActivity(permIntent)
-            }
+        if (!apkFile.isFile || apkFile.length() == 0L) {
+            uiState = BrowserOtaUiState.Error("安装包缓存已清理，请重新检查更新")
+            return
+        }
+        if (!resumed) {
+            uiState = BrowserOtaUiState.ReadyToInstall(meta, apkFile)
+            return
+        }
+        if (canRequestPackageInstalls()) {
+            openInstaller(meta, apkFile)
             return
         }
 
-        withContext(Dispatchers.Main) {
+        handlingPermission = true
+        try {
+            withContext(Dispatchers.IO) { pendingInstall.save(meta) }
+            if (!resumed) {
+                withContext(Dispatchers.IO) { pendingInstall.take() }
+                uiState = BrowserOtaUiState.ReadyToInstall(meta, apkFile)
+                return
+            }
+            uiState = BrowserOtaUiState.NeedsInstallPermission(meta, apkFile)
+            val permission = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:${appContext.packageName}")
+            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            appContext.startActivity(permission)
+        } catch (e: Exception) {
+            withContext(Dispatchers.IO) { runCatching { pendingInstall.take() } }
+            uiState = BrowserOtaUiState.Error(e.message ?: "无法打开安装权限设置")
+        } finally {
+            handlingPermission = false
+        }
+    }
+
+    private fun openInstaller(meta: OtaReleaseMetadata, apkFile: File) {
+        try {
             val contentUri = FileProvider.getUriForFile(
-                appContext,
-                "${appContext.packageName}.fileprovider",
-                apkFile
+                appContext, "${appContext.packageName}.fileprovider", apkFile
             )
             val installIntent = Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(contentUri, "application/vnd.android.package-archive")
@@ -343,6 +382,8 @@ class BrowserOtaManager(
             }
             appContext.startActivity(installIntent)
             uiState = BrowserOtaUiState.InstallerLaunched(meta, apkFile)
+        } catch (e: Exception) {
+            uiState = BrowserOtaUiState.Error(e.message ?: "无法打开系统安装器")
         }
     }
 
