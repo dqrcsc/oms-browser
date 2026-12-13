@@ -1722,8 +1722,9 @@ class BrowserTabPool(
 
     fun applyUserAgentMode(tab: BrowserTabItem) {
         val settings = tab.webView?.settings ?: return
-        settings.useWideViewPort = true
-        settings.loadWithOverviewMode = true
+        // Otherwise pages without a viewport declaration start at desktop width (~980 CSS px).
+        settings.useWideViewPort = tab.desktopMode
+        settings.loadWithOverviewMode = tab.desktopMode
         settings.userAgentString = if (tab.desktopMode) {
             DESKTOP_CHROME_USER_AGENT
         } else {
@@ -1846,8 +1847,6 @@ class BrowserTabPool(
                     saveFormData = false
                     cacheMode = WebSettings.LOAD_NO_CACHE
                 }
-                useWideViewPort = true
-                loadWithOverviewMode = true
                 setSupportMultipleWindows(true)
                 javaScriptCanOpenWindowsAutomatically = true
                 allowFileAccess = false

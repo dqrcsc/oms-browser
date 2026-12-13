@@ -18,6 +18,7 @@ enum class RuleSource {
     USER_EXACT,
     USER_SUFFIX,
     SUBSCRIPTION_RULE,
+    YOUTUBE_MEDIA,
     DEFAULT_DIRECT
 }
 
@@ -77,6 +78,14 @@ class StrictHostRuleEngine(
     }
 
     companion object {
+        // These hosts are shared across tabs. Inherit only the domain-wide YouTube
+        // policy, never a single page's route or all of Google's image domains.
+        internal fun isYoutubeMediaHost(host: String): Boolean =
+            host == "yt3.ggpht.com" || host == "yt3.googleusercontent.com" ||
+                host == "youtubei.googleapis.com" ||
+                host == "ytimg.com" || host.endsWith(".ytimg.com") ||
+                host == "googlevideo.com" || host.endsWith(".googlevideo.com")
+
         fun normalizeHost(rawHost: String): String {
             val trimmed = rawHost.trim().removeSurrounding("[", "]").trimEnd('.')
             if (trimmed.isEmpty()) return ""
@@ -266,6 +275,12 @@ class StrictHostRuleEngine(
                     RouteDecision(rawHost, norm, RouteAction.DIRECT, RuleSource.SUBSCRIPTION_RULE, "SUB_SUFFIX:$matchedSubDirect")
                 }
             }
+        }
+
+        // Existing installs already have a youtube.com suffix preset. Resolve it
+        // dynamically so explicit CDN rules win and removing the preset takes effect.
+        if (isYoutubeMediaHost(norm) && suffixRules["youtube.com"]?.action == RouteAction.STRICT_PROXY) {
+            return RouteDecision(rawHost, norm, RouteAction.STRICT_PROXY, RuleSource.YOUTUBE_MEDIA, "*.youtube.com → $norm")
         }
 
         // 6. Browser default: ordinary public targets connect directly

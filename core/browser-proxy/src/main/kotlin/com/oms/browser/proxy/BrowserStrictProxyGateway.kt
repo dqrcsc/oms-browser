@@ -180,7 +180,8 @@ class BrowserStrictProxyGateway(
         var closed = 0
         for (conn in activeConnections) {
             val hit = if (includeSubdomains) {
-                StrictHostRuleEngine.matchesDomainOrSubdomain(conn.normalizedHost, norm)
+                StrictHostRuleEngine.matchesDomainOrSubdomain(conn.normalizedHost, norm) ||
+                    (norm == "youtube.com" && StrictHostRuleEngine.isYoutubeMediaHost(conn.normalizedHost))
             } else {
                 conn.normalizedHost == norm
             }
