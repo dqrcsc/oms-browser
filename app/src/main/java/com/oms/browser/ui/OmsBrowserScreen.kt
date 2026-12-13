@@ -3,19 +3,30 @@ package com.oms.browser.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.os.CancellationSignal
 import android.os.OperationCanceledException
 import android.view.ViewGroup
+import android.webkit.WebBackForwardList
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Image
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -26,6 +37,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -34,6 +46,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -49,6 +62,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -57,8 +71,8 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableLongStateOf
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -70,15 +84,25 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.foundation.layout.offset
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -92,17 +116,22 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.oms.browser.BrowserRuntimeHub
 import com.oms.browser.ai.AiSearchRouter
+import com.oms.browser.ai.AiEndpointConfig
+import com.oms.browser.ai.SelectionAction
 import com.oms.browser.ai.SearchEngineTarget
 import com.oms.browser.ipc.MacChromeHandoffManager
 import com.oms.browser.ipc.MacHandoffStatus
 import com.oms.browser.ota.BrowserOtaUiState
 import com.oms.browser.page.LReadSnapshot
+import com.oms.browser.page.BrowserDocumentScripts
 import com.oms.browser.page.TextQuoteLocator
 import com.oms.browser.pdf.PdfDocumentEngine
 import com.oms.browser.protocol.CapabilityLevel
 import com.oms.browser.protocol.ScopePolicy
 import com.oms.browser.proxy.RouteAction
+import com.oms.browser.settings.BrowserSettingsStore
 import com.oms.browser.tabs.BrowserTabItem
+import com.oms.browser.tabs.StoppedLoad
 import com.oms.browser.tabs.TabPlane
 import com.oms.browser.vault.AmbientVaultManager
 import com.oms.browser.ui.theme.BrowserCircleIconButton
@@ -129,13 +158,18 @@ fun OmsBrowserScreen(
     runtime: BrowserRuntimeHub,
     onRequestSetDefaultBrowser: () -> Unit = {},
     onRequestVoicePermissionAndStart: (() -> Unit) -> Unit = { it() },
-    onExitToCallerApp: () -> Unit
+    onExitToCallerApp: () -> Unit,
+    onReturnToCaller: () -> Unit = onExitToCallerApp
 ) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val palette = BrowserTheme.colors
     val pool = runtime.tabPool
     val activeTab = pool.activeTab
+    var dragX by remember(activeTab) { mutableFloatStateOf(0f) }
+    val slide = key(activeTab) {
+        animateFloatAsState(dragX, if (dragX == 0f) tween(155) else snap(), label = "Tab slide")
+    }
     LaunchedEffect(activeTab) { activeTab?.let(pool::resumeRestoredTab) }
     runtime.sessionDownloads.pending?.let { request ->
         LaunchedEffect(request.token) {
@@ -155,7 +189,8 @@ fun OmsBrowserScreen(
 
 
     var isEditingOmnibar by remember { mutableStateOf(false) }
-    var pendingSearch by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    var pendingSearch by remember { mutableStateOf<CancellationSignal?>(null) }
+    DisposableEffect(activeTab) { onDispose { pendingSearch?.cancel(); pendingSearch = null } }
     fun cancelSearch() {
         pendingSearch?.cancel()
         pendingSearch = null
@@ -229,7 +264,7 @@ fun OmsBrowserScreen(
     ) {
         val tab = activeTab ?: return@LaunchedEffect
         if (!runtime.settings.ambientCaptureEnabled || !activeTabEngaged) return@LaunchedEffect
-        if (tab.plane != TabPlane.HUMAN || tab.isIncognito || tab.url.isBlank() || tab.isLoading || tab.loadError != null) return@LaunchedEffect
+        if (tab.plane != TabPlane.HUMAN || tab.isIncognito || tab.url.isBlank() || tab.isLoading || tab.stoppedLoad != null || tab.loadError != null) return@LaunchedEffect
         delay(runtime.settings.ambientDwellSeconds * 1000L)
         val stillEngaged = AmbientVaultManager.shouldTriggerAmbientDwell(
             scrollDeltaPx = tab.maxScrollDeltaPx,
@@ -244,7 +279,7 @@ fun OmsBrowserScreen(
     // Passive Mac Vault related-notes background prefetch (zero popups; surfaced quietly in `✦ 记忆`)
     LaunchedEffect(activeTab?.tabId, activeTab?.url, activeTab?.isLoading) {
         val tab = activeTab ?: return@LaunchedEffect
-        if (tab.plane == TabPlane.HUMAN && !tab.isIncognito && !tab.isLoading && tab.loadError == null && tab.url.startsWith("http")) {
+        if (tab.plane == TabPlane.HUMAN && !tab.isIncognito && !tab.isLoading && tab.stoppedLoad == null && tab.loadError == null && tab.url.startsWith("http")) {
             runtime.vaultRelatedLookup.prefetchForTab(tab.title, tab.url)
         }
     }
@@ -266,9 +301,17 @@ fun OmsBrowserScreen(
                 activeTab?.webView?.clearMatches()
                 showFindBar = false
             }
-            activeTab?.readerModeActive == true -> activeTab.readerModeActive = false
+            activeTab?.readerModeActive == true -> {
+                activeTab.showDock()
+                activeTab.readerModeActive = false
+            }
             activeTab != null && (activeTab.pdfState != null || activeTab.isPdfLoading) -> {
                 pool.exitPdfInTab(activeTab)
+            }
+            activeTab != null && activeTab.selectedText.isNotBlank() -> activeTab.dismissSelection()
+            activeTab != null && pool.shouldReturnToCaller(activeTab) -> {
+                activeTab.externalEntry = false
+                onReturnToCaller()
             }
             activeTab != null && pool.goBackOrHome(activeTab) -> Unit
             else -> onExitToCallerApp()
@@ -797,18 +840,20 @@ fun OmsBrowserScreen(
                     }
                 }
 
-                // Hairline Luminous Progress Bar
-                if (activeTab?.isLoading == true) {
-                    LinearProgressIndicator(
-                        progress = { (activeTab.progress / 100f).coerceIn(0.06f, 1f) },
-                        color = palette.accent,
-                        trackColor = Color.Transparent,
-                        modifier = Modifier.fillMaxWidth().height(2.dp)
-                    )
-                }
-
                 // Main Viewport
                 Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                    if (slide.value != 0f) {
+                        val next = pool.adjacentTab(if (slide.value < 0) 1 else -1)
+                        if (next != null && next !== activeTab) {
+                            Column(Modifier.fillMaxSize().graphicsLayer {
+                                translationX = slide.value + (if (slide.value < 0) size.width else -size.width)
+                            }.background(palette.canvas).padding(14.dp)) {
+                                Text(next.title.ifBlank { "新标签页" }, color = palette.textPrimary, maxLines = 1)
+                                pool.preview(next)?.let { Image(it.asImageBitmap(), null, Modifier.fillMaxWidth()) }
+                            }
+                        }
+                    }
+                    Box(Modifier.fillMaxSize().offset { IntOffset(slide.value.toInt(), 0) }) {
                     when {
                         activeTab == null || activeTab.url.isBlank() -> {
                             StartHomeScreen(
@@ -890,13 +935,19 @@ fun OmsBrowserScreen(
                             )
                         }
                         activeTab.readerModeActive && activeTab.readerSnapshot != null -> {
-                            ReaderModeViewport(
-                                snapshot = activeTab.readerSnapshot!!,
-                                bilingualActive = activeTab.bilingualActive,
-                                bilingualTranslations = activeTab.bilingualTranslations,
-                                onToggleBilingual = { runtime.bilingualTranslator.toggleForTab(activeTab) },
-                                onExitReader = { activeTab.readerModeActive = false }
-                            )
+                            key(activeTab.documentId) {
+                                ReaderModeViewport(activeTab, runtime.settings, activeTab.readerSnapshot!!)
+                            }
+                        }
+                        activeTab.stoppedLoad == StoppedLoad.BEFORE_CONTENT -> {
+                            Column(
+                                modifier = Modifier.align(Alignment.Center),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Text(if (activeTab.rendererLost) "网页进程已退出，重新加载可继续浏览" else "已停止加载", color = palette.textSecondary)
+                                BrowserPrimaryButton(label = "重新加载", onClick = { pool.reloadPage(activeTab) })
+                            }
                         }
                         activeTab.loadError != null -> {
                             RouteErrorStateView(
@@ -907,7 +958,7 @@ fun OmsBrowserScreen(
                                     if (PdfDocumentEngine.isLikelyPdfUrl(activeTab.url)) {
                                         pool.openPdfInTab(activeTab, activeTab.url)
                                     } else {
-                                        activeTab.webView?.reload()
+                                        pool.reloadPage(activeTab)
                                     }
                                 },
                                 onAddStrictProxyAndRetry = { host ->
@@ -916,7 +967,7 @@ fun OmsBrowserScreen(
                                     if (PdfDocumentEngine.isLikelyPdfUrl(activeTab.url)) {
                                         pool.openPdfInTab(activeTab, activeTab.url)
                                     } else {
-                                        activeTab.webView?.reload()
+                                        pool.reloadPage(activeTab)
                                     }
                                 },
                                 onOpenProxyNodes = {
@@ -938,10 +989,30 @@ fun OmsBrowserScreen(
                                     }
                                 }
                             )
+                            if (activeTab.plane == TabPlane.HUMAN && activeTab.isLoading) {
+                                SlowPageHint(activeTab, Modifier.align(Alignment.BottomCenter)) {
+                                    pool.stopPageLoad(activeTab)
+                                }
+                            }
                             if (activeTab.plane == TabPlane.HUMAN && !activeTab.isLoading && activeTab.selectedText.isBlank()) {
                                 ReadingPositionControls(activeTab, Modifier.align(Alignment.BottomEnd))
                             }
                         }
+                    }
+                    }
+                    if (activeTab != null && activeTab.pullProgress > 0f) {
+                        CircularProgressIndicator(progress = activeTab.pullProgress, color = palette.accent,
+                            modifier = Modifier.align(Alignment.TopCenter).padding(top = 12.dp)
+                                .background(palette.barSurface, CircleShape).padding(8.dp).size(24.dp))
+                    }
+                    // Overlay the indicator so finishing a load does not move or resize the WebView.
+                    if (activeTab?.isLoading == true && activeTab.loadError == null) {
+                        LinearProgressIndicator(
+                            progress = { (activeTab.progress / 100f).coerceIn(0.06f, 1f) },
+                            color = palette.accent,
+                            trackColor = Color.Transparent,
+                            modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth().height(2.dp)
+                        )
                     }
                 }
 
@@ -1131,7 +1202,7 @@ fun OmsBrowserScreen(
                     !activeTab.isLoading &&
                     activeTab.aiSearchSummaryBadge != null &&
                     !activeTab.resultDigestDismissed &&
-                    activeTab.selectedText.isBlank() &&
+                    activeTab.selectedText.isBlank() && !activeTab.readerModeActive &&
                     !showFindBar
                 ) {
                     Row(
@@ -1185,7 +1256,7 @@ fun OmsBrowserScreen(
                 if (activeTab != null &&
                     activeTab.url.isNotBlank() &&
                     (activeTab.bilingualActive || activeTab.bilingualStatusText.isNotBlank()) &&
-                    activeTab.selectedText.isBlank() &&
+                    activeTab.selectedText.isBlank() && !activeTab.readerModeActive &&
                     !showFindBar
                 ) {
                     Row(
@@ -1288,37 +1359,42 @@ fun OmsBrowserScreen(
                     }
                 }
 
-                // Selection-Triggered AI Floating Bar vs Sleek Bottom Capsule Dock
-                if (activeTab != null && activeTab.selectedText.isNotBlank()) {
-                    SelectionFloatingActionBar(
-                        selectedLength = activeTab.selectedText.length,
-                        onAskQingJian = {
-                            companionInitialQuestion = null
-                            companionAutoStart = false
-                            showCompanionSheet = true
-                        },
-                        onSaveVault = {
-                            runtime.saveNoteToVault(
-                                title = activeTab.title,
-                                url = activeTab.url,
-                                markdown = "> ${activeTab.selectedText}\n\n来源：${activeTab.url}",
-                                handoffToQingJianApp = false
-                            )
-                            BrowserFeedbackController.show("已将选段归档至知识库", BrowserToastKind.SUCCESS)
-                            activeTab.selectedText = ""
-                        },
-                        onCopy = {
-                            val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                            cm?.setPrimaryClip(ClipData.newPlainText("quote", activeTab.selectedText))
-                            BrowserFeedbackController.show("已复制选中文本", BrowserToastKind.SUCCESS)
-                            activeTab.selectedText = ""
-                        },
-                        onDismiss = { activeTab.selectedText = "" }
-                    )
+                val collapse = activeTab != null && activeTab.dockCollapsed && !showFindBar &&
+                    activeTab.url.isNotBlank() && activeTab.loadError == null && !activeTab.isLoading &&
+                    activeTab.pdfState == null && activeTab.stoppedLoad == null
+                val visibility = animateFloatAsState(if (collapse) 0f else 1f, tween(155), label = "Browser toolbar")
+                val toolbar = Modifier.graphicsLayer {
+                    translationY = (1f - visibility.value) * size.height
+                    alpha = visibility.value
+                }
+                if (activeTab != null && activeTab.plane == TabPlane.HUMAN && activeTab.selectedText.isNotBlank() &&
+                    !activeTab.readerModeActive && activeTab.pdfState == null && !activeTab.isPdfLoading
+                ) {
+                    key(activeTab, activeTab.documentId, activeTab.url, activeTab.selectedText) {
+                        SelectionFloatingActionBar(runtime, activeTab, settingsSection != null,
+                            onConfigure = { settingsSection = SettingsSection.AI },
+                            onAskQingJian = {
+                                companionInitialQuestion = null
+                                companionAutoStart = false
+                                showCompanionSheet = true
+                            })
+                    }
+                } else if (activeTab != null && collapse && visibility.value == 0f) {
+                    Box(Modifier.fillMaxWidth().height(26.dp).background(palette.barSurface)
+                        .clickable { activeTab.showDock() }.semantics { contentDescription = "显示工具栏" },
+                        contentAlignment = Alignment.Center) {
+                        Box(Modifier.width(40.dp).height(4.dp).background(palette.textTertiary, CircleShape))
+                    }
+                } else if (activeTab?.readerModeActive == true) {
+                    ReaderBar(runtime.settings, activeTab, toolbar,
+                        onToggleBilingual = { runtime.bilingualTranslator.toggleForTab(activeTab) },
+                        onTabs = { showTabsSheet = true })
                 } else {
                     FloatingCapsuleBottomDock(
                         runtime = runtime,
                         activeTab = activeTab,
+                        modifier = toolbar,
+                        onSlide = { dragX = it },
                         visibleExternalGrants = visibleGrants.size + visibleExploreGrants.size,
                         onBack = {
                             if (activeTab != null && (activeTab.pdfState != null || activeTab.isPdfLoading)) {
@@ -1330,27 +1406,22 @@ fun OmsBrowserScreen(
                             showProxySheet = true
                         },
                         onTapOmnibar = {
+                            runtime.interactionObserver?.invoke("address")
                             omnibarInitialEngine = SearchEngineTarget.AUTO_AI
                             isEditingOmnibar = true
                         },
                         onTapVoiceMic = { openVoiceSearchWithEngine(SearchEngineTarget.AUTO_AI) },
-                        onReloadOrStop = {
-                            if (activeTab?.isPdfLoading == true) {
-                                pool.exitPdfInTab(activeTab)
-                            } else if (activeTab != null && (activeTab.pdfState != null || PdfDocumentEngine.isLikelyPdfUrl(activeTab.url))) {
-                                pool.openPdfInTab(activeTab, activeTab.pdfState?.sourceUrl ?: activeTab.url)
-                            } else if (activeTab?.isLoading == true) {
-                                activeTab.webView?.stopLoading()
-                            } else {
-                                activeTab?.webView?.reload()
-                            }
-                        },
+                        onReloadOrStop = { activeTab?.let(pool::reloadOrStop) },
                         onOpenCompanion = {
                             companionInitialQuestion = null
                             companionAutoStart = false
                             showCompanionSheet = true
                         },
-                        onOpenTabs = { showTabsSheet = true },
+                        onOpenTabs = {
+                            runtime.interactionObserver?.invoke("tabs")
+                            activeTab?.let { pool.schedulePreview(it, 320) }
+                            showTabsSheet = true
+                        },
                         onLongPressTabsNewTab = {
                             if (activeTab?.isIncognito == true) {
                                 if (pool.openPrivateTab("") != null) BrowserFeedbackController.show("已新建无痕标签页")
@@ -1392,14 +1463,18 @@ fun OmsBrowserScreen(
                     dismissOmnibar()
                     openVoiceSearchWithEngine(chosenEngine)
                 },
-                onSubmit = { rawInput, chosenEngine ->
+                onSubmit = { rawInput, chosenEngine, useAi ->
                     cancelSearch()
-                    pendingSearch = scope.launch {
+                    val request = if (useAi) CancellationSignal() else null
+                    pendingSearch = request
+                    scope.launch {
                         val plan = runtime.executeSmartSearch(
                             rawInput = rawInput,
                             preferredEngine = chosenEngine,
-                            targetTab = activeTab
+                            targetTab = activeTab,
+                            aiRequest = request
                         )
+                        if (request?.isCanceled == true) return@launch
                         pendingSearch = null
                         isEditingOmnibar = false
                         if (plan.usedAiModel && plan.rewrittenQuery != rawInput.trim()) {
@@ -1415,95 +1490,115 @@ fun OmsBrowserScreen(
         BrowserFloatingToastHost(modifier = Modifier.align(Alignment.TopCenter))
     }
 
-    // Native Long-Press Link / Image Context Sheet
     activeTab?.longPressTarget?.let { hit ->
+        fun copyAddress(address: String, message: String) {
+            activeTab.longPressTarget = null
+            ctx.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("url", address))
+            BrowserFeedbackController.show(message, BrowserToastKind.SUCCESS)
+        }
         ModalBottomSheet(
             onDismissRequest = { activeTab.longPressTarget = null },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
             containerColor = palette.sheetSurface,
             contentColor = palette.textPrimary
         ) {
             Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(horizontal = 18.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                modifier = Modifier.fillMaxWidth().navigationBarsPadding().verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text(
-                    text = hit.linkUrl ?: hit.imageUrl.orEmpty(),
-                    fontSize = 12.sp,
-                    color = palette.textTertiary,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Spacer(Modifier.height(2.dp))
-
                 hit.linkUrl?.let { link ->
-                    ContextMenuActionRow(BrowserIcons.Plus, "在后台新标签页打开") {
-                        activeTab.longPressTarget = null
-                        if (pool.openLinkFrom(activeTab, link, switchToTab = false) != null)
-                            BrowserFeedbackController.show("已在后台新标签打开", BrowserToastKind.SUCCESS)
-                    }
-                    ContextMenuActionRow(BrowserIcons.ExternalLink, "立即在新标签页查看") {
-                        activeTab.longPressTarget = null
-                        pool.openLinkFrom(activeTab, link, switchToTab = true)
-                    }
-                    if (MacChromeHandoffManager.isValidHttpUrl(link)) {
-                        ContextMenuActionRow(BrowserIcons.Desktop, "发给 Mac Chrome 同步打开", tint = palette.accent) {
+                    ContextTargetHeader("链接", link)
+                    BrowserSurfaceCard(contentPadding = PaddingValues(0.dp)) {
+                        ContextMenuActionRow(BrowserIcons.Plus, "在后台新标签页打开") {
                             activeTab.longPressTarget = null
-                            scope.launch {
-                                val outcome = runtime.macChromeHandoff.sendUrlToMacChrome(link, link)
-                                val kind = when (outcome.status) {
-                                    MacHandoffStatus.OPENED_ON_MAC,
-                                    MacHandoffStatus.OPENED_ON_MAC_BACKGROUND -> BrowserToastKind.SUCCESS
-                                    MacHandoffStatus.QUEUED_OFFLINE -> BrowserToastKind.INFO
-                                    else -> BrowserToastKind.WARNING
-                                }
-                                BrowserFeedbackController.show(outcome.message, kind)
+                            if (pool.openLinkFrom(activeTab, link, switchToTab = false) != null)
+                                BrowserFeedbackController.show("已在后台新标签打开", BrowserToastKind.SUCCESS)
+                        }
+                        ContextMenuActionRow(BrowserIcons.ExternalLink, "在新标签页打开") {
+                            activeTab.longPressTarget = null
+                            pool.openLinkFrom(activeTab, link, switchToTab = true)
+                        }
+                        ContextMenuActionRow(BrowserIcons.Copy, "复制链接地址") {
+                            copyAddress(link, "已复制链接地址")
+                        }
+                        ContextMenuActionRow(BrowserIcons.Share, "分享链接") {
+                            activeTab.longPressTarget = null
+                            val share = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/plain"
+                                putExtra(Intent.EXTRA_TEXT, link)
+                            }
+                            ctx.startActivity(Intent.createChooser(share, "分享链接"))
+                        }
+                    }
+                }
+                hit.imageUrl?.let { imageUrl ->
+                    val inline = imageUrl.startsWith("data:", ignoreCase = true)
+                    ContextTargetHeader("图片", if (inline) "网页内嵌图片" else imageUrl)
+                    BrowserSurfaceCard(contentPadding = PaddingValues(0.dp)) {
+                        if (!inline) {
+                            ContextMenuActionRow(BrowserIcons.ExternalLink, "在新标签页查看图片") {
+                                activeTab.longPressTarget = null
+                                pool.openLinkFrom(activeTab, imageUrl, switchToTab = true)
+                            }
+                            ContextMenuActionRow(BrowserIcons.Copy, "复制图片地址") {
+                                copyAddress(imageUrl, "已复制图片地址")
+                            }
+                            ContextMenuActionRow(BrowserIcons.Download, "保存图片") {
+                                activeTab.longPressTarget = null
+                                pool.downloadUrlControlled(imageUrl, activeTab)
+                            }
+                        }
+                        if (!activeTab.isIncognito) {
+                            ContextMenuActionRow(BrowserIcons.Sparkles, "青简识图与提表", tint = palette.accent) {
+                                activeTab.longPressTarget = null
+                                visionPageTitle = activeTab.title
+                                visionPageUrl = activeTab.url
+                                visionImageUrl = imageUrl
                             }
                         }
                     }
-                    ContextMenuActionRow(BrowserIcons.Sparkles, "交由「✦ 青简协作」后台静默预读", tint = palette.accent) {
-                        activeTab.longPressTarget = null
-                        val tid = "PRE_${System.currentTimeMillis()}"
-                        val host = runCatching { Uri.parse(link).host.orEmpty() }.getOrDefault("")
-                        if (host.isNotEmpty()) {
-                            runtime.localCoordinator.createMultiPageVerificationTask(
-                                taskId = tid,
-                                question = "预读提取此链接核心要点",
-                                pageTargets = linkedMapOf("A" to link),
-                                scopePolicy = ScopePolicy(
-                                    capabilityLevel = CapabilityLevel.L1_SCOPED_READ,
-                                    allowedHosts = setOf(host)
+                }
+                if (!activeTab.isIncognito && hit.linkUrl != null) {
+                    val link = hit.linkUrl
+                    BrowserSurfaceCard(contentPadding = PaddingValues(0.dp)) {
+                        if (MacChromeHandoffManager.isValidHttpUrl(link)) {
+                            ContextMenuActionRow(BrowserIcons.Desktop, "在 Mac Chrome 打开", tint = palette.accent) {
+                                activeTab.longPressTarget = null
+                                scope.launch {
+                                    val outcome = runtime.macChromeHandoff.sendUrlToMacChrome(link, link)
+                                    val kind = when (outcome.status) {
+                                        MacHandoffStatus.OPENED_ON_MAC,
+                                        MacHandoffStatus.OPENED_ON_MAC_BACKGROUND -> BrowserToastKind.SUCCESS
+                                        MacHandoffStatus.QUEUED_OFFLINE -> BrowserToastKind.INFO
+                                        else -> BrowserToastKind.WARNING
+                                    }
+                                    BrowserFeedbackController.show(outcome.message, kind)
+                                }
+                            }
+                        }
+                        ContextMenuActionRow(BrowserIcons.Sparkles, "用青简预读链接", tint = palette.accent) {
+                            activeTab.longPressTarget = null
+                            val tid = "PRE_${System.currentTimeMillis()}"
+                            val host = runCatching { Uri.parse(link).host.orEmpty() }.getOrDefault("")
+                            if (host.isNotEmpty()) {
+                                runtime.localCoordinator.createMultiPageVerificationTask(
+                                    taskId = tid,
+                                    question = "预读提取此链接核心要点",
+                                    pageTargets = linkedMapOf("A" to link),
+                                    scopePolicy = ScopePolicy(
+                                        capabilityLevel = CapabilityLevel.L1_SCOPED_READ,
+                                        allowedHosts = setOf(host)
+                                    )
                                 )
-                            )
-                            runtime.localCoordinator.dispatchReadsToBrowser(tid)
-                            pool.openOrReuseAgentTab(tid, "A", link)
-                            activeTaskIdForPanel = tid
-                            BrowserFeedbackController.show("已交由青简后台静默预读", BrowserToastKind.INFO)
+                                runtime.localCoordinator.dispatchReadsToBrowser(tid)
+                                pool.openOrReuseAgentTab(tid, "A", link)
+                                activeTaskIdForPanel = tid
+                                BrowserFeedbackController.show("已交由青简后台静默预读", BrowserToastKind.INFO)
+                            }
                         }
                     }
-                    ContextMenuActionRow(BrowserIcons.Copy, "复制链接地址") {
-                        activeTab.longPressTarget = null
-                        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                        cm?.setPrimaryClip(ClipData.newPlainText("url", link))
-                        BrowserFeedbackController.show("已复制链接地址", BrowserToastKind.SUCCESS)
-                    }
                 }
-
-                hit.imageUrl?.let { img ->
-                    ContextMenuActionRow(BrowserIcons.Sparkles, "✦ 青简解图 / 提图表数据", tint = palette.accent) {
-                        activeTab.longPressTarget = null
-                        visionPageTitle = activeTab.title
-                        visionPageUrl = activeTab.url
-                        visionImageUrl = img
-                    }
-                    ContextMenuActionRow(BrowserIcons.Download, "安全保存图片（严格遵循按站代理）") {
-                        activeTab.longPressTarget = null
-                        pool.downloadUrlControlled(img, activeTab)
-                    }
-                }
-                Spacer(Modifier.height(12.dp))
             }
         }
     }
@@ -1546,6 +1641,7 @@ fun OmsBrowserScreen(
     if (showQuickMenuSheet) {
         ModalBottomSheet(
             onDismissRequest = { showQuickMenuSheet = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
             containerColor = palette.sheetSurface,
             contentColor = palette.textPrimary
         ) {
@@ -1731,7 +1827,6 @@ private fun StartHomeScreen(
     val proxyVer = runtime.proxyStateVersion
     val nodeCount = remember(proxyVer) { runtime.proxyNodeCount }
     val privateMode = runtime.tabPool.activeTab?.isIncognito == true
-    val proxyDesc = remember(proxyVer) { runtime.router.describeSelection() }
     val otaState = runtime.otaManager.uiState
 
     Column(
@@ -1775,11 +1870,9 @@ private fun StartHomeScreen(
                         color = palette.textPrimary,
                         letterSpacing = (-0.3).sp
                     )
-                    Text(
-                        if (privateMode) "关闭所有无痕页后结束会话" else "素笺静读 · 按站分流 · 语音直搜",
-                        fontSize = 11.5.sp,
-                        color = palette.textTertiary
-                    )
+                    if (privateMode) {
+                        Text("关闭所有无痕页后结束会话", fontSize = 11.5.sp, color = palette.textTertiary)
+                    }
                 }
             }
 
@@ -1883,49 +1976,6 @@ private fun StartHomeScreen(
             else -> Unit
         }
 
-        // One-Tap Default Browser Setup Card (Shown until browser is set as default or dismissed)
-        if (!runtime.isDefaultBrowser && !runtime.defaultBrowserPromptDismissed) {
-            BrowserSurfaceCard(
-                cornerRadius = 16.dp,
-                containerColor = palette.subtleSurface,
-                borderColor = palette.hairline,
-                contentPadding = PaddingValues(horizontal = 13.dp, vertical = 10.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(9.dp),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Icon(BrowserIcons.Globe, contentDescription = null, tint = palette.accent, modifier = Modifier.size(18.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("设为手机默认浏览器", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary)
-                            Text("微信/外部链接与系统网页搜索一键直达", fontSize = 11.sp, color = palette.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                    }
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        BrowserPrimaryButton(
-                            label = "设为默认",
-                            height = 31.dp,
-                            onClick = onRequestSetDefaultBrowser
-                        )
-                        BrowserCircleIconButton(
-                            icon = BrowserIcons.Close,
-                            contentDescription = "暂不提示",
-                            size = 28.dp,
-                            iconSize = 14.dp,
-                            contentColor = palette.textTertiary,
-                            onClick = { runtime.dismissDefaultBrowserPrompt() }
-                        )
-                    }
-                }
-            }
-        }
-
         // Hero Search / URL + Voice Direct Search Capsule
         Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
             val heroShape = RoundedCornerShape(26.dp)
@@ -1950,7 +2000,7 @@ private fun StartHomeScreen(
                 ) {
                     Icon(BrowserIcons.Search, contentDescription = null, tint = palette.textTertiary, modifier = Modifier.size(18.dp))
                     Text(
-                        "语音或输入需求 · AI 直搜 Google / arXiv…",
+                        "输入网址或搜索内容",
                         fontSize = 14.2.sp,
                         color = palette.textTertiary,
                         maxLines = 1,
@@ -1979,99 +2029,6 @@ private fun StartHomeScreen(
                         Icon(BrowserIcons.Sparkles, contentDescription = "青简伴读", tint = palette.textPrimary, modifier = Modifier.size(15.5.dp))
                     }
                 }
-            }
-
-            // AI Direct Search Quick Pills (1-tap voice paper search or pre-scoped vertical search!)
-            Row(
-                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                AiQuickSearchChip(
-                    icon = BrowserIcons.Mic,
-                    label = "语音搜论文",
-                    highlighted = true,
-                    onClick = { onStartVoiceSearch(SearchEngineTarget.ARXIV) }
-                )
-                AiQuickSearchChip(
-                    icon = BrowserIcons.Sparkles,
-                    label = "arXiv 直搜",
-                    onClick = { onOpenSearchOverlay(SearchEngineTarget.ARXIV) }
-                )
-                AiQuickSearchChip(
-                    icon = BrowserIcons.Search,
-                    label = "Google 直搜",
-                    onClick = { onOpenSearchOverlay(SearchEngineTarget.GOOGLE) }
-                )
-                AiQuickSearchChip(
-                    icon = BrowserIcons.BookOpen,
-                    label = "Scholar 学术",
-                    onClick = { onOpenSearchOverlay(SearchEngineTarget.SCHOLAR) }
-                )
-                AiQuickSearchChip(
-                    icon = BrowserIcons.Terminal,
-                    label = "GitHub 仓库",
-                    onClick = { onOpenSearchOverlay(SearchEngineTarget.GITHUB) }
-                )
-            }
-        }
-
-        // First-Class Interactive Proxy Shield Status Pill Card (Never hidden!)
-        BrowserSurfaceCard(
-            cornerRadius = 16.dp,
-            containerColor = if (nodeCount > 0) palette.cardSurface else palette.warningSoft,
-            borderColor = if (nodeCount > 0) palette.hairline else palette.warning.copy(alpha = 0.5f),
-            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
-            onClick = onOpenProxyHub
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .size(34.dp)
-                            .background(
-                                if (nodeCount > 0) palette.accentSoft else palette.warning.copy(alpha = 0.18f),
-                                CircleShape
-                            )
-                    ) {
-                        Icon(
-                            imageVector = if (nodeCount > 0) BrowserIcons.ShieldCheck else BrowserIcons.ShieldAlert,
-                            contentDescription = null,
-                            tint = if (nodeCount > 0) palette.accent else palette.warning,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = if (nodeCount > 0) "免 VPN 按站分流网关 · $nodeCount 节点在线"
-                            else "尚未导入代理节点 · 点此一键配置",
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (nodeCount > 0) palette.textPrimary else palette.warning
-                        )
-                        Text(
-                            text = if (nodeCount > 0) proxyDesc else "导入订阅或节点后，Google / GitHub / YouTube 自动免 VPN 直达",
-                            fontSize = 11.5.sp,
-                            color = palette.textSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-                Text(
-                    text = if (nodeCount > 0) "节点池 ›" else "去导入 ›",
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = if (nodeCount > 0) palette.accent else palette.warning
-                )
             }
         }
 
@@ -2270,6 +2227,20 @@ private fun StartHomeScreen(
             )
         }
 
+        Row(
+            modifier = Modifier.fillMaxWidth().clickable(onClick = onOpenProxyHub).padding(vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(if (nodeCount > 0) BrowserIcons.ShieldCheck else BrowserIcons.ShieldAlert,
+                null, tint = if (nodeCount > 0) palette.accent else palette.warning, modifier = Modifier.size(17.dp))
+            Text(
+                if (nodeCount > 0) "按站分流 · 已配置 $nodeCount 个节点" else "未配置代理，需代理的网站暂不可用",
+                modifier = Modifier.weight(1f), fontSize = 12.sp, color = palette.textSecondary
+            )
+            Text("管理 ›", color = palette.accent, fontSize = 12.sp)
+        }
+
         // Recent History Chips (Clean editorial list when history exists)
         if (!privateMode && runtime.history.isNotEmpty()) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -2278,7 +2249,16 @@ private fun StartHomeScreen(
                     BrowserSurfaceCard(
                         cornerRadius = 14.dp,
                         contentPadding = PaddingValues(horizontal = 13.dp, vertical = 10.dp),
-                        onClick = { onNavigateUrl(item.url) }
+                        onClick = {
+                            val pool = runtime.tabPool
+                            val open = pool.humanTabs.filter { !it.isIncognito && it.url == item.url }
+                                .maxByOrNull { it.lastSelectedAt }
+                            if (open == null) onNavigateUrl(item.url)
+                            else {
+                                pool.activeTabId = open.tabId
+                                runtime.persistTabsState()
+                            }
+                        }
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -2295,55 +2275,31 @@ private fun StartHomeScreen(
                 }
             }
         }
+        if (!privateMode && !runtime.isDefaultBrowser && !runtime.defaultBrowserPromptDismissed) {
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = onRequestSetDefaultBrowser) { Text("设为手机默认浏览器", color = palette.accent) }
+                Spacer(Modifier.weight(1f))
+                BrowserCircleIconButton(
+                    icon = BrowserIcons.Close,
+                    contentDescription = "暂不提示",
+                    onClick = { runtime.dismissDefaultBrowserPrompt() }
+                )
+            }
+        }
         Spacer(Modifier.height(16.dp))
-    }
-}
-
-@Composable
-private fun AiQuickSearchChip(
-    icon: ImageVector,
-    label: String,
-    highlighted: Boolean = false,
-    onClick: () -> Unit
-) {
-    val palette = BrowserTheme.colors
-    val shape = RoundedCornerShape(16.dp)
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(5.dp),
-        modifier = Modifier
-            .height(31.dp)
-            .browserBounceClick(scaleDown = 0.94f, shape = shape, onClick = onClick)
-            .background(if (highlighted) palette.accentSoft else palette.subtleSurface, shape)
-            .border(
-                width = 0.6.dp,
-                color = if (highlighted) palette.accent.copy(alpha = 0.48f) else palette.hairline,
-                shape = shape
-            )
-            .padding(horizontal = 11.dp)
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = if (highlighted) palette.accent else palette.textSecondary,
-            modifier = Modifier.size(13.5.dp)
-        )
-        Text(
-            text = label,
-            fontSize = 12.sp,
-            fontWeight = if (highlighted) FontWeight.SemiBold else FontWeight.Medium,
-            color = if (highlighted) palette.accent else palette.textSecondary
-        )
     }
 }
 
 /**
  * Safari / Arc-inspired Sleek Floating Capsule Bottom Dock (`54.dp`)
  */
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 private fun FloatingCapsuleBottomDock(
     runtime: BrowserRuntimeHub,
     activeTab: BrowserTabItem?,
+    modifier: Modifier,
+    onSlide: (Float) -> Unit,
     visibleExternalGrants: Int = 0,
     onBack: () -> Unit,
     onTapShield: () -> Unit,
@@ -2370,9 +2326,89 @@ private fun FloatingCapsuleBottomDock(
         host.isNotEmpty() && runtime.ruleEngine.decide(host).action == RouteAction.STRICT_PROXY
     }
     val hasNodes = remember(proxyVer) { runtime.proxyNodeCount > 0 }
-    val canGoBack = activeTab?.webView?.canGoBack() == true || url.isNotBlank()
+    val canGoBack = activeTab?.webView?.canGoBack() == true || url.isNotBlank() || activeTab?.openerId != null
 
-    Column(modifier = Modifier.fillMaxWidth().background(palette.barSurface)) {
+    val ctx = LocalContext.current
+    var addressMenu by remember(activeTab, url) { mutableStateOf(false) }
+    if (addressMenu) {
+        ModalBottomSheet(onDismissRequest = { addressMenu = false }, containerColor = palette.sheetSurface) {
+            Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 16.dp)) {
+                ContextMenuActionRow(BrowserIcons.Copy, "复制网址") {
+                    addressMenu = false
+                    ctx.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("url", url))
+                    BrowserFeedbackController.show("已复制网址", BrowserToastKind.SUCCESS)
+                }
+                ContextMenuActionRow(BrowserIcons.ArrowRight, "粘贴并前往") {
+                    addressMenu = false
+                    val value = ctx.getSystemService(ClipboardManager::class.java)?.primaryClip
+                        ?.getItemAt(0)?.text?.toString()?.trim().orEmpty()
+                    if (AiSearchRouter.tryResolveDirectUrl(value, SearchEngineTarget.AUTO_AI) != null && activeTab != null) {
+                        pool.navigateTab(activeTab, value)
+                    } else BrowserFeedbackController.show("剪贴板中没有网址")
+                }
+                if (!isIncognito) ContextMenuActionRow(BrowserIcons.Share, "分享网址") {
+                    addressMenu = false
+                    ctx.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_TEXT, url)
+                    }, "分享网址"))
+                }
+            }
+        }
+    }
+    val compact = LocalConfiguration.current.screenWidthDp < 390
+    var history by remember(activeTab, activeTab?.documentId, url) { mutableStateOf<WebBackForwardList?>(null) }
+    val canShowHistory = activeTab?.webView != null && activeTab.pdfState == null &&
+        !activeTab.isPdfLoading && !activeTab.readerModeActive && url.isNotBlank()
+    history?.let { snapshot ->
+        ModalBottomSheet(
+            onDismissRequest = { history = null },
+            containerColor = palette.sheetSurface,
+            contentColor = palette.textPrimary,
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ) {
+            Text("当前标签页的浏览记录", fontWeight = FontWeight.SemiBold, fontSize = 16.sp,
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp))
+            LazyColumn(
+                modifier = Modifier.navigationBarsPadding(),
+                state = rememberLazyListState((snapshot.currentIndex - 1).coerceAtLeast(0))
+            ) {
+                items(snapshot.size) { index ->
+                    val entry = snapshot.getItemAtIndex(index)
+                    val offset = index - snapshot.currentIndex
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                            .background(if (offset == 0) palette.accentSoft else Color.Transparent)
+                            .clickable(enabled = offset != 0) {
+                                history = null
+                                val view = activeTab?.webView ?: return@clickable
+                                val live = view.copyBackForwardList()
+                                if (activeTab === pool.activeTab && live.currentIndex == snapshot.currentIndex &&
+                                    index < live.size && live.getItemAtIndex(index).url == entry.url
+                                ) view.goBackOrForward(offset)
+                            }.padding(horizontal = 20.dp, vertical = 12.dp)
+                    ) {
+                        Icon(when {
+                            offset < 0 -> BrowserIcons.ArrowLeft
+                            offset > 0 -> BrowserIcons.ArrowRight
+                            else -> BrowserIcons.Globe
+                        }, null, tint = palette.accent, modifier = Modifier.size(18.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(entry.title.orEmpty().ifBlank { entry.url }, fontSize = 14.sp, maxLines = 1,
+                                overflow = TextOverflow.Ellipsis)
+                            Text(entry.url, color = palette.textSecondary, fontSize = 12.sp,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        if (offset == 0) Text("当前页", color = palette.accent, fontSize = 12.sp)
+                    }
+                }
+            }
+        }
+    }
+
+    Column(modifier = modifier.fillMaxWidth().background(palette.barSurface)) {
         HorizontalDivider(thickness = 0.5.dp, color = palette.hairline)
         Row(
             modifier = Modifier
@@ -2381,22 +2417,31 @@ private fun FloatingCapsuleBottomDock(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            BrowserCircleIconButton(
-                icon = BrowserIcons.ArrowLeft,
-                contentDescription = "后退",
-                enabled = canGoBack,
-                size = 38.dp,
-                iconSize = 19.dp,
-                onClick = onBack
-            )
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier.size(40.dp).clip(CircleShape)
+                    .combinedClickable(
+                        enabled = canGoBack,
+                        onClick = onBack,
+                        onLongClickLabel = "查看当前标签页的浏览记录",
+                        onLongClick = if (!canShowHistory) null else ({
+                            val snapshot = activeTab?.webView?.copyBackForwardList()
+                            if (snapshot != null && snapshot.size > 1) history = snapshot
+                            else BrowserFeedbackController.show("当前标签页没有其他浏览记录")
+                        })
+                    ).semantics { contentDescription = "后退" }
+            ) {
+                Icon(BrowserIcons.ArrowLeft, null, tint = if (canGoBack) palette.textPrimary else palette.textTertiary,
+                    modifier = Modifier.size(20.dp))
+            }
 
             // Center Floating Domain / Search Capsule (supports horizontal swipe to switch adjacent tabs!)
-            val capsuleShape = RoundedCornerShape(21.dp)
+            val capsuleShape = RoundedCornerShape(22.dp)
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
                     .weight(1f)
-                    .height(41.dp)
+                    .height(44.dp)
                     .shadow(elevation = if (palette.isDark) 0.dp else 1.5.dp, shape = capsuleShape, clip = false)
                     .clip(capsuleShape)
                     .background(palette.pillSurface, capsuleShape)
@@ -2406,33 +2451,31 @@ private fun FloatingCapsuleBottomDock(
                         capsuleShape
                     )
                     .pointerInput(pool.humanTabs.size, activeTab?.tabId) {
-                        var accumulatedDx = 0f
-                        detectHorizontalDragGestures(
-                            onDragStart = { accumulatedDx = 0f },
-                            onHorizontalDrag = { _, dragAmount ->
-                                accumulatedDx += dragAmount
-                            },
+                        var movement = Offset.Zero
+                        var horizontal = false
+                        detectDragGestures(
+                            onDragStart = { movement = Offset.Zero },
+                            onDragCancel = { onSlide(0f) },
                             onDragEnd = {
-                                val delta = when {
-                                    accumulatedDx <= -swipeThresholdPx -> +1
-                                    accumulatedDx >= swipeThresholdPx -> -1
-                                    else -> 0
-                                }
-                                if (delta != 0 && pool.humanTabs.size > 1) {
-                                    val prevId = pool.activeTabId
-                                    val switched = pool.switchAdjacentHumanTab(delta)
-                                    if (switched != null && switched.tabId != prevId) {
+                                onSlide(0f)
+                                if (!horizontal && movement.y <= -swipeThresholdPx) {
+                                    onOpenTabs()
+                                } else if (horizontal && kotlin.math.abs(movement.x) >= swipeThresholdPx) {
+                                    val delta = if (movement.x < 0) 1 else -1
+                                    if (pool.adjacentTab(delta)?.let { it !== activeTab } == true) {
+                                        pool.switchAdjacentHumanTab(delta)
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        val label = switched.title.ifBlank {
-                                            if (switched.isIncognito) "无痕标签页" else "新标签页"
-                                        }
-                                        BrowserFeedbackController.show("切换至「${label.take(18)}」")
                                     }
                                 }
-                                accumulatedDx = 0f
-                            },
-                            onDragCancel = { accumulatedDx = 0f }
-                        )
+                            }
+                        ) { change, amount ->
+                            change.consume()
+                            if (movement == Offset.Zero) horizontal = kotlin.math.abs(amount.x) > kotlin.math.abs(amount.y)
+                            movement += amount
+                            if (horizontal && pool.adjacentTab(1)?.let { it !== activeTab } == true) {
+                                onSlide(movement.x)
+                            }
+                        }
                     }
                     .padding(horizontal = 6.dp)
             ) {
@@ -2445,14 +2488,14 @@ private fun FloatingCapsuleBottomDock(
                     url.startsWith("https://") -> BrowserIcons.Lock to palette.textSecondary
                     else -> BrowserIcons.Globe to palette.textTertiary
                 }
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(30.dp)
-                        .browserBounceClick(scaleDown = 0.86f, shape = CircleShape, onClick = onTapShield)
-                ) {
-                    Icon(shieldIcon, contentDescription = "分流网关与站点保护", tint = shieldTint, modifier = Modifier.size(16.dp))
-                }
+                BrowserCircleIconButton(
+                    icon = shieldIcon,
+                    contentDescription = "分流网关与站点保护",
+                    contentColor = shieldTint,
+                    size = 36.dp,
+                    iconSize = 17.dp,
+                    onClick = onTapShield
+                )
 
                 // Clean Domain / Title Trigger + Subtle Incognito Badge
                 Row(
@@ -2460,8 +2503,12 @@ private fun FloatingCapsuleBottomDock(
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                     modifier = Modifier
                         .weight(1f)
-                        .height(41.dp)
-                        .clickable(onClick = onTapOmnibar)
+                        .height(44.dp)
+                        .combinedClickable(
+                            onClick = onTapOmnibar,
+                            onLongClickLabel = "网址操作",
+                            onLongClick = if (url.isBlank()) null else ({ addressMenu = true })
+                        )
                         .padding(horizontal = 4.dp)
                 ) {
                     if (isIncognito) {
@@ -2487,32 +2534,27 @@ private fun FloatingCapsuleBottomDock(
                     )
                 }
 
-                // Voice Mic + Reload / Stop buttons inside right of capsule
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(29.dp)
-                        .browserBounceClick(scaleDown = 0.86f, shape = CircleShape, onClick = onTapVoiceMic)
-                ) {
-                    Icon(
-                        imageVector = BrowserIcons.Mic,
+                // On narrow screens the editor still provides voice input.
+                if (!compact || url.isBlank()) {
+                    BrowserCircleIconButton(
+                        icon = BrowserIcons.Mic,
                         contentDescription = "语音搜索",
-                        tint = palette.accent,
-                        modifier = Modifier.size(15.5.dp)
+                        contentColor = palette.accent,
+                        size = 36.dp,
+                        iconSize = 17.dp,
+                        onClick = onTapVoiceMic
                     )
                 }
                 if (url.isNotBlank()) {
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .size(29.dp)
-                            .browserBounceClick(scaleDown = 0.86f, shape = CircleShape, onClick = onReloadOrStop)
-                    ) {
-                        Icon(
-                            imageVector = if (activeTab?.isLoading == true) BrowserIcons.Close else BrowserIcons.Refresh,
-                            contentDescription = "刷新或停止",
-                            tint = palette.textSecondary,
-                            modifier = Modifier.size(15.dp)
+                    val loading = activeTab?.isLoading == true
+                    key(loading) {
+                        BrowserCircleIconButton(
+                            icon = if (loading) BrowserIcons.Close else BrowserIcons.Refresh,
+                            contentDescription = if (loading) "停止加载" else "刷新页面",
+                            contentColor = palette.textSecondary,
+                            size = 36.dp,
+                            iconSize = 17.dp,
+                            onClick = onReloadOrStop
                         )
                     }
                 }
@@ -2528,8 +2570,8 @@ private fun FloatingCapsuleBottomDock(
             BrowserCircleIconButton(
                 icon = BrowserIcons.Sparkles,
                 contentDescription = "青简伴读与待审沉淀箱",
-                size = 38.dp,
-                iconSize = 18.5.dp,
+                size = 40.dp,
+                iconSize = 19.dp,
                 containerColor = palette.accentSoft,
                 contentColor = palette.accent,
                 badgeColor = companionBadgeColor,
@@ -2550,12 +2592,36 @@ private fun FloatingCapsuleBottomDock(
             BrowserCircleIconButton(
                 icon = BrowserIcons.MoreHorizontal,
                 contentDescription = "更多功能与主题",
-                size = 36.dp,
+                size = 40.dp,
                 iconSize = 19.dp,
                 badgeColor = if (hasReadyUpdate) palette.accent else null,
                 onClick = onOpenQuickMenu
             )
         }
+    }
+}
+
+@Composable
+private fun SlowPageHint(tab: BrowserTabItem, modifier: Modifier, onStop: () -> Unit) {
+    var visible by remember(tab, tab.documentId) { mutableStateOf(false) }
+    LaunchedEffect(tab, tab.documentId) {
+        delay(6_000)
+        visible = true
+    }
+    if (!visible) return
+    val palette = BrowserTheme.colors
+    Row(
+        modifier = modifier.padding(12.dp).shadow(3.dp, CircleShape)
+            .background(palette.pillSurface, CircleShape).padding(start = 16.dp, end = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text("页面仍在加载", fontSize = 13.sp, color = palette.textSecondary)
+        TextButton(onClick = onStop) { Text("停止", color = palette.accent) }
+        BrowserCircleIconButton(
+            icon = BrowserIcons.Close,
+            contentDescription = "隐藏提示并继续加载",
+            onClick = { visible = false }
+        )
     }
 }
 
@@ -2618,7 +2684,7 @@ private fun FocusedOmnibarOverlay(
     onEdit: () -> Unit,
     onSwitchTab: (AddressSuggestion) -> Unit,
     onSwitchToVoice: (SearchEngineTarget) -> Unit,
-    onSubmit: (String, SearchEngineTarget) -> Unit,
+    onSubmit: (String, SearchEngineTarget, Boolean) -> Unit,
     onDismiss: () -> Unit
 ) {
     val ctx = LocalContext.current
@@ -2626,9 +2692,12 @@ private fun FocusedOmnibarOverlay(
     val focusRequester = remember { FocusRequester() }
     var selectedEngine by remember(initialEngine) { mutableStateOf(initialEngine) }
     val keyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
-    fun submit(text: String, engine: SearchEngineTarget) {
+    val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
+    fun submit(text: String, engine: SearchEngineTarget, useAi: Boolean = false) {
+        runtime.interactionObserver?.invoke("go")
+        if (useAi) focusManager.clearFocus()
         keyboard?.hide()
-        onSubmit(text, engine)
+        onSubmit(text, engine, useAi)
     }
     val seedText = if (initialEngine != SearchEngineTarget.AUTO_AI && initialUrl.startsWith("http")) "" else initialUrl
     var tfv by remember(initialEngine) {
@@ -2640,6 +2709,12 @@ private fun FocusedOmnibarOverlay(
         )
     }
     val currentTab = runtime.tabPool.activeTab
+    var canRewrite by remember(currentTab) { mutableStateOf(false) }
+    LaunchedEffect(currentTab) {
+        if (currentTab?.isIncognito != true && currentTab?.plane != TabPlane.AGENT) {
+            canRewrite = withContext(Dispatchers.IO) { runtime.aiClient.loadConfig().isLiveModelConfigured }
+        }
+    }
     val clipboardPreview = remember(currentTab) {
         if (currentTab?.isIncognito == true || currentTab?.plane == TabPlane.AGENT) return@remember null
         val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -2647,154 +2722,69 @@ private fun FocusedOmnibarOverlay(
     }
 
     LaunchedEffect(Unit) {
-        delay(60L)
-        runCatching { focusRequester.requestFocus() }
+        focusRequester.requestFocus()
     }
 
     val placeholderText = when (selectedEngine) {
-        SearchEngineTarget.AUTO_AI -> "输入自然语言或网址（AI 自动搜 Google / arXiv）…"
-        SearchEngineTarget.ARXIV -> "输入中文或英文课题，AI 转专业词直搜 arXiv…"
-        SearchEngineTarget.GOOGLE -> "输入搜索问题，经内置代理直达 Google…"
-        SearchEngineTarget.SCHOLAR -> "输入文献主题，直达 Google Scholar…"
-        SearchEngineTarget.GITHUB -> "输入开源项目或技术关键词，直搜 GitHub…"
-        SearchEngineTarget.BING -> "输入关键词直连必应搜索…"
+        SearchEngineTarget.AUTO_AI -> "输入网址或搜索内容"
+        else -> "搜索 ${selectedEngine.shortLabel}"
     }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(palette.canvas.copy(alpha = 0.98f))
+            .background(palette.canvas)
             .statusBarsPadding()
             .navigationBarsPadding()
             .imePadding()
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(11.dp)
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            val barShape = RoundedCornerShape(22.dp)
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier
-                    .weight(1f)
-                    .height(46.dp)
-                    .background(palette.pillSurface, barShape)
-                    .border(1.2.dp, palette.accent, barShape)
-                    .padding(horizontal = 13.dp)
-            ) {
-                Icon(
-                    imageVector = if (selectedEngine == SearchEngineTarget.AUTO_AI) BrowserIcons.Sparkles else BrowserIcons.Search,
-                    contentDescription = null,
-                    tint = palette.accent,
-                    modifier = Modifier.size(16.5.dp)
-                )
-                Spacer(Modifier.width(8.dp))
-                BasicTextField(
-                    value = tfv,
-                    onValueChange = {
-                        if (it.text != tfv.text) onEdit()
-                        tfv = it
-                    },
-                    singleLine = true,
-                    textStyle = TextStyle(
-                        color = palette.textPrimary,
-                        fontSize = 15.sp
-                    ),
-                    cursorBrush = SolidColor(palette.accent),
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
-                    keyboardActions = KeyboardActions(onGo = {
-                        if (tfv.text.isNotBlank() && !isRoutingAi) {
-                            submit(tfv.text, selectedEngine)
-                        }
-                    }),
-                    modifier = Modifier
-                        .weight(1f)
-                        .focusRequester(focusRequester),
-                    decorationBox = { inner ->
-                        if (tfv.text.isEmpty()) {
-                            Text(placeholderText, color = palette.textTertiary, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                        inner()
-                    }
-                )
-                if (tfv.text.isNotEmpty()) {
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .size(26.dp)
-                            .browserBounceClick(scaleDown = 0.85f, shape = CircleShape) {
-                                onEdit()
-                                tfv = TextFieldValue("")
-                            }
-                            .background(palette.subtleSurface, CircleShape)
-                    ) {
-                        Icon(BrowserIcons.Close, contentDescription = "清空", tint = palette.textSecondary, modifier = Modifier.size(13.dp))
-                    }
-                    Spacer(Modifier.width(6.dp))
-                }
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(28.dp)
-                        .browserBounceClick(scaleDown = 0.85f, shape = CircleShape) {
-                            onSwitchToVoice(selectedEngine)
-                        }
-                        .background(palette.accentSoft, CircleShape)
-                ) {
-                    Icon(BrowserIcons.Mic, contentDescription = "切换语音输入", tint = palette.accent, modifier = Modifier.size(15.dp))
-                }
-            }
-
-            if (tfv.text.isNotBlank() && !isRoutingAi) {
-                BrowserPrimaryButton(
-                    label = "前往",
-                    height = 38.dp,
-                    onClick = {
-                        submit(tfv.text, selectedEngine)
-                    }
-                )
-            } else {
-                TextButton(onClick = onDismiss) {
-                    Text("取消", fontSize = 14.sp, color = palette.textSecondary)
-                }
+        val suggestions by remember(currentTab, initialEngine) {
+            derivedStateOf {
+                addressSuggestions(tfv.text, currentTab, runtime.tabPool.tabs, runtime.bookmarks, runtime.quickSites, runtime.history)
             }
         }
-
-        // Engine Scope Selector Chips
-        Row(
-            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(7.dp)
-        ) {
-            SearchEngineTarget.entries.forEach { eng ->
-                val active = selectedEngine == eng
-                val chipShape = RoundedCornerShape(15.dp)
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .height(30.dp)
-                        .browserBounceClick(scaleDown = 0.94f, shape = chipShape) {
-                            onEdit()
-                            selectedEngine = eng
+        if (!isRoutingAi) {
+            LazyColumn(modifier = Modifier.weight(1f), reverseLayout = true) {
+                items(suggestions, key = { it.url }) { item ->
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth().clickable {
+                            if (item.tabId != null) {
+                                keyboard?.hide()
+                                onSwitchTab(item)
+                            } else submit(item.url, SearchEngineTarget.AUTO_AI)
+                        }.padding(vertical = 6.dp)
+                    ) {
+                        val icon = when (item.source) {
+                            AddressSource.OPEN -> BrowserIcons.Layers
+                            AddressSource.BOOKMARK -> BrowserIcons.Bookmark
+                            AddressSource.QUICK_SITE -> BrowserIcons.Globe
+                            AddressSource.HISTORY -> BrowserIcons.History
                         }
-                        .background(if (active) palette.accentSoft else palette.subtleSurface, chipShape)
-                        .border(
-                            width = if (active) 0.9.dp else 0.5.dp,
-                            color = if (active) palette.accent else palette.hairline,
-                            shape = chipShape
+                        Icon(icon, null, tint = palette.textSecondary, modifier = Modifier.size(18.dp))
+                        Column(Modifier.weight(1f).padding(horizontal = 10.dp)) {
+                            Text(item.title, fontSize = 14.sp, color = palette.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(item.url, fontSize = 12.sp, color = palette.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        Text(item.source.label, fontSize = 12.sp, color = palette.accent)
+                        BrowserCircleIconButton(
+                            icon = BrowserIcons.ArrowUp,
+                            contentDescription = "填入地址：${item.title}",
+                            size = 44.dp,
+                            onClick = {
+                                onEdit()
+                                tfv = TextFieldValue(item.url, selection = TextRange(item.url.length))
+                                focusRequester.requestFocus()
+                                keyboard?.show()
+                            }
                         )
-                        .padding(horizontal = 11.dp)
-                ) {
-                    Text(
-                        text = eng.shortLabel,
-                        fontSize = 12.sp,
-                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                        color = if (active) palette.accent else palette.textSecondary
-                    )
+                    }
                 }
             }
+        } else {
+            Spacer(Modifier.weight(1f))
         }
 
         if (isRoutingAi) {
@@ -2832,81 +2822,283 @@ private fun FocusedOmnibarOverlay(
             }
         }
 
-        val suggestions by remember(currentTab, initialEngine) {
-            derivedStateOf {
-                addressSuggestions(tfv.text, currentTab, runtime.tabPool.tabs, runtime.bookmarks, runtime.quickSites, runtime.history)
+        // Engine Scope Selector Chips
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(7.dp)
+        ) {
+            if (canRewrite && tfv.text.isNotBlank() && !isRoutingAi &&
+                AiSearchRouter.tryResolveDirectUrl(tfv.text, SearchEngineTarget.AUTO_AI) == null
+            ) {
+                TextButton(modifier = Modifier.height(36.dp),
+                    onClick = { submit(tfv.text, selectedEngine, useAi = true) }) { Text("AI 优化") }
+            }
+            SearchEngineTarget.entries.forEach { eng ->
+                val active = selectedEngine == eng
+                val chipShape = RoundedCornerShape(15.dp)
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .height(36.dp)
+                        .browserBounceClick(scaleDown = 0.94f, shape = chipShape) {
+                            onEdit()
+                            selectedEngine = eng
+                        }
+                        .background(if (active) palette.accentSoft else palette.subtleSurface, chipShape)
+                        .border(
+                            width = if (active) 0.9.dp else 0.5.dp,
+                            color = if (active) palette.accent else palette.hairline,
+                            shape = chipShape
+                        )
+                        .padding(horizontal = 11.dp)
+                ) {
+                    Text(
+                        text = eng.shortLabel,
+                        fontSize = 12.sp,
+                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                        color = if (active) palette.accent else palette.textSecondary
+                    )
+                }
             }
         }
-        if (!isRoutingAi) {
-            LazyColumn(modifier = Modifier.weight(1f)) {
-                items(suggestions, key = { it.url }) { item ->
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth().clickable {
-                            if (item.tabId != null) {
-                                keyboard?.hide()
-                                onSwitchTab(item)
-                            } else submit(item.url, SearchEngineTarget.AUTO_AI)
-                        }.padding(vertical = 6.dp)
-                    ) {
-                        val icon = when (item.source) {
-                            AddressSource.OPEN -> BrowserIcons.Layers
-                            AddressSource.BOOKMARK -> BrowserIcons.Bookmark
-                            AddressSource.QUICK_SITE -> BrowserIcons.Globe
-                            AddressSource.HISTORY -> BrowserIcons.History
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            val barShape = RoundedCornerShape(22.dp)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .weight(1f)
+                    .height(46.dp)
+                    .background(palette.pillSurface, barShape)
+                    .border(1.2.dp, palette.accent, barShape)
+                    .padding(start = 12.dp, end = 5.dp)
+            ) {
+                Icon(
+                    imageVector = BrowserIcons.Search,
+                    contentDescription = null,
+                    tint = palette.accent,
+                    modifier = Modifier.size(16.5.dp)
+                )
+                Spacer(Modifier.width(8.dp))
+                BasicTextField(
+                    value = tfv,
+                    onValueChange = {
+                        if (it.text != tfv.text) onEdit()
+                        val typed = it.text
+                        val prefix = tfv.text.take(tfv.selection.min)
+                        val completion = if (currentTab?.isIncognito != true && it.composition == null &&
+                            it.selection == TextRange(typed.length) && typed.length == prefix.length + 1 &&
+                            typed.startsWith(prefix) && selectedEngine == SearchEngineTarget.AUTO_AI
+                        ) completeHost(typed, suggestions) else null
+                        tfv = if (completion == null) it else TextFieldValue(completion, TextRange(typed.length, completion.length))
+                    },
+                    singleLine = true,
+                    textStyle = TextStyle(
+                        color = palette.textPrimary,
+                        fontSize = 15.sp
+                    ),
+                    cursorBrush = SolidColor(palette.accent),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+                    keyboardActions = KeyboardActions(onGo = {
+                        if (tfv.text.isNotBlank() && !isRoutingAi) {
+                            submit(tfv.text, selectedEngine)
                         }
-                        Icon(icon, null, tint = palette.textSecondary, modifier = Modifier.size(18.dp))
-                        Column(Modifier.weight(1f).padding(horizontal = 10.dp)) {
-                            Text(item.title, fontSize = 14.sp, color = palette.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(item.url, fontSize = 12.sp, color = palette.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }),
+                    modifier = Modifier
+                        .weight(1f)
+                        .onFocusChanged { if (it.isFocused) runtime.interactionObserver?.invoke("focused") }
+                        .focusRequester(focusRequester),
+                    decorationBox = { inner ->
+                        if (tfv.text.isEmpty()) {
+                            Text(placeholderText, color = palette.textTertiary, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
-                        Text(item.source.label, fontSize = 12.sp, color = palette.accent)
-                        BrowserCircleIconButton(
-                            icon = BrowserIcons.ArrowUp,
-                            contentDescription = "填入地址：${item.title}",
-                            size = 44.dp,
-                            onClick = {
-                                onEdit()
-                                tfv = TextFieldValue(item.url, selection = TextRange(item.url.length))
-                                focusRequester.requestFocus()
-                                keyboard?.show()
-                            }
-                        )
+                        inner()
                     }
+                )
+                if (tfv.text.isNotEmpty()) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(36.dp)
+                            .browserBounceClick(scaleDown = 0.85f, shape = CircleShape) {
+                                onEdit()
+                                tfv = TextFieldValue("")
+                            }
+                            .background(palette.subtleSurface, CircleShape)
+                    ) {
+                        Icon(BrowserIcons.Close, contentDescription = "清空", tint = palette.textSecondary, modifier = Modifier.size(13.dp))
+                    }
+                    Spacer(Modifier.width(6.dp))
+                }
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(36.dp)
+                        .browserBounceClick(scaleDown = 0.85f, shape = CircleShape) {
+                            onSwitchToVoice(selectedEngine)
+                        }
+                        .background(palette.accentSoft, CircleShape)
+                ) {
+                    Icon(BrowserIcons.Mic, contentDescription = "切换语音输入", tint = palette.accent, modifier = Modifier.size(15.dp))
+                }
+            }
+
+            if (tfv.text.isNotBlank() && !isRoutingAi) {
+                BrowserPrimaryButton(
+                    label = "前往",
+                    height = 44.dp,
+                    onClick = {
+                        submit(tfv.text, selectedEngine)
+                    }
+                )
+            } else {
+                TextButton(onClick = onDismiss) {
+                    Text("取消", fontSize = 14.sp, color = palette.textSecondary)
                 }
             }
         }
     }
 }
 
+private fun BrowserTabItem.dismissSelection() {
+    selectedText = ""
+    webView?.evaluateJavascript("window.getSelection()?.removeAllRanges()", null)
+    showDock()
+}
+
 @Composable
 private fun SelectionFloatingActionBar(
-    selectedLength: Int,
-    onAskQingJian: () -> Unit,
-    onSaveVault: () -> Unit,
-    onCopy: () -> Unit,
-    onDismiss: () -> Unit
+    runtime: BrowserRuntimeHub,
+    tab: BrowserTabItem,
+    settingsOpen: Boolean,
+    onConfigure: () -> Unit,
+    onAskQingJian: () -> Unit
 ) {
     val palette = BrowserTheme.colors
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(palette.barSurface)
-            .border(0.6.dp, palette.accent.copy(alpha = 0.5f))
-            .padding(horizontal = 12.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
-    ) {
-        BrowserPrimaryButton(
-            label = "问青简 ($selectedLength 字)",
-            icon = BrowserIcons.Sparkles,
-            height = 36.dp,
-            onClick = onAskQingJian
-        )
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-            BrowserSecondaryButton(label = "存知识库", height = 34.dp, onClick = onSaveVault)
-            BrowserCircleIconButton(icon = BrowserIcons.Copy, contentDescription = "复制", size = 34.dp, iconSize = 16.dp, containerColor = palette.subtleSurface, onClick = onCopy)
-            BrowserCircleIconButton(icon = BrowserIcons.Close, contentDescription = "关闭", size = 34.dp, iconSize = 16.dp, onClick = onDismiss)
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val text = tab.selectedText
+    val document = tab.documentId
+    val url = tab.url
+    val pool = runtime.tabPool
+    var config by remember { mutableStateOf<AiEndpointConfig?>(null) }
+    var request by remember { mutableStateOf<CancellationSignal?>(null) }
+    var action by remember { mutableStateOf<SelectionAction?>(null) }
+    var result by remember { mutableStateOf("") }
+    var failed by remember { mutableStateOf(false) }
+    var more by remember { mutableStateOf(false) }
+    LaunchedEffect(settingsOpen) {
+        if (!tab.isIncognito && !settingsOpen) {
+            config = withContext(Dispatchers.IO) { runtime.aiClient.loadConfig() }
+        }
+    }
+    DisposableEffect(Unit) { onDispose { request?.cancel() } }
+    fun stillSelected() = pool.activeTab === tab && !tab.isIncognito && tab.documentId == document &&
+        tab.url == url && tab.selectedText == text && !tab.readerModeActive
+    fun runAction(next: SelectionAction) {
+        val cfg = config ?: return
+        if (!cfg.isLiveModelConfigured) return onConfigure()
+        if (request != null || !stillSelected()) return
+        val signal = CancellationSignal()
+        request = signal
+        action = next
+        result = ""
+        failed = false
+        more = false
+        scope.launch {
+            try {
+                val current = pool.evaluateJs(tab, BrowserDocumentScripts.selectionTextScript)
+                if (!stillSelected() || signal.isCanceled) return@launch
+                if (current != text) {
+                    tab.selectedText = ""
+                    BrowserFeedbackController.show("选段已变化，请重新选择", BrowserToastKind.INFO)
+                    return@launch
+                }
+                val answer = withContext(Dispatchers.IO) {
+                    runtime.aiClient.processSelectionBlocking(next, text, cfg, signal)
+                }
+                if (!signal.isCanceled && stillSelected()) result = answer
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                if (!signal.isCanceled && stillSelected()) failed = true
+            } finally {
+                if (request === signal) request = null
+            }
+        }
+    }
+    fun copy(value: String) {
+        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("quote", value))
+        BrowserFeedbackController.show("已复制", BrowserToastKind.SUCCESS)
+    }
+    Column(Modifier.fillMaxWidth().background(palette.barSurface).padding(horizontal = 12.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            val destination = config?.takeIf { it.isLiveModelConfigured }?.let { Uri.parse(it.effectiveBaseUrl).host }
+            val hint = when {
+                tab.isIncognito -> "无痕选段"
+                config == null -> "已选中"
+                destination == null -> "点下方操作配置模型"
+                else -> "仅发送${if (text.length >= 2000) "前 2000 字" else "选段"}至 $destination"
+            }
+            Column(Modifier.weight(1f).padding(top = 6.dp)) {
+                Text(text, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, color = palette.textPrimary)
+                Text(hint, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, color = palette.textSecondary)
+            }
+            BrowserCircleIconButton(icon = BrowserIcons.Copy, contentDescription = "复制选段",
+                size = 40.dp, iconSize = 16.dp, onClick = { copy(text); tab.dismissSelection() })
+            BrowserCircleIconButton(icon = BrowserIcons.Close, contentDescription = "关闭选段",
+                size = 40.dp, iconSize = 16.dp, onClick = { tab.dismissSelection() })
+        }
+        if (tab.isIncognito) return@Column
+        if (result.isNotBlank()) {
+            key(result) {
+                Text(result, Modifier.heightIn(max = (LocalConfiguration.current.screenHeightDp / 4).dp)
+                    .verticalScroll(rememberScrollState()).padding(vertical = 6.dp),
+                    color = palette.textPrimary, fontSize = 15.sp, lineHeight = 23.sp)
+            }
+        }
+        if (request != null || failed) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(if (failed) "${action?.label}失败，请检查网络或模型配置" else "正在${action?.label}…",
+                    Modifier.weight(1f), color = palette.textPrimary, fontSize = 14.sp)
+                if (failed) {
+                    TextButton(onClick = { action?.let(::runAction) }) { Text("重试") }
+                    TextButton(onClick = onConfigure) { Text("设置") }
+                } else {
+                    TextButton(onClick = { request?.cancel(); request = null }) { Text("取消") }
+                }
+            }
+        }
+        if (request == null) {
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                verticalAlignment = Alignment.CenterVertically) {
+                SelectionAction.entries.forEach { item ->
+                    TextButton(enabled = config != null, onClick = { runAction(item) }) {
+                        Text(item.label, color = if (action == item && result.isNotBlank()) palette.accent else palette.textPrimary)
+                    }
+                }
+                if (result.isNotBlank()) {
+                    TextButton(onClick = { copy(result) }) { Text("复制结果") }
+                }
+                TextButton(onClick = { more = !more }) { Text(if (more) "收起" else "更多") }
+            }
+            if (more) {
+                Row {
+                    TextButton(onClick = onAskQingJian) { Text("问青简") }
+                    TextButton(onClick = {
+                        runtime.saveNoteToVault(title = tab.title, url = url, markdown = "> $text\n\n来源：$url",
+                            handoffToQingJianApp = false)
+                        BrowserFeedbackController.show("已将选段归档至知识库", BrowserToastKind.SUCCESS)
+                        tab.dismissSelection()
+                    }) { Text("存知识库") }
+                    TextButton(onClick = onConfigure) { Text("配置模型") }
+                }
+            }
         }
     }
 }
@@ -2948,49 +3140,84 @@ private fun FindInPageBar(
 }
 
 @Composable
-private fun ReaderModeViewport(
-    snapshot: LReadSnapshot,
-    bilingualActive: Boolean = false,
-    bilingualTranslations: Map<String, String> = emptyMap(),
-    onToggleBilingual: () -> Unit = {},
-    onExitReader: () -> Unit
+private fun ReaderBar(
+    settings: BrowserSettingsStore,
+    tab: BrowserTabItem,
+    modifier: Modifier,
+    onToggleBilingual: () -> Unit,
+    onTabs: () -> Unit
 ) {
     val palette = BrowserTheme.colors
-    var fontScale by remember { mutableFloatStateOf(1.0f) }
+    var editing by remember(tab) { mutableStateOf(false) }
+    Column(modifier.fillMaxWidth().background(palette.barSurface)) {
+        HorizontalDivider(color = palette.hairline)
+        if (editing) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("字号 ${settings.readerSize}", Modifier.weight(1f), color = palette.textPrimary)
+                TextButton(enabled = settings.readerSize > 14,
+                    onClick = { settings.updateReaderStyle(settings.readerSize - 1, settings.readerSpacing) }) { Text("减小") }
+                TextButton(enabled = settings.readerSize < 26,
+                    onClick = { settings.updateReaderStyle(settings.readerSize + 1, settings.readerSpacing) }) { Text("增大") }
+                TextButton(onClick = { settings.updateReaderStyle(17, 170) }) { Text("重置") }
+            }
+            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("行距", Modifier.weight(1f), color = palette.textPrimary)
+                for ((label, spacing) in listOf("紧凑" to 140, "标准" to 170, "宽松" to 200)) {
+                    TextButton(onClick = { settings.updateReaderStyle(settings.readerSize, spacing) },
+                        modifier = Modifier.background(if (spacing == settings.readerSpacing) palette.accentSoft else Color.Transparent, CircleShape)) {
+                        Text(label, color = if (spacing == settings.readerSpacing) palette.accent else palette.textSecondary)
+                    }
+                }
+            }
+        }
+        Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp), horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = { editing = !editing }) { Text(if (editing) "完成" else "排版") }
+            TextButton(onClick = onToggleBilingual) { Text(if (tab.bilingualActive) "原文" else "双语") }
+            TextButton(onClick = { tab.readerModeActive = false }) { Text("退出阅读") }
+            BrowserCircleIconButton(icon = BrowserIcons.Layers, contentDescription = "切换标签页", onClick = onTabs)
+        }
+    }
+}
+
+@Composable
+private fun ReaderModeViewport(tab: BrowserTabItem, settings: BrowserSettingsStore, snapshot: LReadSnapshot) {
+    val palette = BrowserTheme.colors
+    val fontScale = settings.readerSize / 15.5f
+    val spacing = settings.readerSpacing / 100f
+    val threshold = with(LocalDensity.current) { 36.dp.toPx() }
+    val scroll = remember(tab, threshold) {
+        object : NestedScrollConnection {
+            override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+                tab.trackReadingDrag(-consumed.y, threshold)
+                return Offset.Zero
+            }
+        }
+    }
+    val state = rememberLazyListState(tab.readerIndex, tab.readerOffset)
+    DisposableEffect(state) {
+        onDispose {
+            tab.readerIndex = state.firstVisibleItemIndex
+            tab.readerOffset = state.firstVisibleItemScrollOffset
+        }
+    }
     val tablesByAnchor = remember(snapshot) { snapshot.tables.associateBy { it.anchorId } }
+    val content = remember(snapshot) {
+        val heading = snapshot.blocks.firstOrNull()
+        if (heading?.tag == "h1" && heading.plainText.trim() == snapshot.title.trim()) snapshot.blocks.drop(1)
+        else snapshot.blocks
+    }
 
     LazyColumn(
+        state = state,
         modifier = Modifier
-            .fillMaxSize()
+            .fillMaxSize().nestedScroll(scroll)
             .background(palette.canvas)
             .padding(horizontal = 20.dp),
         contentPadding = PaddingValues(vertical = 18.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Icon(BrowserIcons.BookOpen, contentDescription = null, tint = palette.accent, modifier = Modifier.size(16.dp))
-                    Text("素笺清爽阅读", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = palette.accent)
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    BrowserSecondaryButton(
-                        label = if (bilingualActive) "原文" else "双语",
-                        icon = BrowserIcons.Translate,
-                        contentColor = if (bilingualActive) palette.accent else palette.textPrimary,
-                        height = 30.dp,
-                        onClick = onToggleBilingual
-                    )
-                    BrowserSecondaryButton(label = "A-", height = 30.dp, onClick = { fontScale = (fontScale - 0.1f).coerceAtLeast(0.85f) })
-                    BrowserSecondaryButton(label = "A+", height = 30.dp, onClick = { fontScale = (fontScale + 0.1f).coerceAtMost(1.4f) })
-                    BrowserSecondaryButton(label = "退出阅读", height = 30.dp, onClick = onExitReader)
-                }
-            }
-            Spacer(Modifier.height(10.dp))
             Text(
                 snapshot.title,
                 fontSize = (21 * fontScale).sp,
@@ -3004,7 +3231,7 @@ private fun ReaderModeViewport(
             }
             HorizontalDivider(modifier = Modifier.padding(top = 12.dp), color = palette.hairline)
         }
-        items(snapshot.blocks, key = { it.anchorId }) { blk ->
+        items(content, key = { it.anchorId }) { blk ->
             val tbl = tablesByAnchor[blk.anchorId]
             if (tbl != null) {
                 BrowserSurfaceCard(containerColor = palette.subtleSurface) {
@@ -3013,7 +3240,7 @@ private fun ReaderModeViewport(
                             Text(tbl.caption, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = palette.textPrimary)
                             Spacer(Modifier.height(4.dp))
                         }
-                        Text(tbl.toMarkdownTable(), fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = palette.textPrimary)
+                        Text(tbl.toMarkdownTable(), fontFamily = FontFamily.Monospace, fontSize = (12 * fontScale).sp, lineHeight = (12 * fontScale * spacing).sp, color = palette.textPrimary)
                     }
                 }
             } else {
@@ -3023,12 +3250,12 @@ private fun ReaderModeViewport(
                     "h3" -> 16f
                     else -> 15.5f
                 } * fontScale
-                val translated = if (bilingualActive) bilingualTranslations[blk.anchorId] else null
+                val translated = if (tab.bilingualActive) tab.bilingualTranslations[blk.anchorId] else null
                 Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                     Text(
                         text = blk.plainText,
                         fontSize = baseSp.sp,
-                        lineHeight = (baseSp * 1.68f).sp,
+                        lineHeight = (baseSp * spacing).sp,
                         fontWeight = if (blk.tag.startsWith("h")) FontWeight.SemiBold else FontWeight.Normal,
                         fontFamily = if (blk.tag == "pre") FontFamily.Monospace else FontFamily.Default,
                         color = palette.textPrimary
@@ -3044,13 +3271,13 @@ private fun ReaderModeViewport(
                                     .width(2.5.dp)
                                     .height(18.dp)
                                     .padding(top = 3.dp)
-                                    .background(Color(0xFF0F766E), RoundedCornerShape(2.dp))
+                                    .background(palette.accent, RoundedCornerShape(2.dp))
                             )
                             Spacer(Modifier.width(8.dp))
                             Text(
                                 text = translated,
                                 fontSize = (baseSp * 0.94f).sp,
-                                lineHeight = (baseSp * 1.6f).sp,
+                                lineHeight = (baseSp * spacing * 0.94f).sp,
                                 color = palette.textSecondary
                             )
                         }
@@ -3134,21 +3361,29 @@ private fun RouteErrorStateView(
 }
 
 @Composable
+private fun ContextTargetHeader(kind: String, target: String) {
+    val palette = BrowserTheme.colors
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text(kind, fontSize = 13.sp, color = palette.accent, fontWeight = FontWeight.SemiBold)
+        Text(target, fontSize = 12.sp, color = palette.textSecondary, maxLines = 2, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+@Composable
 private fun ContextMenuActionRow(
     icon: ImageVector,
     label: String,
     tint: Color = BrowserTheme.colors.textPrimary,
     onClick: () -> Unit
 ) {
-    BrowserSurfaceCard(
-        cornerRadius = 14.dp,
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
-        onClick = onClick
+    Row(
+        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(18.dp))
-            Text(label, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = tint)
-        }
+        Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp))
+        Text(label, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = tint)
     }
 }
 

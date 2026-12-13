@@ -75,11 +75,12 @@ class Device:
             time.sleep(0.15)
         raise AssertionError(f"Unexpected screen: {[x for x in labels if x]}")
 
-    def tap(self, label):
-        screen = self.wait(lambda labels: label in labels)
+    def tap(self, label, *alternatives):
+        choices = (label, *alternatives)
+        screen = self.wait(lambda labels: any(choice in labels for choice in choices))
         parents = {child: parent for parent in screen.iter() for child in parent}
         for node in screen.iter("node"):
-            if label not in (node.get("text"), node.get("content-desc")):
+            if node.get("text") not in choices and node.get("content-desc") not in choices:
                 continue
             while node.get("bounds") == "[0,0][0,0]" and node in parents:
                 node = parents[node]
@@ -142,14 +143,19 @@ def check(device, origin):
     view("D")
     device.document("D")
     device.back()
+    device.wait(lambda labels: "Document D" not in labels and "更多功能与主题" not in labels)
+    device.launch("-a", "android.intent.action.MAIN")
+    device.document("D")
+    print("PASS external root Back leaves browser and preserves page", flush=True)
+    device.tap("后退")
     for action in ("SEND", "VIEW"):
-        device.tap("语音或输入需求 · AI 直搜 Google / arXiv…")
+        device.tap("输入网址或搜索内容", "语音或输入需求 · AI 直搜 Google / arXiv…")
         device.wait(lambda labels: "取消" in labels)
         if action == "SEND":
             device.launch("-a", "android.intent.action.SEND", "-t", "text/plain",
                           "--es", "android.intent.extra.TEXT", origin + "/D")
             device.document("D")
-            device.back()
+            device.tap("后退")
         else:
             view("A")
             device.document("A")
@@ -169,6 +175,13 @@ def check(device, origin):
                  x, str(top + (bottom - top) // 4), "500")
     time.sleep(0.8)
     scrolled = device.wait(lambda labels: any(x and re.fullmatch(r"Offset [1-9]\d*", x) for x in labels))
+    if any(n.get("content-desc") == "显示工具栏" for n in scrolled.iter("node")):
+        # Some API 30 emulators clip the bottom handle to zero bounds in uiautomator.
+        # Reveal the dock with a short reverse drag, then measure the actual position.
+        device.shell("input", "swipe", x, str(top + (bottom - top) // 3),
+                     x, str(top + (bottom - top) // 2), "550")
+        scrolled = device.wait(lambda labels: "更多功能与主题" in labels and
+                               any(x and re.fullmatch(r"Offset [1-9]\d*", x) for x in labels))
     offset = next(int(n.get("text").split()[1]) for n in scrolled.iter("node")
                   if n.get("text", "").startswith("Offset "))
     print(f"Reading position before restart: {offset} CSS pixels", flush=True)

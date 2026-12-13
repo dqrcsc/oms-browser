@@ -113,6 +113,14 @@ class OmsBrowserApplication : Application() {
         runtime.initializeAsync()
     }
 
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (::runtime.isInitialized && (level in TRIM_MEMORY_RUNNING_LOW..TRIM_MEMORY_RUNNING_CRITICAL ||
+                level >= TRIM_MEMORY_BACKGROUND)) {
+            runtime.tabPool.trimBackgroundTabs(underPressure = true)
+        }
+    }
+
     companion object {
         @Volatile
         var instance: OmsBrowserApplication? = null
@@ -153,6 +161,8 @@ class BrowserRuntimeHub(private val appContext: Context) {
         bridgeCall = hostBridge::call
     )
 
+    // Optional instrumentation callback. No page content, URLs or input values.
+    internal var interactionObserver: ((String) -> Unit)? = null
     var isAppInForeground by mutableStateOf(false)
 
     var isDefaultBrowser by mutableStateOf(false)
@@ -363,23 +373,23 @@ class BrowserRuntimeHub(private val appContext: Context) {
     suspend fun executeSmartSearch(
         rawInput: String,
         preferredEngine: SearchEngineTarget = SearchEngineTarget.AUTO_AI,
-        targetTab: BrowserTabItem? = null
+        targetTab: BrowserTabItem? = null,
+        aiRequest: android.os.CancellationSignal? = null
     ): ResolvedSearchPlan {
-        val effectiveEngine = if (preferredEngine == SearchEngineTarget.AUTO_AI) {
-            settings.defaultSearchEngine
-        } else {
-            preferredEngine
+        val engine = if (preferredEngine == SearchEngineTarget.AUTO_AI) settings.defaultSearchEngine else preferredEngine
+        val document = targetTab?.documentId
+        val direct = AiSearchRouter.tryResolveDirectUrl(rawInput, SearchEngineTarget.AUTO_AI)
+        val plan = when {
+            direct != null -> direct
+            aiRequest == null || targetTab?.isIncognito == true ->
+                AiSearchRouter.resolveDeterministically(rawInput, engine, proxyNodeCount > 0)
+            else -> withContext(Dispatchers.IO) {
+                AiSearchRouter.resolveSmartTextBlocking(rawInput, engine, proxyNodeCount > 0, aiClient, aiRequest)
+            }
         }
-        // An explicit address in automatic mode always wins over the default search engine.
-        val plan = withContext(Dispatchers.IO) {
-            AiSearchRouter.tryResolveDirectUrl(rawInput, preferredEngine) ?: AiSearchRouter.resolveSmartTextBlocking(
-                rawInput = rawInput,
-                preferredEngine = effectiveEngine,
-                hasProxyNodes = proxyNodeCount > 0,
-                aiClient = aiClient
-            )
-        }
-        if (plan.targetUrl.isNotBlank()) {
+        if (aiRequest?.isCanceled != true && plan.targetUrl.isNotBlank() &&
+            (targetTab == null || (tabPool.activeTab === targetTab && targetTab.documentId == document))
+        ) {
             tabPool.openOrNavigateSearchPlan(plan, targetTab)
         }
         return plan
@@ -390,6 +400,7 @@ class BrowserRuntimeHub(private val appContext: Context) {
         preferredEngine: SearchEngineTarget = SearchEngineTarget.AUTO_AI,
         targetTab: BrowserTabItem? = null
     ): ResolvedSearchPlan {
+        check(targetTab?.isIncognito != true) { "无痕模式不发送录音到 AI 模型" }
         val plan = withContext(Dispatchers.IO) {
             AiSearchRouter.resolveVoiceWavBlocking(
                 wavBytes = wavBytes,
@@ -757,8 +768,7 @@ class BrowserRuntimeHub(private val appContext: Context) {
 
     fun clearHistory() {
         history.clear()
-        tabPool.recentlyClosedTabs.clear()
-        tabPool.lastUndoableClosedTab = null
+        tabPool.clearClosedPages()
         scope.launch(Dispatchers.IO) {
             runCatching { db.clearHistory() }
         }
@@ -855,7 +865,8 @@ class BrowserRuntimeHub(private val appContext: Context) {
         val arr = JSONArray()
         val persistedIds = HashSet<String>()
         val keep = tabPool.tabs.filter { !it.isIncognito && (it.url.isNotBlank() || it.plane == TabPlane.AGENT) }
-            .sortedWith(compareByDescending<BrowserTabItem> { it.tabId == tabPool.activeTabId }.thenByDescending { it.lastSelectedAt })
+            .sortedWith(compareByDescending<BrowserTabItem> { it.tabId == tabPool.activeTabId }
+                .thenByDescending { it.pinned }.thenByDescending { it.lastSelectedAt })
             .take(24).toSet()
         tabPool.tabs.filter { it in keep }.forEach { t ->
             if (captureNavigation) t.captureReadingNavigation()
@@ -868,6 +879,9 @@ class BrowserRuntimeHub(private val appContext: Context) {
                     .put("title", t.title)
                     .put("scrollY", t.pendingRestoreScrollY.takeIf { it > 0 } ?: t.lastScrollY)
                     .put("lastSelectedAt", t.lastSelectedAt)
+                    .put("pinned", t.pinned)
+                    .put("opener", t.openerId?.takeIf { id -> keep.any { it.tabId == id } })
+                    .put("group", t.groupName.takeIf { t.plane == TabPlane.HUMAN && it.isNotBlank() })
                     .put("navigation", t.savedNavigation.takeIf { t.savedNavigationUrl == t.url })
                     .put("desktopMode", t.desktopMode)
                     .put("boundTaskId", t.boundTaskId ?: "")
@@ -951,6 +965,9 @@ class BrowserRuntimeHub(private val appContext: Context) {
                         lastScrollY = o.optInt("scrollY", 0)
                         pendingRestoreScrollY = lastScrollY
                         lastSelectedAt = o.optLong("lastSelectedAt")
+                        pinned = plane == TabPlane.HUMAN && o.optBoolean("pinned")
+                        if (plane == TabPlane.HUMAN) openerId = o.optString("opener").takeIf { it.isNotEmpty() }
+                        if (plane == TabPlane.HUMAN) groupName = o.optString("group").trim().take(24)
                         savedNavigation = o.optJSONObject("navigation")
                         savedNavigationUrl = url
                         awaitingRestore = true

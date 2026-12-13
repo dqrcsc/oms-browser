@@ -10,6 +10,51 @@ package com.oms.browser.page
  */
 object BrowserDocumentScripts {
 
+    // Use the same bounded, read-only selection both for the toolbar and just before a request.
+    val selectionTextScript = """
+        (function() {
+          var el = document.activeElement;
+          var sel = window.getSelection();
+          if (!sel || sel.isCollapsed || (el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)))) return '';
+          return sel.toString().replace(/\s+/g, ' ').trim().slice(0, 2000);
+        })()
+    """.trimIndent()
+
+    fun buildSelectionWatcherScript(): String = """
+        (function() {
+          if (window.__omsSelectionInstalled) return;
+          window.__omsSelectionInstalled = true;
+          var selTimer = null;
+          document.addEventListener('selectionchange', function() {
+            if (selTimer) clearTimeout(selTimer);
+            selTimer = setTimeout(function() {
+              try {
+                var sel = window.getSelection();
+                var text = $selectionTextScript;
+                if (window.omsBridge && typeof window.omsBridge.postMessage === 'function') {
+                  var anchorBlock = '';
+                  if (sel && sel.anchorNode) {
+                    var cur = sel.anchorNode.nodeType === 1 ? sel.anchorNode : sel.anchorNode.parentElement;
+                    while (cur && cur !== document.body) {
+                      if (cur.getAttribute && cur.getAttribute('data-oms-block-id')) {
+                        anchorBlock = cur.getAttribute('data-oms-block-id');
+                        break;
+                      }
+                      cur = cur.parentElement;
+                    }
+                  }
+                  window.omsBridge.postMessage(JSON.stringify({
+                    type: 'selection_changed',
+                    text: text,
+                    blockAnchor: anchorBlock
+                  }));
+                }
+              } catch (_) {}
+            }, 200);
+          });
+        })();
+    """.trimIndent()
+
     /**
      * Injected at `DOCUMENT_START` before any page script executes.
      */
@@ -179,36 +224,7 @@ object BrowserDocumentScripts {
             } catch (_) {}
           });
 
-          // 4. P3-1: 200ms debounced selection watcher -> WebMessageListener (`omsBridge`)
-          var selTimer = null;
-          document.addEventListener('selectionchange', function() {
-            if (selTimer) clearTimeout(selTimer);
-            selTimer = setTimeout(function() {
-              try {
-                var sel = window.getSelection();
-                var text = sel ? sel.toString().replace(/\s+/g, ' ').trim() : '';
-                if (window.omsBridge && typeof window.omsBridge.postMessage === 'function') {
-                  var anchorBlock = '';
-                  if (sel && sel.anchorNode) {
-                    var cur = sel.anchorNode.nodeType === 1 ? sel.anchorNode : sel.anchorNode.parentElement;
-                    while (cur && cur !== document.body) {
-                      if (cur.getAttribute && cur.getAttribute('data-oms-block-id')) {
-                        anchorBlock = cur.getAttribute('data-oms-block-id');
-                        break;
-                      }
-                      cur = cur.parentElement;
-                    }
-                  }
-                  window.omsBridge.postMessage(JSON.stringify({
-                    type: 'selection_changed',
-                    text: text.slice(0, 2000),
-                    length: text.length,
-                    blockAnchor: anchorBlock
-                  }));
-                }
-              } catch (_) {}
-            }, 200);
-          });
+          ${buildSelectionWatcherScript()}
 
           // 5. Non-intrusive Video & YouTube SPA / Bilibili CC Caption Telemetry (`video_telemetry` -> `omsBridge`)
           window.__omsVideoCache = { key: '', transcript: '', lang: '', fetching: false, lastPostMs: 0 };
