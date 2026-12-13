@@ -116,6 +116,65 @@ class BrowserProxyTest {
     }
 
     @Test
+    fun `youtube media follows existing domain preset without overriding explicit routes`() {
+        val engine = StrictHostRuleEngine()
+        val media = listOf("i.ytimg.com", "i9.ytimg.com", "rr2---sn-a5.googlevideo.com.",
+            "GOOGLEVIDEO.COM", "yt3.ggpht.com", "yt3.googleusercontent.com", "youtubei.googleapis.com")
+        media.forEach { assertEquals(RouteAction.DIRECT, engine.decide(it).action) }
+        engine.loadSerializedRules("SUFFIX|youtube.com|STRICT_PROXY|1|existing preset")
+        media.forEach {
+            val decision = engine.decide(it)
+            assertEquals(it, RouteAction.STRICT_PROXY, decision.action)
+            assertEquals(RuleSource.YOUTUBE_MEDIA, decision.source)
+        }
+        listOf("badytimg.com", "googlevideo.com.example.org", "notgooglevideo.com",
+            "photos.googleusercontent.com", "other.ggpht.com", "other.googleapis.com").forEach {
+            assertEquals(it, RouteAction.DIRECT, engine.decide(it).action)
+        }
+        assertEquals(1, engine.listUserRules().size)
+        engine.upsertUserRule("i.ytimg.com", false, RouteAction.DIRECT)
+        engine.updateSubscriptionRules(listOf("DOMAIN-SUFFIX,googlevideo.com,DIRECT"))
+        engine.subscriptionRulesEnabled = true
+        assertEquals(RuleSource.USER_EXACT, engine.decide("i.ytimg.com").source)
+        assertEquals(RouteAction.DIRECT, engine.decide("i.ytimg.com").action)
+        assertEquals(RouteAction.DIRECT, engine.decide("rr2.googlevideo.com").action)
+        engine.removeUserRule("youtube.com")
+        engine.upsertUserRule("youtube.com", false, RouteAction.STRICT_PROXY)
+        assertEquals(RouteAction.DIRECT, engine.decide("i9.ytimg.com").action)
+    }
+
+    @Test
+    fun `youtube thumbnail and range requests never fall back to direct when a node is unavailable`() {
+        val engine = StrictHostRuleEngine().apply { upsertUserRule("youtube.com") }
+        val direct = AtomicInteger()
+        val router = SmartRegionRouter(initialNodes = emptyList())
+        BrowserStrictProxyGateway(router = router, ruleEngine = engine,
+            directTunnelFactory = { _, _, _, _ -> direct.incrementAndGet(); error("Unexpected direct request") },
+            nodeTunnelFactory = { _, _, _, init, _, timeout ->
+                ProxyTunnelConnector.openDirectTunnel("127.0.0.1", originB.port, init, timeout)
+            }
+        ).use { gateway ->
+            gateway.start(0)
+            val client = gateway.createAuthenticatedGatewayClient()
+            val requests = listOf(
+                Request.Builder().url("http://i.ytimg.com/vi/example/hqdefault.jpg").build(),
+                Request.Builder().url("http://rr1.googlevideo.com/videoplayback").header("Range", "bytes=0-99").build()
+            )
+            requests.forEach { request ->
+                client.newCall(request).execute().use { assertFalse(it.isSuccessful) }
+                assertEquals(ConnectionStage.NO_AVAILABLE_NODES, gateway.diagnostics.latestForHost(request.url.host)?.stage)
+            }
+            router.updateNodes(listOf(ProxyNode("fixture", "http", "127.0.0.1", originB.port)))
+            requests.forEach { request ->
+                client.newCall(request).execute().use { assertTrue(it.isSuccessful) }
+                assertEquals(RouteAction.STRICT_PROXY, gateway.diagnostics.latestForHost(request.url.host)?.action)
+            }
+            assertEquals(2, originB.hitTraces.size)
+            assertEquals(0, direct.get())
+        }
+    }
+
+    @Test
     fun `strict host rule engine respects label boundaries, defaults to direct, and isolates subscription rules`() {
         val engine = StrictHostRuleEngine()
         engine.upsertUserRule("example.org", includeSubdomains = true, action = RouteAction.STRICT_PROXY)
@@ -276,6 +335,15 @@ class BrowserProxyTest {
 
     @Test
     fun `P1-4 tightening live host from DIRECT to STRICT_PROXY severs pooled direct socket immediately without killing process`() {
+        assertDirectTunnelEvicted("live.example.test", "live.example.test")
+    }
+
+    @Test
+    fun `tightening youtube closes existing direct video tunnels`() {
+        assertDirectTunnelEvicted("rr1.googlevideo.com", "youtube.com")
+    }
+
+    private fun assertDirectTunnelEvicted(host: String, rule: String) {
         val proxyNodeHits = AtomicInteger(0)
         val node = ProxyNode(name = "SG-Fast", protocol = "trojan", server = "10.0.0.9", port = 443)
         val router = SmartRegionRouter(initialNodes = listOf(node))
@@ -299,8 +367,8 @@ class BrowserProxyTest {
             val authHdr = okhttp3.Credentials.basic(gw.authUser, gw.authSecret)
             rawClient.getOutputStream().write(
                 (
-                    "CONNECT live.example.test:${originA.port} HTTP/1.1\r\n" +
-                        "Host: live.example.test:${originA.port}\r\n" +
+                    "CONNECT $host:${originA.port} HTTP/1.1\r\n" +
+                        "Host: $host:${originA.port}\r\n" +
                         "Proxy-Authorization: $authHdr\r\n\r\n"
                     ).toByteArray(Charsets.US_ASCII)
             )
@@ -311,7 +379,7 @@ class BrowserProxyTest {
 
             // Send first HTTP request inside the CONNECT tunnel -> goes DIRECT
             rawClient.getOutputStream().write(
-                "GET /before-tighten HTTP/1.1\r\nHost: live.example.test\r\n\r\n".toByteArray(Charsets.US_ASCII)
+                "GET /before-tighten HTTP/1.1\r\nHost: $host\r\n\r\n".toByteArray(Charsets.US_ASCII)
             )
             assertTrue(reader.readLine().contains("200"))
             var contentLen = 0
@@ -331,14 +399,14 @@ class BrowserProxyTest {
             }
             assertEquals("ORIGIN_A:/before-tighten", String(bodyChars))
             assertEquals(0, proxyNodeHits.get())
-            assertEquals(1, gw.activeConnectionCount("live.example.test"))
+            assertEquals(1, gw.activeConnectionCount(host))
 
-            // Tighten `live.example.test` to STRICT_PROXY -> must evict & close the live direct socket immediately!
-            gw.tightenHostToStrictProxy("live.example.test", includeSubdomains = true)
+            // Tighten the site to STRICT_PROXY -> must evict & close the live direct socket immediately!
+            gw.tightenHostToStrictProxy(rule, includeSubdomains = true)
 
             // Old pooled tunnel socket must no longer carry traffic!
             val afterDead = try {
-                rawClient.getOutputStream().write("GET /stale HTTP/1.1\r\nHost: live.example.test\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                rawClient.getOutputStream().write("GET /stale HTTP/1.1\r\nHost: $host\r\n\r\n".toByteArray(Charsets.US_ASCII))
                 rawClient.getOutputStream().flush()
                 reader.readLine()
             } catch (_: Throwable) {
@@ -350,7 +418,7 @@ class BrowserProxyTest {
 
             // Subsequent request via gateway routes strictly through SG-Fast node!
             val httpClient = gw.createAuthenticatedGatewayClient()
-            httpClient.newCall(Request.Builder().url("http://live.example.test:${originA.port}/after-tighten").build()).execute().use { resp ->
+            httpClient.newCall(Request.Builder().url("http://$host:${originA.port}/after-tighten").build()).execute().use { resp ->
                 assertEquals(200, resp.code)
             }
             assertEquals(1, proxyNodeHits.get())
