@@ -163,6 +163,7 @@ class MainActivity : ComponentActivity() {
         super.onPause()
         val runtime = (application as OmsBrowserApplication).runtime
         runtime.isAppInForeground = false
+        runtime.otaManager.onActivityPaused()
         runtime.flushTabsStateAsync()
         runtime.flushProtocolStatesAsync()
         runtime.purgeExpiredAgentSnapshotsAsync()
