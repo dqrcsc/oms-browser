@@ -515,11 +515,7 @@ class BrowserTabPool(
             val selected = tab.lastSelectedAt
             // A missing or inconclusive response never authorizes discarding a live page.
             tab.probeRunning = true
-            view.evaluateJavascript("""(function(){
-                if (document.readyState !== 'complete' || document.designMode === 'on') return false;
-                if (document.querySelector('form, input, textarea, select, [contenteditable], iframe, object, embed, canvas')) return false;
-                return !Array.from(document.querySelectorAll('video,audio')).some(function(m){return !m.paused || m.currentTime > 0});
-            })()""") { safe ->
+            view.evaluateJavascript(BrowserDocumentScripts.tabSleepSafetyProbeScript) { safe ->
                 tab.probeRunning = false
                 if (safe != "true" || tab.webView !== view || tab.documentId != document ||
                     tab.lastSelectedAt != selected || !canSleep(tab) || view.url != tab.url) return@evaluateJavascript
@@ -965,6 +961,7 @@ class BrowserTabPool(
         if (removed.isIncognito && tabs.none { it.isIncognito }) {
             // Last incognito tab gone: drop its cookies/storage instead of keeping them for next time.
             runtime.settings.endPrivateSession()
+            runtime.faviconStore.clearPrivateIcons()
             IncognitoWebProfile.endSession()
             WebFilePicker.purgeCameraCaptures(appContext)
         } else if (!removed.isIncognito && !batch) {
@@ -2627,6 +2624,9 @@ class BrowserTabPool(
                         tab.observedPageHosts.clear()
                         Uri.parse(url).host?.let { tab.observedPageHosts.add(it.lowercase()) }
                         applyWebAppearanceToTab(tab)
+                        if (favicon != null) {
+                            runtime.faviconStore.putIcon(url, favicon, isIncognito = tab.isIncognito)
+                        }
                     }
                 }
 
@@ -2746,6 +2746,12 @@ class BrowserTabPool(
 
                 override fun onReceivedTitle(view: WebView?, title: String?) {
                     if (view === tab.webView && !title.isNullOrBlank()) tab.title = title
+                }
+
+                override fun onReceivedIcon(view: WebView?, icon: Bitmap?) {
+                    if (view == null || view !== tab.webView || icon == null) return
+                    val sourceUrl = view.url?.takeIf { it.startsWith("http", true) } ?: tab.url
+                    runtime.faviconStore.putIcon(sourceUrl, icon, isIncognito = tab.isIncognito)
                 }
 
                 // B0: OAuth popup child window support (`target="_blank"` / `window.open` sign-in flows)

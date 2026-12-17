@@ -20,6 +20,50 @@ object BrowserDocumentScripts {
         })()
     """.trimIndent()
 
+    /**
+     * Checks whether a background page is safe to release under memory or idle trimming:
+     * allows normal pages that contain search inputs, static forms, embeds or charts, while
+     * protecting unsaved form/textarea/contenteditable drafts and active media playback.
+     */
+    val tabSleepSafetyProbeScript = """
+        (function() {
+          if (document.readyState !== 'complete' || document.designMode === 'on') return false;
+          if (window.__omsEditableDirty) return false;
+          var active = document.activeElement;
+          if (active && active.isContentEditable) return false;
+          var fields = document.querySelectorAll('input, textarea, select');
+          for (var i = 0; i < fields.length; i++) {
+            var el = fields[i];
+            var tag = (el.tagName || '').toUpperCase();
+            if (tag === 'TEXTAREA') {
+              if (el.value !== el.defaultValue || (el.value || '').trim().length > 0) return false;
+            } else if (tag === 'SELECT') {
+              var opts = el.options || [];
+              for (var j = 0; j < opts.length; j++) {
+                if (opts[j].selected !== opts[j].defaultSelected) return false;
+              }
+            } else if (tag === 'INPUT') {
+              var type = (el.type || 'text').toLowerCase();
+              if (type === 'hidden' || type === 'submit' || type === 'button' || type === 'reset' || type === 'image') continue;
+              if (type === 'checkbox' || type === 'radio') {
+                if (el.checked !== el.defaultChecked) return false;
+              } else if (type === 'file') {
+                if (el.files && el.files.length > 0) return false;
+              } else if (type === 'password') {
+                if ((el.value || '').length > 0) return false;
+              } else if (el.value !== el.defaultValue) {
+                return false;
+              }
+            }
+          }
+          var media = document.querySelectorAll('video, audio');
+          for (var m = 0; m < media.length; m++) {
+            if (!media[m].paused || media[m].currentTime > 0) return false;
+          }
+          return true;
+        })()
+    """.trimIndent()
+
     fun buildSelectionWatcherScript(): String = """
         (function() {
           if (window.__omsSelectionInstalled) return;
@@ -204,7 +248,16 @@ object BrowserDocumentScripts {
             return hidden.length + unfolded.length;
           };
 
-          // 3. Track DOM mutations for snapshotRevision & SPA readiness
+          // 3. Track DOM mutations for snapshotRevision & SPA readiness, plus rich-text draft edits
+          window.__omsEditableDirty = false;
+          document.addEventListener('input', function(e) {
+            try {
+              var target = e && e.target;
+              if (target && (target.isContentEditable || (target.closest && target.closest('[contenteditable="true"],[contenteditable=""]')))) {
+                window.__omsEditableDirty = true;
+              }
+            } catch (_) {}
+          }, true);
           window.__omsLastMutationMs = Date.now();
           document.addEventListener('DOMContentLoaded', function() {
             applyCosmeticClean();

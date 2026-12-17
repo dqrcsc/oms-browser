@@ -218,6 +218,7 @@ class BrowserRuntimeHub(private val appContext: Context) {
     val snapshotsDir: File = File(appContext.filesDir, "snapshots").apply { mkdirs() }
     val downloadsDir: File = File(appContext.filesDir, "downloads").apply { mkdirs() }
     val downloadFiles = com.oms.browser.system.DownloadFiles(downloadsDir)
+    val faviconStore = com.oms.browser.system.FaviconStore(appContext, scope)
 
     private val proxyGateDeferred = CompletableDeferred<Boolean>()
     private val persistedStateDeferred = CompletableDeferred<Boolean>()
@@ -1101,6 +1102,7 @@ class BrowserRuntimeHub(private val appContext: Context) {
                 val loadedNotes = runCatching { db.listVaultNotes() }.getOrDefault(emptyList())
                 val loadedAmbient = runCatching { db.listAmbientItems() }.getOrDefault(emptyList())
                 val loadedDismissed = runCatching { db.listDismissedAmbientUrls() }.getOrDefault(emptySet())
+                runCatching { faviconStore.preloadTopIconsBlocking() }
                 ColdStartLoadedData(
                     bookmarks = loadedBookmarks,
                     history = loadedHistory,

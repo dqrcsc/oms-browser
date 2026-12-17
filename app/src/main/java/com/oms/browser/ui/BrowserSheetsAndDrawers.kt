@@ -1774,14 +1774,14 @@ fun DualPlaneTabGridSheet(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 modifier = Modifier.weight(1f)
                             ) {
-                                Box(
-                                    contentAlignment = Alignment.Center,
-                                    modifier = Modifier
-                                        .size(22.dp)
-                                        .background(palette.subtleSurface, CircleShape)
-                                ) {
-                                    Text(monogram.toString(), fontSize = 11.sp, fontWeight = FontWeight.Bold, color = palette.accent)
-                                }
+                                SiteFaviconAvatar(
+                                    faviconStore = runtime.faviconStore,
+                                    url = tab.url,
+                                    fallbackText = monogram.toString(),
+                                    isIncognito = tab.isIncognito,
+                                    size = 22.dp,
+                                    fontSize = 11.sp
+                                )
                                 Text(
                                     host.ifBlank { if (tab.isIncognito) "无痕页" else "起始页" },
                                     fontSize = 11.sp,
@@ -2044,23 +2044,38 @@ fun BookmarksAndHistorySheet(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    entry.title,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    fontSize = 13.5.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = palette.textPrimary
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                SiteFaviconAvatar(
+                                    faviconStore = runtime.faviconStore,
+                                    url = entry.url,
+                                    fallbackIcon = BrowserIcons.Bookmark,
+                                    isIncognito = false,
+                                    size = 28.dp,
+                                    iconSize = 15.dp,
+                                    contentColor = palette.accent
                                 )
-                                Spacer(Modifier.height(2.dp))
-                                Text(
-                                    entry.url,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    fontSize = 11.5.sp,
-                                    color = palette.textTertiary
-                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        entry.title,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        fontSize = 13.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = palette.textPrimary
+                                    )
+                                    Spacer(Modifier.height(2.dp))
+                                    Text(
+                                        entry.url,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        fontSize = 11.5.sp,
+                                        color = palette.textTertiary
+                                    )
+                                }
                             }
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
@@ -2107,22 +2122,39 @@ fun BookmarksAndHistorySheet(
                         contentPadding = PaddingValues(horizontal = 13.dp, vertical = 10.dp),
                         onClick = { onNavigate(entry.url) }
                     ) {
-                        Text(
-                            entry.title,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = palette.textPrimary
-                        )
-                        Spacer(Modifier.height(2.dp))
-                        Text(
-                            entry.url,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            fontSize = 11.5.sp,
-                            color = palette.textTertiary
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            SiteFaviconAvatar(
+                                faviconStore = runtime.faviconStore,
+                                url = entry.url,
+                                fallbackIcon = BrowserIcons.History,
+                                isIncognito = false,
+                                size = 28.dp,
+                                iconSize = 15.dp,
+                                contentColor = palette.textTertiary
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    entry.title,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = palette.textPrimary
+                                )
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    entry.url,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    fontSize = 11.5.sp,
+                                    color = palette.textTertiary
+                                )
+                            }
+                        }
                     }
                 }
             }

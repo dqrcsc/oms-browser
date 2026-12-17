@@ -2288,12 +2288,23 @@ private fun StartHomeScreen(
                                             tileShape
                                         )
                                 ) {
-                                    Text(
-                                        text = site.monogram,
-                                        fontSize = 16.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = siteTint
-                                    )
+                                    val quickFavicon = if (!privateMode) runtime.faviconStore.iconForUrl(site.url, isIncognito = false) else null
+                                    if (quickFavicon != null && !quickFavicon.isRecycled) {
+                                        Image(
+                                            bitmap = quickFavicon.asImageBitmap(),
+                                            contentDescription = null,
+                                            modifier = Modifier
+                                                .size(26.dp)
+                                                .clip(RoundedCornerShape(6.dp))
+                                        )
+                                    } else {
+                                        Text(
+                                            text = site.monogram,
+                                            fontSize = 16.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = siteTint
+                                        )
+                                    }
                                     if (isEditingQuickSites) {
                                         Box(
                                             contentAlignment = Alignment.Center,
@@ -2428,7 +2439,15 @@ private fun StartHomeScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Icon(BrowserIcons.Globe, contentDescription = null, tint = palette.textTertiary, modifier = Modifier.size(15.dp))
+                            SiteFaviconAvatar(
+                                faviconStore = runtime.faviconStore,
+                                url = item.url,
+                                fallbackIcon = BrowserIcons.Globe,
+                                isIncognito = false,
+                                size = 26.dp,
+                                iconSize = 14.dp,
+                                contentColor = palette.textTertiary
+                            )
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(item.title, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Text(item.url, fontSize = 11.sp, color = palette.textTertiary, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -2926,7 +2945,15 @@ private fun FocusedOmnibarOverlay(
                             AddressSource.QUICK_SITE -> BrowserIcons.Globe
                             AddressSource.HISTORY -> BrowserIcons.History
                         }
-                        Icon(icon, null, tint = palette.textSecondary, modifier = Modifier.size(18.dp))
+                        SiteFaviconAvatar(
+                            faviconStore = runtime.faviconStore,
+                            url = item.url,
+                            fallbackIcon = icon,
+                            isIncognito = currentTab?.isIncognito == true,
+                            size = 28.dp,
+                            iconSize = 16.dp,
+                            contentColor = palette.textSecondary
+                        )
                         Column(Modifier.weight(1f).padding(horizontal = 10.dp)) {
                             Text(item.title, fontSize = 14.sp, color = palette.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(item.url, fontSize = 12.sp, color = palette.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
