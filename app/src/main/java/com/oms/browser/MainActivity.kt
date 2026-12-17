@@ -42,6 +42,15 @@ class MainActivity : ComponentActivity() {
     private var externalNavigation by mutableIntStateOf(0)
     private var roleRequestLaunchedAtMs: Long = 0L
     private var pendingVoiceGrantedCallback: (() -> Unit)? = null
+    private var pendingRuntimePermissionsCallback: ((Map<String, Boolean>) -> Unit)? = null
+
+    private val runtimePermissionsLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val cb = pendingRuntimePermissionsCallback
+        pendingRuntimePermissionsCallback = null
+        cb?.invoke(results)
+    }
 
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -91,6 +100,15 @@ class MainActivity : ComponentActivity() {
         val runtime = (application as OmsBrowserApplication).runtime
         runtime.tabPool.attachActivity(this)
         runtime.tabPool.onRequestOpenFileChooser = { fileChooserLauncher.launch(it) }
+        runtime.tabPool.onRequestRuntimePermissions = { perms, callback ->
+            pendingRuntimePermissionsCallback?.invoke(emptyMap())
+            pendingRuntimePermissionsCallback = callback
+            runCatching { runtimePermissionsLauncher.launch(perms) }
+                .onFailure {
+                    pendingRuntimePermissionsCallback = null
+                    callback(emptyMap())
+                }
+        }
 
         BrowserThemeController.ensureLoaded(this)
         val initialTheme = BrowserThemeController.settingsFlow.value

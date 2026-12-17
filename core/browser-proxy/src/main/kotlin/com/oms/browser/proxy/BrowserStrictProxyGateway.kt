@@ -53,6 +53,15 @@ data class ControlledDownloadResult(
     val contentDisposition: String = ""
 )
 
+data class ControlledStreamingDownloadResult(
+    val finalUrl: String,
+    val statusCode: Int,
+    val contentType: String,
+    val bytesWritten: Long,
+    val hopsVisited: List<RouteDecision>,
+    val contentDisposition: String = ""
+)
+
 class DownloadHttpException(val status: Int) : IOException("Download HTTP $status")
 
 /**
@@ -731,12 +740,65 @@ class BrowserStrictProxyGateway(
         hostResolver: PublicDownloadTargetGuard.HostResolver = PublicDownloadTargetGuard.systemResolver,
         onProgress: ((received: Int, expected: Long) -> Unit)? = null
     ): ControlledDownloadResult {
+        val out = ByteArrayOutputStream()
+        val streamed = executeControlledStreamingDownload(
+            initialUrl = initialUrl,
+            output = out,
+            maxRedirects = maxRedirects,
+            maxBytes = maxBytes.toLong(),
+            client = client,
+            sessionCookies = sessionCookies,
+            denyPrivateNetwork = denyPrivateNetwork,
+            hostResolver = hostResolver,
+            onProgress = onProgress?.let { cb ->
+                { received, expected -> cb(received.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), expected) }
+            }
+        )
+        return ControlledDownloadResult(
+            finalUrl = streamed.finalUrl,
+            statusCode = streamed.statusCode,
+            contentType = streamed.contentType,
+            bytes = out.toByteArray(),
+            hopsVisited = streamed.hopsVisited,
+            contentDisposition = streamed.contentDisposition
+        )
+    }
+
+    /**
+     * Streaming variant of [executeControlledDownload] that writes directly to [output] without
+     * buffering entire files in heap memory, supporting cancellation and same-origin session headers.
+     */
+    fun executeControlledStreamingDownload(
+        initialUrl: String,
+        output: OutputStream,
+        maxRedirects: Int = 6,
+        maxBytes: Long = 512L * 1024L * 1024L,
+        client: OkHttpClient = createAuthenticatedGatewayClient(readTimeoutSec = 120),
+        sessionCookies: ((String) -> String?)? = null,
+        referer: String? = null,
+        userAgent: String? = null,
+        denyPrivateNetwork: Boolean = false,
+        hostResolver: PublicDownloadTargetGuard.HostResolver = PublicDownloadTargetGuard.systemResolver,
+        isCancelled: (() -> Boolean)? = null,
+        onCallCreated: ((okhttp3.Call) -> Unit)? = null,
+        onProgress: ((received: Long, expected: Long) -> Unit)? = null
+    ): ControlledStreamingDownloadResult {
         var currentUrl = initialUrl.trim()
         val hops = ArrayList<RouteDecision>()
         val approvedOrigin = currentUrl.toHttpUrlOrNull()
-        var mayUseSession = sessionCookies != null
+        val parsedReferer = referer?.trim()?.takeIf { it.isNotEmpty() }?.toHttpUrlOrNull()
+        val sameOriginReferer = parsedReferer?.takeIf {
+            approvedOrigin != null &&
+                it.scheme == approvedOrigin.scheme &&
+                it.host == approvedOrigin.host &&
+                it.port == approvedOrigin.port
+        }?.toString()
+        var mayUseSession = sessionCookies != null || sameOriginReferer != null
 
         for (hop in 0..maxRedirects) {
+            if (isCancelled?.invoke() == true || Thread.currentThread().isInterrupted) {
+                throw java.io.InterruptedIOException("Download cancelled")
+            }
             val uri = URI(currentUrl)
             val scheme = uri.scheme?.lowercase().orEmpty()
             if (scheme != "http" && scheme != "https") {
@@ -761,9 +823,15 @@ class BrowserStrictProxyGateway(
             mayUseSession = mayUseSession && approvedOrigin != null && target.scheme == approvedOrigin.scheme &&
                 target.host == approvedOrigin.host && target.port == approvedOrigin.port
             val req = Request.Builder().url(target).apply {
-                if (mayUseSession) sessionCookies?.invoke(currentUrl)?.takeIf { it.isNotBlank() }?.let { header("Cookie", it) }
+                userAgent?.trim()?.takeIf { it.isNotEmpty() }?.let { header("User-Agent", it) }
+                if (mayUseSession) {
+                    sessionCookies?.invoke(currentUrl)?.takeIf { it.isNotBlank() }?.let { header("Cookie", it) }
+                    sameOriginReferer?.let { header("Referer", it) }
+                }
             }.get().build()
-            client.newCall(req).execute().use { resp ->
+            val call = client.newCall(req)
+            onCallCreated?.invoke(call)
+            call.execute().use { resp ->
                 if (resp.code in listOf(301, 302, 303, 307, 308)) {
                     val loc = resp.header("Location")?.trim().takeIf { !it.isNullOrEmpty() }
                         ?: throw IOException("Redirect missing Location header")
@@ -774,30 +842,35 @@ class BrowserStrictProxyGateway(
                     throw DownloadHttpException(resp.code)
                 }
                 val expected = resp.body?.contentLength() ?: -1L
-                var lastReported = 0
+                var lastReported = 0L
                 val bodyStream = resp.body?.byteStream() ?: ByteArray(0).inputStream()
-                val out = ByteArrayOutputStream()
-                val buf = ByteArray(16384)
-                var total = 0
+                val buf = ByteArray(32 * 1024)
+                var total = 0L
                 while (true) {
+                    if (isCancelled?.invoke() == true || Thread.currentThread().isInterrupted) {
+                        call.cancel()
+                        throw java.io.InterruptedIOException("Download cancelled")
+                    }
                     val r = bodyStream.read(buf)
                     if (r < 0) break
                     total += r
                     if (total > maxBytes) {
+                        call.cancel()
                         throw IOException("Download exceeds maximum allowed size ($maxBytes bytes)")
                     }
-                    out.write(buf, 0, r)
-                    if (lastReported == 0 || total - lastReported >= 256 * 1024) {
+                    output.write(buf, 0, r)
+                    if (lastReported == 0L || total - lastReported >= 256L * 1024L) {
                         onProgress?.invoke(total, expected)
                         lastReported = total
                     }
                 }
+                output.flush()
                 if (total != lastReported) onProgress?.invoke(total, expected)
-                return ControlledDownloadResult(
+                return ControlledStreamingDownloadResult(
                     finalUrl = currentUrl,
                     statusCode = resp.code,
                     contentType = resp.header("Content-Type").orEmpty(),
-                    bytes = out.toByteArray(),
+                    bytesWritten = total,
                     hopsVisited = hops,
                     contentDisposition = resp.header("Content-Disposition").orEmpty()
                 )

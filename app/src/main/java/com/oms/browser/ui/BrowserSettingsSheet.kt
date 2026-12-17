@@ -51,6 +51,7 @@ import com.oms.browser.ai.LiveModelOption
 import com.oms.browser.ai.ModelConnectivityResult
 import com.oms.browser.ai.SearchEngineTarget
 import com.oms.browser.ota.BrowserOtaUiState
+import com.oms.browser.settings.PermissionPolicy
 import com.oms.browser.settings.SitePermission
 import com.oms.browser.settings.SitePermissions
 import com.oms.browser.settings.siteOrigin
@@ -715,6 +716,34 @@ internal fun SitePermissionCard(
         ) {
             sites.setAllowed(origin, SitePermission.AUTO_DARK, it)
             onAutoDarkChanged()
+        }
+        val configuredSensitive = sites.configuredSensitivePermissions(origin)
+        if (configuredSensitive.isNotEmpty()) {
+            Spacer(Modifier.height(6.dp))
+            HorizontalDivider(color = palette.hairline)
+            Spacer(Modifier.height(6.dp))
+            configuredSensitive.forEach { (perm, decision) ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(perm.label, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary)
+                        Text(
+                            decision.label,
+                            fontSize = 11.5.sp,
+                            color = if (decision == PermissionPolicy.ALLOW) palette.success else palette.warning
+                        )
+                    }
+                    TextButton(
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        onClick = { sites.setPolicy(origin, perm, PermissionPolicy.ASK) }
+                    ) {
+                        Text("改为询问", fontSize = 12.sp, color = palette.accent)
+                    }
+                }
+            }
         }
         if (origin in sites.origins) {
             TextButton(onClick = {

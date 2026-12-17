@@ -108,6 +108,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -171,6 +172,160 @@ fun OmsBrowserScreen(
         animateFloatAsState(dragX, if (dragX == 0f) tween(155) else snap(), label = "Tab slide")
     }
     LaunchedEffect(activeTab) { activeTab?.let(pool::resumeRestoredTab) }
+    pool.pendingWebPermissionPrompt?.let { prompt ->
+        val capNames = prompt.permissions.joinToString("、") { it.label }
+        AlertDialog(
+            onDismissRequest = { pool.respondToWebPermissionPrompt(allow = false, remember = false) },
+            containerColor = palette.sheetSurface,
+            titleContentColor = palette.textPrimary,
+            textContentColor = palette.textSecondary,
+            title = { Text("网站请求使用$capNames", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(prompt.origin, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary)
+                    Text(
+                        if (prompt.isIncognito) "无痕会话中的权限决定仅在本次会话有效，关闭所有无痕页后自动清除。"
+                        else "可选择仅本次授权，或记住此网站的权限设置（随时可在「网站权限」中重置）。",
+                        fontSize = 12.sp,
+                        lineHeight = 18.sp
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    BrowserPrimaryButton(
+                        label = "仅本次允许",
+                        height = 36.dp,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = { pool.respondToWebPermissionPrompt(allow = true, remember = false) }
+                    )
+                    BrowserSecondaryButton(
+                        label = "始终允许此网站",
+                        height = 36.dp,
+                        contentColor = palette.accent,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = { pool.respondToWebPermissionPrompt(allow = true, remember = true) }
+                    )
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        BrowserSecondaryButton(
+                            label = "拒绝",
+                            height = 34.dp,
+                            modifier = Modifier.weight(1f),
+                            onClick = { pool.respondToWebPermissionPrompt(allow = false, remember = false) }
+                        )
+                        BrowserSecondaryButton(
+                            label = "始终禁止",
+                            height = 34.dp,
+                            contentColor = palette.danger,
+                            modifier = Modifier.weight(1f),
+                            onClick = { pool.respondToWebPermissionPrompt(allow = false, remember = true) }
+                        )
+                    }
+                }
+            },
+            confirmButton = {}
+        )
+    }
+
+    pool.pendingGeolocationPrompt?.let { prompt ->
+        AlertDialog(
+            onDismissRequest = { pool.respondToGeolocationPrompt(allow = false, remember = false) },
+            containerColor = palette.sheetSurface,
+            titleContentColor = palette.textPrimary,
+            textContentColor = palette.textSecondary,
+            title = { Text("网站请求获取位置信息", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(prompt.origin, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary)
+                    Text(
+                        if (prompt.isIncognito) "无痕会话中的定位授权仅在本次会话有效，关闭所有无痕页后自动清除。"
+                        else "允许后，此网页可读取您的设备位置信息。",
+                        fontSize = 12.sp,
+                        lineHeight = 18.sp
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    BrowserPrimaryButton(
+                        label = "仅本次允许",
+                        height = 36.dp,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = { pool.respondToGeolocationPrompt(allow = true, remember = false) }
+                    )
+                    BrowserSecondaryButton(
+                        label = "始终允许此网站",
+                        height = 36.dp,
+                        contentColor = palette.accent,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = { pool.respondToGeolocationPrompt(allow = true, remember = true) }
+                    )
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        BrowserSecondaryButton(
+                            label = "拒绝",
+                            height = 34.dp,
+                            modifier = Modifier.weight(1f),
+                            onClick = { pool.respondToGeolocationPrompt(allow = false, remember = false) }
+                        )
+                        BrowserSecondaryButton(
+                            label = "始终禁止",
+                            height = 34.dp,
+                            contentColor = palette.danger,
+                            modifier = Modifier.weight(1f),
+                            onClick = { pool.respondToGeolocationPrompt(allow = false, remember = true) }
+                        )
+                    }
+                }
+            },
+            confirmButton = {}
+        )
+    }
+
+    pool.pendingHttpAuthPrompt?.let { prompt ->
+        var authUser by remember(prompt) { mutableStateOf("") }
+        var authPass by remember(prompt) { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { pool.respondToHttpAuthPrompt(null, null) },
+            containerColor = palette.sheetSurface,
+            titleContentColor = palette.textPrimary,
+            textContentColor = palette.textSecondary,
+            title = { Text("需要身份验证", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        buildString {
+                            append("站点：${prompt.host}")
+                            if (prompt.realm.isNotBlank()) append("\n提示：${prompt.realm}")
+                        },
+                        fontSize = 12.5.sp,
+                        color = palette.textSecondary
+                    )
+                    OutlinedTextField(
+                        value = authUser,
+                        onValueChange = { authUser = it },
+                        label = { Text("用户名") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = authPass,
+                        onValueChange = { authPass = it },
+                        label = { Text("密码") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { pool.respondToHttpAuthPrompt(authUser, authPass) }) {
+                    Text("登录", color = palette.accent, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pool.respondToHttpAuthPrompt(null, null) }) {
+                    Text("取消", color = palette.textSecondary)
+                }
+            }
+        )
+    }
+
     runtime.sessionDownloads.pending?.let { request ->
         LaunchedEffect(request.token) {
             kotlinx.coroutines.delay((request.expiresAt - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0L))
@@ -1552,10 +1707,10 @@ fun OmsBrowserScreen(
                             ContextMenuActionRow(BrowserIcons.Copy, "复制图片地址") {
                                 copyAddress(imageUrl, "已复制图片地址")
                             }
-                            ContextMenuActionRow(BrowserIcons.Download, "保存图片") {
-                                activeTab.longPressTarget = null
-                                pool.downloadUrlControlled(imageUrl, activeTab)
-                            }
+                        }
+                        ContextMenuActionRow(BrowserIcons.Download, "保存图片到相册") {
+                            activeTab.longPressTarget = null
+                            pool.saveImageToGallery(imageUrl, activeTab)
                         }
                         if (!activeTab.isIncognito) {
                             ContextMenuActionRow(BrowserIcons.Sparkles, "青简识图与提表", tint = palette.accent) {
@@ -3313,7 +3468,37 @@ private fun RouteErrorStateView(
         verticalArrangement = Arrangement.Center
     ) {
         BrowserSurfaceCard(cornerRadius = 20.dp, contentPadding = PaddingValues(20.dp)) {
-            if (err.routeAction == RouteAction.STRICT_PROXY) {
+            if (err.isSslError) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Icon(BrowserIcons.ShieldAlert, contentDescription = null, tint = palette.danger, modifier = Modifier.size(22.dp))
+                    Text(
+                        "连接不是私密连接",
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.textPrimary
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "${err.failedHost}：${err.description}",
+                    fontSize = 13.sp,
+                    color = palette.textPrimary
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "为防止信息泄露或中间人劫持，浏览器已拦截本次不安全连接。请确认网址正确、系统日期时间无误后再重试。",
+                    fontSize = 12.sp,
+                    color = palette.textSecondary,
+                    lineHeight = 18.sp
+                )
+                Spacer(Modifier.height(14.dp))
+                BrowserPrimaryButton(
+                    label = "重新加载",
+                    icon = BrowserIcons.Refresh,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = onRetry
+                )
+            } else if (err.routeAction == RouteAction.STRICT_PROXY) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Icon(BrowserIcons.ShieldAlert, contentDescription = null, tint = palette.warning, modifier = Modifier.size(22.dp))
                     Text(
