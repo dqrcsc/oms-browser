@@ -195,7 +195,9 @@ fun ProxyAndSiteShieldSheet(
                 if (host.isNotEmpty()) {
                     com.oms.browser.settings.siteOrigin(tab?.url.orEmpty())?.let { origin ->
                         val incognito = tab?.isIncognito == true
-                        SitePermissionCard(runtime.settings.sitePermissions(incognito), origin, incognito)
+                        SitePermissionCard(runtime.settings.sitePermissions(incognito), origin, incognito) {
+                            runtime.tabPool.refreshWebAppearanceForAllTabs()
+                        }
                     }
                     val report = remember(host, tab?.observedPageHosts?.size, rulesRefreshTick, version) {
                         runtime.proxyGateway.diagnostics.buildSiteReport(
@@ -975,8 +977,13 @@ fun QuickMenuAndThemeSheet(
                     modifier = Modifier.weight(1f),
                     onClick = {
                         activeTab?.let {
-                            runtime.addBookmark(it.url, it.title)
-                            BrowserFeedbackController.show("已保存至书签", BrowserToastKind.SUCCESS)
+                            if (isBookmarked) {
+                                runtime.removeBookmark(it.url)
+                                BrowserFeedbackController.show("已取消收藏", BrowserToastKind.INFO)
+                            } else {
+                                runtime.addBookmark(it.url, it.title)
+                                BrowserFeedbackController.show("已保存至书签", BrowserToastKind.SUCCESS)
+                            }
                         }
                         onDismiss()
                     }
@@ -1939,6 +1946,7 @@ fun BookmarksAndHistorySheet(
     var searchQuery by remember { mutableStateOf("") }
     var editingBookmarkUrl by remember { mutableStateOf<String?>(null) }
     var editingBookmarkTitle by remember { mutableStateOf("") }
+    var showConfirmClearHistory by remember { mutableStateOf(false) }
 
     val needle = searchQuery.trim()
     val filteredBookmarks = remember(runtime.bookmarks.toList(), needle) {
@@ -2010,10 +2018,7 @@ fun BookmarksAndHistorySheet(
                     icon = BrowserIcons.Trash,
                     contentColor = palette.warning,
                     height = 32.dp,
-                    onClick = {
-                        runtime.clearHistory()
-                        BrowserFeedbackController.show("已清空浏览历史记录", BrowserToastKind.INFO)
-                    }
+                    onClick = { showConfirmClearHistory = true }
                 )
             }
         }
@@ -2123,6 +2128,33 @@ fun BookmarksAndHistorySheet(
             }
         }
         Spacer(Modifier.height(12.dp))
+    }
+
+    if (showConfirmClearHistory) {
+        AlertDialog(
+            onDismissRequest = { showConfirmClearHistory = false },
+            containerColor = palette.sheetSurface,
+            titleContentColor = palette.textPrimary,
+            textContentColor = palette.textSecondary,
+            title = { Text("清空浏览历史？", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            text = { Text("将清除全部浏览历史和最近关闭的网页记录，此操作无法撤销。", fontSize = 13.sp, lineHeight = 19.sp) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showConfirmClearHistory = false
+                        runtime.clearHistory()
+                        BrowserFeedbackController.show("已清空浏览历史记录", BrowserToastKind.INFO)
+                    }
+                ) {
+                    Text("确认清空", color = palette.danger, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showConfirmClearHistory = false }) {
+                    Text("取消", color = palette.textSecondary)
+                }
+            }
+        )
     }
 
     editingBookmarkUrl?.let { targetUrl ->

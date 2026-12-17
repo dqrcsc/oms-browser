@@ -13,7 +13,8 @@ internal fun siteOrigin(url: String): String? = url.toHttpUrlOrNull()?.newBuilde
 
 internal enum class SitePermission(val key: String) {
     NEW_WINDOW("blocked_new_windows"),
-    FILE_PICKER("blocked_file_pickers")
+    FILE_PICKER("blocked_file_pickers"),
+    AUTO_DARK("blocked_auto_dark")
 }
 
 internal class SitePermissions(private val prefs: SharedPreferences? = null) {

@@ -12,11 +12,13 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
@@ -556,6 +558,7 @@ private val BrowserEditorialTypography = Typography(
 @Composable
 fun BrowserThemeRoot(
     onDarkResolved: ((Boolean) -> Unit)? = null,
+    onThemeResolved: ((Boolean, Int) -> Unit)? = null,
     content: @Composable () -> Unit
 ) {
     val settings by BrowserThemeController.settingsFlow.collectAsState()
@@ -565,11 +568,18 @@ fun BrowserThemeRoot(
         BrowserAppearanceMode.LIGHT -> false
         BrowserAppearanceMode.DARK -> true
     }
+    val targetPalette = buildBrowserPalette(settings.style, effectiveDark)
+    val targetCanvasArgb = targetPalette.canvas.toArgb()
     if (onDarkResolved != null) {
         SideEffect { onDarkResolved(effectiveDark) }
     }
+    if (onThemeResolved != null) {
+        LaunchedEffect(effectiveDark, targetCanvasArgb) {
+            onThemeResolved(effectiveDark, targetCanvasArgb)
+        }
+    }
 
-    val palette = animateBrowserPalette(buildBrowserPalette(settings.style, effectiveDark))
+    val palette = animateBrowserPalette(targetPalette)
     val materialScheme: ColorScheme = if (effectiveDark) {
         darkColorScheme(
             primary = palette.accent,

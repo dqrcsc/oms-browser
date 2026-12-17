@@ -34,6 +34,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.oms.browser.settings.SitePermission
@@ -499,7 +500,62 @@ class BrowserTabPool(
     }
 
     var fullscreenCustomView by mutableStateOf<View?>(null)
+    var fullscreenIsPortrait by mutableStateOf(false)
+        internal set
     private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
+
+    var isUiDarkMode: Boolean = false
+        private set
+    var webCanvasArgb: Int = 0xFFFAF9F5.toInt()
+        private set
+
+    internal fun shouldDarkenWebPage(tab: BrowserTabItem): Boolean {
+        if (!isUiDarkMode || !runtime.settings.webAutoDarkEnabled) return false
+        val currentUrl = tab.url
+        return currentUrl.isBlank() ||
+            runtime.settings.sitePermissions(tab.isIncognito).allows(currentUrl, SitePermission.AUTO_DARK)
+    }
+
+    fun applyWebAppearance(isDark: Boolean, canvasArgb: Int) {
+        isUiDarkMode = isDark
+        webCanvasArgb = canvasArgb
+        refreshWebAppearanceForAllTabs()
+    }
+
+    fun refreshWebAppearanceForAllTabs() {
+        tabs.forEach { applyWebAppearanceToTab(it) }
+    }
+
+    fun applyWebAppearanceToTab(tab: BrowserTabItem) {
+        val wv = tab.webView ?: return
+        val darkPage = shouldDarkenWebPage(tab)
+        wv.setBackgroundColor(if (isUiDarkMode && !darkPage) android.graphics.Color.WHITE else webCanvasArgb)
+        runCatching {
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
+                WebSettingsCompat.setAlgorithmicDarkeningAllowed(wv.settings, darkPage)
+            } else if (WebViewFeature.isFeatureSupported(WebViewFeature.FORCE_DARK)) {
+                @Suppress("DEPRECATION")
+                WebSettingsCompat.setForceDark(
+                    wv.settings,
+                    if (darkPage) WebSettingsCompat.FORCE_DARK_ON else WebSettingsCompat.FORCE_DARK_OFF
+                )
+                if (WebViewFeature.isFeatureSupported(WebViewFeature.FORCE_DARK_STRATEGY)) {
+                    @Suppress("DEPRECATION")
+                    WebSettingsCompat.setForceDarkStrategy(
+                        wv.settings,
+                        WebSettingsCompat.DARK_STRATEGY_PREFER_WEB_THEME_OVER_USER_AGENT_DARKENING
+                    )
+                }
+            }
+        }
+    }
+
+    fun applyWebTextZoomToAllTabs() {
+        val zoom = runtime.settings.webTextZoom
+        tabs.forEach { tab ->
+            tab.webView?.settings?.textZoom = zoom
+        }
+    }
     private var pendingFileChooser: ((Int, Intent?) -> Unit)? = null
     var onRequestOpenFileChooser: ((Intent) -> Unit)? = null
 
@@ -862,6 +918,7 @@ class BrowserTabPool(
             runCatching { fullscreenCallback?.onCustomViewHidden() }
             fullscreenCallback = null
             fullscreenCustomView = null
+            fullscreenIsPortrait = false
             return true
         }
         return false
@@ -1842,6 +1899,10 @@ class BrowserTabPool(
                 javaScriptEnabled = true
                 domStorageEnabled = true // Private tabs already have their own verified profile.
                 databaseEnabled = !tab.isIncognito
+                setSupportZoom(true)
+                builtInZoomControls = true
+                displayZoomControls = false
+                textZoom = runtime.settings.webTextZoom
                 if (tab.isIncognito) {
                     @Suppress("DEPRECATION")
                     saveFormData = false
@@ -2029,6 +2090,7 @@ class BrowserTabPool(
                         tab.url = url
                         tab.observedPageHosts.clear()
                         Uri.parse(url).host?.let { tab.observedPageHosts.add(it.lowercase()) }
+                        applyWebAppearanceToTab(tab)
                     }
                 }
 
@@ -2051,6 +2113,7 @@ class BrowserTabPool(
                         tab.maxScrollDeltaPx = 0
                         tab.maxVideoWatchedSec = 0
                         runtime.bilingualTranslator.clearForTab(tab)
+                        applyWebAppearanceToTab(tab)
                     }
                 }
 
@@ -2216,13 +2279,24 @@ class BrowserTabPool(
 
                 // B0: Fullscreen video playback
                 override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                    fullscreenIsPortrait = false
                     fullscreenCustomView = view
                     fullscreenCallback = callback
+                    if (tab === activeTab && tab.webView === this@apply) {
+                        evaluateJavascript(
+                            "(function(){var v=document.fullscreenElement&&document.fullscreenElement.tagName==='VIDEO'?document.fullscreenElement:document.querySelector('video');return v&&v.videoHeight>v.videoWidth?'portrait':'landscape';})()"
+                        ) { orientation ->
+                            if (fullscreenCustomView === view) {
+                                fullscreenIsPortrait = orientation == "\"portrait\""
+                            }
+                        }
+                    }
                 }
 
                 override fun onHideCustomView() {
                     fullscreenCustomView = null
                     fullscreenCallback = null
+                    fullscreenIsPortrait = false
                 }
             }
 
@@ -2291,6 +2365,7 @@ class BrowserTabPool(
 
         tab.webView = wv
         applyUserAgentMode(tab)
+        applyWebAppearanceToTab(tab)
         return wv
     }
 }

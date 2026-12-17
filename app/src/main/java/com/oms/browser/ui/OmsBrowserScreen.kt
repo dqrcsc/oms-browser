@@ -1519,6 +1519,14 @@ fun OmsBrowserScreen(
                             activeTab.longPressTarget = null
                             pool.openLinkFrom(activeTab, link, switchToTab = true)
                         }
+                        if (!activeTab.isIncognito) {
+                            ContextMenuActionRow(BrowserIcons.Lock, "在无痕标签页打开") {
+                                activeTab.longPressTarget = null
+                                if (pool.openPrivateTab(link, switchToTab = true) != null) {
+                                    BrowserFeedbackController.show("已在无痕标签页打开", BrowserToastKind.INFO)
+                                }
+                            }
+                        }
                         ContextMenuActionRow(BrowserIcons.Copy, "复制链接地址") {
                             copyAddress(link, "已复制链接地址")
                         }

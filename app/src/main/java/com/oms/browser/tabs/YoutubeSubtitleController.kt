@@ -41,7 +41,15 @@ class YoutubeSubtitleController(
         }
     }
 
+    private data class PausedSession(
+        val tabId: String,
+        val document: String,
+        val video: String,
+        val config: AiEndpointConfig?
+    )
+
     private var session by mutableStateOf<Session?>(null)
+    private var pausedSession: PausedSession? = null
     var original by mutableStateOf("")
         private set
     var translation by mutableStateOf("")
@@ -69,6 +77,7 @@ class YoutubeSubtitleController(
     fun start(tab: BrowserTabItem, config: AiEndpointConfig?) {
         val source = video(tab.url) ?: return
         if (!supports(tab) || pool.activeTab !== tab || video(tab.webView?.url) != source) return
+        pausedSession = null
         stop()
         val s = Session(tab, source, config?.takeIf { it.isLiveModelConfigured })
         session = s
@@ -161,11 +170,37 @@ class YoutubeSubtitleController(
         if (canRetry) canRetry = false
     }
 
+    fun pauseForBackground() {
+        val s = session ?: return
+        if (!current(s)) {
+            stop()
+            return
+        }
+        pausedSession = PausedSession(s.tab.tabId, s.document, s.video, s.config)
+        stopInternal(clearPaused = false)
+    }
+
+    fun resumeFromBackground(): Boolean {
+        val paused = pausedSession ?: return false
+        pausedSession = null
+        val tab = pool.activeTab ?: return false
+        if (tab.tabId != paused.tabId || tab.documentId != paused.document) return false
+        if (video(tab.url) != paused.video || video(tab.webView?.url) != paused.video) return false
+        start(tab, paused.config)
+        return isEnabled(tab)
+    }
+
     fun stopFor(tabId: String) {
-        if (session?.tab?.tabId == tabId) stop()
+        if (pausedSession?.tabId == tabId) pausedSession = null
+        if (session?.tab?.tabId == tabId) stopInternal(clearPaused = true)
     }
 
     fun stop() {
+        stopInternal(clearPaused = true)
+    }
+
+    private fun stopInternal(clearPaused: Boolean) {
+        if (clearPaused) pausedSession = null
         val s = session ?: return
         session = null
         s.poll?.cancel()
