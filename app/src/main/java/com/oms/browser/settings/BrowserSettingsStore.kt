@@ -37,6 +37,22 @@ class BrowserSettingsStore(context: Context) {
         prefs.edit().putInt("reader_size", readerSize).putInt("reader_spacing", readerSpacing).apply()
     }
 
+    var webTextZoom by mutableIntStateOf(prefs.getInt("web_text_zoom", 100).coerceIn(85, 150))
+        private set
+
+    fun updateWebTextZoom(percent: Int) {
+        webTextZoom = percent.coerceIn(85, 150)
+        prefs.edit().putInt("web_text_zoom", webTextZoom).apply()
+    }
+
+    var webAutoDarkEnabled by mutableStateOf(prefs.getBoolean("web_auto_dark_enabled", true))
+        private set
+
+    fun updateWebAutoDarkEnabled(enabled: Boolean) {
+        webAutoDarkEnabled = enabled
+        prefs.edit().putBoolean("web_auto_dark_enabled", enabled).apply()
+    }
+
     var adBlockEnabled by mutableStateOf(prefs.getBoolean("ad_block_enabled", true))
         private set
 

@@ -1,14 +1,17 @@
 package com.oms.browser.tabs
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
 import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.Canvas
 import android.content.MutableContextWrapper
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.net.http.SslError
 import android.os.Handler
 import android.os.Looper
 import android.os.Message
@@ -17,7 +20,10 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.GeolocationPermissions
 import android.webkit.HttpAuthHandler
+import android.webkit.PermissionRequest
+import android.webkit.SslErrorHandler
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
@@ -31,12 +37,20 @@ import android.widget.FrameLayout
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.core.content.ContextCompat
+import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import com.oms.browser.settings.PermissionPolicy
+import com.oms.browser.settings.SensitiveSitePermission
 import com.oms.browser.settings.SitePermission
+import com.oms.browser.system.DownloadFiles
+import com.oms.browser.system.DownloadNotificationHelper
+import com.oms.browser.system.GalleryImageExporter
 import com.oms.browser.system.WebFilePicker
 import com.oms.browser.BrowserRuntimeHub
 import com.oms.browser.ai.AiSearchRouter
@@ -74,7 +88,11 @@ import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InterruptedIOException
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.resume
 
 internal enum class StoppedLoad { BEFORE_CONTENT, PARTIAL }
@@ -114,6 +132,47 @@ data class TabLoadErrorInfo(
     val routeAction: RouteAction,
     val gatewayStage: ConnectionStage?,
     val gatewayDetail: String
+) {
+    val isSslError: Boolean get() = errorCode == SSL_ERROR_CODE
+
+    companion object {
+        const val SSL_ERROR_CODE = -1000
+
+        internal fun describeSslPrimaryError(primaryError: Int): String = when (primaryError) {
+            SslError.SSL_EXPIRED -> "网站安全证书已过期（或设备系统时间不准确）"
+            SslError.SSL_IDMISMATCH -> "网站安全证书与当前访问域名不匹配"
+            SslError.SSL_UNTRUSTED -> "网站安全证书不受系统信任（可能是自签名或中间人劫持）"
+            SslError.SSL_NOTYETVALID -> "网站安全证书尚未生效（请检查设备系统时间）"
+            SslError.SSL_DATE_INVALID -> "网站安全证书日期无效"
+            else -> "网站 HTTPS 安全证书校验失败"
+        }
+    }
+}
+
+internal class PendingWebPermissionPrompt(
+    val tabId: String,
+    val documentId: String,
+    val origin: String,
+    val isIncognito: Boolean,
+    val permissions: List<SensitiveSitePermission>,
+    val resources: Array<String>,
+    val request: PermissionRequest
+)
+
+internal class PendingGeolocationPrompt(
+    val tabId: String,
+    val documentId: String,
+    val origin: String,
+    val isIncognito: Boolean,
+    val callback: GeolocationPermissions.Callback
+)
+
+internal class PendingHttpAuthPrompt(
+    val tabId: String,
+    val documentId: String,
+    val host: String,
+    val realm: String,
+    val handler: HttpAuthHandler
 )
 
 data class ClosedTabMemento(
@@ -403,6 +462,7 @@ class BrowserTabPool(
                     it.longPressTarget = null
                     it.pullProgress = 0f
                 }
+                dismissPromptsForTab(previous)
                 runtime.youtubeSubtitles.stopFor(previous)
             }
             selectedTabId = value
@@ -455,11 +515,7 @@ class BrowserTabPool(
             val selected = tab.lastSelectedAt
             // A missing or inconclusive response never authorizes discarding a live page.
             tab.probeRunning = true
-            view.evaluateJavascript("""(function(){
-                if (document.readyState !== 'complete' || document.designMode === 'on') return false;
-                if (document.querySelector('form, input, textarea, select, [contenteditable], iframe, object, embed, canvas')) return false;
-                return !Array.from(document.querySelectorAll('video,audio')).some(function(m){return !m.paused || m.currentTime > 0});
-            })()""") { safe ->
+            view.evaluateJavascript(BrowserDocumentScripts.tabSleepSafetyProbeScript) { safe ->
                 tab.probeRunning = false
                 if (safe != "true" || tab.webView !== view || tab.documentId != document ||
                     tab.lastSelectedAt != selected || !canSleep(tab) || view.url != tab.url) return@evaluateJavascript
@@ -486,6 +542,7 @@ class BrowserTabPool(
             if (fullscreenCustomView != null) exitFullscreenIfActive()
             finishFileChooser(Activity.RESULT_CANCELED, null)
         }
+        dismissPromptsForTab(tab.tabId)
         tab.isLoading = false
         tab.waitingForResponse = false
         tab.pendingRestoreScrollY = maxOf(tab.pendingRestoreScrollY, tab.lastScrollY)
@@ -499,9 +556,195 @@ class BrowserTabPool(
     }
 
     var fullscreenCustomView by mutableStateOf<View?>(null)
+    var fullscreenIsPortrait by mutableStateOf(false)
+        internal set
     private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
+
+    var isUiDarkMode: Boolean = false
+        private set
+    var webCanvasArgb: Int = 0xFFFAF9F5.toInt()
+        private set
+
+    internal fun shouldDarkenWebPage(tab: BrowserTabItem): Boolean {
+        if (!isUiDarkMode || !runtime.settings.webAutoDarkEnabled) return false
+        val currentUrl = tab.url
+        return currentUrl.isBlank() ||
+            runtime.settings.sitePermissions(tab.isIncognito).allows(currentUrl, SitePermission.AUTO_DARK)
+    }
+
+    fun applyWebAppearance(isDark: Boolean, canvasArgb: Int) {
+        isUiDarkMode = isDark
+        webCanvasArgb = canvasArgb
+        refreshWebAppearanceForAllTabs()
+    }
+
+    fun refreshWebAppearanceForAllTabs() {
+        tabs.forEach { applyWebAppearanceToTab(it) }
+    }
+
+    fun applyWebAppearanceToTab(tab: BrowserTabItem) {
+        val wv = tab.webView ?: return
+        val darkPage = shouldDarkenWebPage(tab)
+        wv.setBackgroundColor(if (isUiDarkMode && !darkPage) android.graphics.Color.WHITE else webCanvasArgb)
+        runCatching {
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
+                WebSettingsCompat.setAlgorithmicDarkeningAllowed(wv.settings, darkPage)
+            } else if (WebViewFeature.isFeatureSupported(WebViewFeature.FORCE_DARK)) {
+                @Suppress("DEPRECATION")
+                WebSettingsCompat.setForceDark(
+                    wv.settings,
+                    if (darkPage) WebSettingsCompat.FORCE_DARK_ON else WebSettingsCompat.FORCE_DARK_OFF
+                )
+                if (WebViewFeature.isFeatureSupported(WebViewFeature.FORCE_DARK_STRATEGY)) {
+                    @Suppress("DEPRECATION")
+                    WebSettingsCompat.setForceDarkStrategy(
+                        wv.settings,
+                        WebSettingsCompat.DARK_STRATEGY_PREFER_WEB_THEME_OVER_USER_AGENT_DARKENING
+                    )
+                }
+            }
+        }
+    }
+
+    fun applyWebTextZoomToAllTabs() {
+        val zoom = runtime.settings.webTextZoom
+        tabs.forEach { tab ->
+            tab.webView?.settings?.textZoom = zoom
+        }
+    }
     private var pendingFileChooser: ((Int, Intent?) -> Unit)? = null
     var onRequestOpenFileChooser: ((Intent) -> Unit)? = null
+    var onRequestRuntimePermissions: ((Array<String>, (Map<String, Boolean>) -> Unit) -> Unit)? = null
+
+    internal var pendingWebPermissionPrompt by mutableStateOf<PendingWebPermissionPrompt?>(null)
+        private set
+    internal var pendingGeolocationPrompt by mutableStateOf<PendingGeolocationPrompt?>(null)
+        private set
+    internal var pendingHttpAuthPrompt by mutableStateOf<PendingHttpAuthPrompt?>(null)
+        private set
+
+    fun dismissPromptsForTab(tabId: String? = null) {
+        pendingWebPermissionPrompt?.let { prompt ->
+            if (tabId == null || prompt.tabId == tabId) {
+                pendingWebPermissionPrompt = null
+                runCatching { prompt.request.deny() }
+            }
+        }
+        pendingGeolocationPrompt?.let { prompt ->
+            if (tabId == null || prompt.tabId == tabId) {
+                pendingGeolocationPrompt = null
+                runCatching { prompt.callback.invoke(prompt.origin, false, false) }
+            }
+        }
+        pendingHttpAuthPrompt?.let { prompt ->
+            if (tabId == null || prompt.tabId == tabId) {
+                pendingHttpAuthPrompt = null
+                runCatching { prompt.handler.cancel() }
+            }
+        }
+    }
+
+    private fun requiredAndroidPermissions(perms: List<SensitiveSitePermission>): List<String> = buildList {
+        if (SensitiveSitePermission.CAMERA in perms) add(Manifest.permission.CAMERA)
+        if (SensitiveSitePermission.MICROPHONE in perms) add(Manifest.permission.RECORD_AUDIO)
+        if (SensitiveSitePermission.GEOLOCATION in perms) {
+            add(Manifest.permission.ACCESS_COARSE_LOCATION)
+            add(Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+    }
+
+    private fun ensureAndroidRuntimePermissions(needed: List<String>, onResult: (Boolean) -> Unit) {
+        if (needed.isEmpty()) {
+            onResult(true)
+            return
+        }
+        val isLocationOnly = needed.all {
+            it == Manifest.permission.ACCESS_COARSE_LOCATION || it == Manifest.permission.ACCESS_FINE_LOCATION
+        }
+        val alreadyGranted = if (isLocationOnly) {
+            needed.any { ContextCompat.checkSelfPermission(appContext, it) == PackageManager.PERMISSION_GRANTED }
+        } else {
+            needed.all { ContextCompat.checkSelfPermission(appContext, it) == PackageManager.PERMISSION_GRANTED }
+        }
+        if (alreadyGranted) {
+            onResult(true)
+            return
+        }
+        val requester = onRequestRuntimePermissions
+        if (requester == null) {
+            onResult(false)
+            return
+        }
+        requester(needed.toTypedArray()) { grants ->
+            val ok = if (isLocationOnly) {
+                needed.any { grants[it] == true || ContextCompat.checkSelfPermission(appContext, it) == PackageManager.PERMISSION_GRANTED }
+            } else {
+                needed.all { grants[it] == true || ContextCompat.checkSelfPermission(appContext, it) == PackageManager.PERMISSION_GRANTED }
+            }
+            onResult(ok)
+        }
+    }
+
+    fun respondToWebPermissionPrompt(allow: Boolean, remember: Boolean) {
+        val prompt = pendingWebPermissionPrompt ?: return
+        pendingWebPermissionPrompt = null
+        val tab = tabs.firstOrNull { it.tabId == prompt.tabId }
+        if (remember) {
+            val sites = runtime.settings.sitePermissions(prompt.isIncognito)
+            val decision = if (allow) PermissionPolicy.ALLOW else PermissionPolicy.BLOCK
+            prompt.permissions.forEach { sites.setPolicy(prompt.origin, it, decision) }
+        }
+        if (!allow || tab == null || tab !== activeTab || tab.documentId != prompt.documentId) {
+            runCatching { prompt.request.deny() }
+            return
+        }
+        ensureAndroidRuntimePermissions(requiredAndroidPermissions(prompt.permissions)) { granted ->
+            if (granted && tab === activeTab && tab.documentId == prompt.documentId) {
+                runCatching { prompt.request.grant(prompt.resources) }
+            } else {
+                runCatching { prompt.request.deny() }
+                if (!granted) lastToastMessage = "未授予系统权限，已拒绝网页请求"
+            }
+        }
+    }
+
+    fun respondToGeolocationPrompt(allow: Boolean, remember: Boolean) {
+        val prompt = pendingGeolocationPrompt ?: return
+        pendingGeolocationPrompt = null
+        val tab = tabs.firstOrNull { it.tabId == prompt.tabId }
+        if (remember) {
+            val sites = runtime.settings.sitePermissions(prompt.isIncognito)
+            sites.setPolicy(
+                prompt.origin,
+                SensitiveSitePermission.GEOLOCATION,
+                if (allow) PermissionPolicy.ALLOW else PermissionPolicy.BLOCK
+            )
+        }
+        if (!allow || tab == null || tab !== activeTab || tab.documentId != prompt.documentId) {
+            runCatching { prompt.callback.invoke(prompt.origin, false, false) }
+            return
+        }
+        ensureAndroidRuntimePermissions(requiredAndroidPermissions(listOf(SensitiveSitePermission.GEOLOCATION))) { granted ->
+            if (granted && tab === activeTab && tab.documentId == prompt.documentId) {
+                // Keep persistence inside SitePermissions so incognito sessions stay zero-disk and reset uniformly.
+                runCatching { prompt.callback.invoke(prompt.origin, true, false) }
+            } else {
+                runCatching { prompt.callback.invoke(prompt.origin, false, false) }
+                if (!granted) lastToastMessage = "未授予系统定位权限，已拒绝网页请求"
+            }
+        }
+    }
+
+    fun respondToHttpAuthPrompt(username: String?, password: String?) {
+        val prompt = pendingHttpAuthPrompt ?: return
+        pendingHttpAuthPrompt = null
+        val tab = tabs.firstOrNull { it.tabId == prompt.tabId }
+        if (username != null && password != null && tab != null && tab === activeTab && tab.documentId == prompt.documentId) {
+            runCatching { prompt.handler.proceed(username, password) }
+        } else {
+            runCatching { prompt.handler.cancel() }
+        }
+    }
 
     fun finishFileChooser(code: Int, data: Intent?) {
         val finish = pendingFileChooser
@@ -535,7 +778,11 @@ class BrowserTabPool(
         if (currentActivity === activity) {
             currentActivity = null
             onRequestOpenFileChooser = null
-            if (activity.isFinishing) finishFileChooser(Activity.RESULT_CANCELED, null)
+            onRequestRuntimePermissions = null
+            if (activity.isFinishing) {
+                finishFileChooser(Activity.RESULT_CANCELED, null)
+                dismissPromptsForTab(null)
+            }
             tabs.forEach { it.contextWrapper?.baseContext = appContext }
             runCatching { CookieManager.getInstance().flush() }
         }
@@ -662,6 +909,7 @@ class BrowserTabPool(
     private fun closeTab(tabId: String, batch: Boolean) {
         val idx = tabs.indexOfFirst { it.tabId == tabId }
         if (idx < 0) return
+        dismissPromptsForTab(tabId)
         runtime.youtubeSubtitles.stopFor(tabId)
         val removed = tabs.removeAt(idx)
         previews.remove(removed.documentId)
@@ -713,7 +961,9 @@ class BrowserTabPool(
         if (removed.isIncognito && tabs.none { it.isIncognito }) {
             // Last incognito tab gone: drop its cookies/storage instead of keeping them for next time.
             runtime.settings.endPrivateSession()
+            runtime.faviconStore.clearPrivateIcons()
             IncognitoWebProfile.endSession()
+            WebFilePicker.purgeCameraCaptures(appContext)
         } else if (!removed.isIncognito && !batch) {
             runCatching { CookieManager.getInstance().flush() }
         }
@@ -862,6 +1112,7 @@ class BrowserTabPool(
             runCatching { fullscreenCallback?.onCustomViewHidden() }
             fullscreenCallback = null
             fullscreenCustomView = null
+            fullscreenIsPortrait = false
             return true
         }
         return false
@@ -1237,53 +1488,350 @@ class BrowserTabPool(
         return "${sanitizedBase}_$shortHash.pdf"
     }
 
-    class DownloadTask(val url: String) {
-        var received by mutableIntStateOf(0)
+    private data class PendingBlobDownload(
+        val tabId: String,
+        val documentId: String,
+        val suggestedName: String,
+        val mimeType: String,
+        val incognito: Boolean,
+        val saveToGallery: Boolean,
+        val expiresAtMs: Long
+    )
+
+    private val downloadNotifier by lazy { DownloadNotificationHelper(appContext) }
+    private val nextDownloadNotificationId = AtomicInteger(4000)
+    private val pendingBlobDownloads = ConcurrentHashMap<String, PendingBlobDownload>()
+
+    class DownloadTask(
+        val url: String,
+        val suggestedName: String = "",
+        val mimeType: String = "",
+        val contentDisposition: String = "",
+        val referer: String? = null,
+        val userAgent: String? = null,
+        val incognito: Boolean = false,
+        val saveToGallery: Boolean = false,
+        internal val sourceTabId: String? = null,
+        internal val notificationId: Int = 0
+    ) {
+        var receivedBytes by mutableLongStateOf(0L)
+            internal set
+        val received: Int
+            get() = receivedBytes.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
         var expected by mutableStateOf(-1L)
         var failed by mutableStateOf(false)
+        internal val cancelFlag = AtomicBoolean(false)
+        internal var job: Job? = null
+        @Volatile
+        internal var activeCallCancel: (() -> Unit)? = null
+
+        val displayName: String
+            get() = suggestedName.ifBlank {
+                DownloadFiles.resolveDownloadFileName(url, contentDisposition, mimeType)
+            }
     }
 
     val downloadTasks = mutableStateListOf<DownloadTask>()
 
-    fun downloadUrlControlled(rawUrl: String, source: BrowserTabItem) {
-        if (!rawUrl.startsWith("https://", true) && !rawUrl.startsWith("http://", true)) {
-            lastToastMessage = "暂不支持保存此类链接"
-            return
+    fun saveImageToGallery(imageUrl: String, source: BrowserTabItem) {
+        downloadUrlControlled(
+            rawUrl = imageUrl,
+            source = source,
+            mimeType = "image/*",
+            saveToGallery = true
+        )
+    }
+
+    fun downloadUrlControlled(
+        rawUrl: String,
+        source: BrowserTabItem,
+        userAgent: String? = null,
+        contentDisposition: String = "",
+        mimeType: String = "",
+        saveToGallery: Boolean = false
+    ) {
+        val clean = rawUrl.trim()
+        when {
+            clean.startsWith("data:", ignoreCase = true) -> {
+                saveDataUriDownload(clean, source, contentDisposition, mimeType, saveToGallery)
+            }
+            clean.startsWith("blob:", ignoreCase = true) -> {
+                requestBlobDownload(clean, source, contentDisposition, mimeType, saveToGallery)
+            }
+            clean.startsWith("https://", ignoreCase = true) || clean.startsWith("http://", ignoreCase = true) -> {
+                val resolvedHint = DownloadFiles.resolveDownloadFileName(
+                    finalUrl = clean,
+                    contentDisposition = contentDisposition,
+                    mimeType = mimeType
+                )
+                val task = DownloadTask(
+                    url = clean,
+                    suggestedName = resolvedHint,
+                    mimeType = mimeType,
+                    contentDisposition = contentDisposition,
+                    referer = source.url.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) },
+                    userAgent = userAgent?.takeIf { it.isNotBlank() } ?: source.webView?.settings?.userAgentString,
+                    incognito = source.isIncognito,
+                    saveToGallery = saveToGallery,
+                    sourceTabId = source.tabId,
+                    notificationId = nextDownloadNotificationId.getAndIncrement()
+                )
+                if (!source.isIncognito) downloadTasks.add(0, task)
+                startDownload(task)
+            }
+            else -> {
+                lastToastMessage = "暂不支持保存此类链接"
+            }
         }
-        val task = DownloadTask(rawUrl)
-        if (!source.isIncognito) downloadTasks.add(0, task)
-        startDownload(task)
+    }
+
+    fun cancelDownload(task: DownloadTask) {
+        task.cancelFlag.set(true)
+        runCatching { task.activeCallCancel?.invoke() }
+        task.job?.cancel()
+        task.job = null
+        downloadTasks.remove(task)
+        if (task.notificationId > 0) downloadNotifier.cancel(task.notificationId)
+        lastToastMessage = "已取消下载"
     }
 
     fun retryDownload(task: DownloadTask) {
         if (task.failed && task in downloadTasks) startDownload(task)
     }
 
+    private fun resolveProfileCookieReader(task: DownloadTask): ((String) -> String?)? {
+        if (task.incognito) {
+            val view = tabs.firstOrNull { it.tabId == task.sourceTabId && it.isIncognito }?.webView ?: return null
+            val profile = IncognitoWebProfile.currentProfile(view) ?: return null
+            val cm = profile.cookieManager
+            return { targetUrl -> runCatching { cm.getCookie(targetUrl) }.getOrNull() }
+        }
+        return { targetUrl -> runCatching { CookieManager.getInstance().getCookie(targetUrl) }.getOrNull() }
+    }
+
     private fun startDownload(task: DownloadTask) {
-        task.received = 0
+        task.cancelFlag.set(false)
+        task.activeCallCancel = null
+        task.receivedBytes = 0L
         task.expected = -1L
         task.failed = false
-        lastToastMessage = "正在下载"
-        runtime.scope.launch {
+        lastToastMessage = if (task.saveToGallery) "正在保存图片" else "正在下载"
+        val cookieReader = resolveProfileCookieReader(task)
+        var lastNotifyMs = 0L
+        if (!task.incognito && task.notificationId > 0) {
+            downloadNotifier.showProgress(task.notificationId, task.displayName, 0L, -1L)
+        }
+        task.job = runtime.scope.launch {
             try {
-                val saved = withContext(Dispatchers.IO) {
-                    val result = runtime.proxyGateway.executeControlledDownload(task.url, onProgress = { size, total ->
-                        task.received = size
-                        task.expected = total
-                    })
-                    val name = Uri.parse(result.finalUrl).lastPathSegment.orEmpty()
-                    runtime.downloadFiles.save(name) { it.write(result.bytes) }
+                val (saved, finalMime) = withContext(Dispatchers.IO) {
+                    var resolvedMime = task.mimeType
+                    val file = runtime.downloadFiles.saveStreaming { part ->
+                        val result = part.outputStream().buffered().use { out ->
+                            runtime.proxyGateway.executeControlledStreamingDownload(
+                                initialUrl = task.url,
+                                output = out,
+                                sessionCookies = cookieReader,
+                                referer = task.referer,
+                                userAgent = task.userAgent,
+                                isCancelled = { task.cancelFlag.get() },
+                                onCallCreated = { call -> task.activeCallCancel = { call.cancel() } },
+                                onProgress = { size, total ->
+                                    task.receivedBytes = size
+                                    task.expected = total
+                                    val now = android.os.SystemClock.elapsedRealtime()
+                                    if (!task.incognito && task.notificationId > 0 && now - lastNotifyMs >= 350L) {
+                                        lastNotifyMs = now
+                                        downloadNotifier.showProgress(task.notificationId, task.displayName, size, total)
+                                    }
+                                }
+                            )
+                        }
+                        resolvedMime = result.contentType.ifBlank { task.mimeType }
+                        val disposition = result.contentDisposition.ifBlank { task.contentDisposition }
+                        DownloadFiles.resolveDownloadFileName(
+                            finalUrl = result.finalUrl,
+                            contentDisposition = disposition,
+                            mimeType = resolvedMime,
+                            fallbackName = task.suggestedName
+                        )
+                    }
+                    file to resolvedMime
                 }
+                val galleryUri = if (task.saveToGallery) {
+                    withContext(Dispatchers.IO) {
+                        GalleryImageExporter.saveToGallery(appContext, saved, finalMime)
+                    }
+                } else null
                 downloadTasks.remove(task)
-                lastToastMessage = "已保存 ${saved.name}"
+                if (!task.incognito && task.notificationId > 0) {
+                    downloadNotifier.showCompleted(task.notificationId, saved, finalMime, savedToGallery = galleryUri != null)
+                }
+                lastToastMessage = if (galleryUri != null) {
+                    "已保存到相册（OmsBrowser）"
+                } else {
+                    "已保存 ${saved.name}"
+                }
             } catch (cancelled: CancellationException) {
                 downloadTasks.remove(task)
+                if (task.notificationId > 0) downloadNotifier.cancel(task.notificationId)
                 throw cancelled
+            } catch (_: InterruptedIOException) {
+                downloadTasks.remove(task)
+                if (task.notificationId > 0) downloadNotifier.cancel(task.notificationId)
             } catch (_: Exception) {
-                task.failed = true
-                lastToastMessage = if (task in downloadTasks) "下载失败，可在下载管理中重试" else "下载失败，请在原网页重试"
+                if (task.cancelFlag.get()) {
+                    downloadTasks.remove(task)
+                    if (task.notificationId > 0) downloadNotifier.cancel(task.notificationId)
+                } else {
+                    task.failed = true
+                    if (!task.incognito && task.notificationId > 0) {
+                        downloadNotifier.showFailed(task.notificationId, task.displayName)
+                    }
+                    lastToastMessage = if (task in downloadTasks) "下载失败，可在下载管理中重试" else "下载失败，请在原网页重试"
+                }
+            } finally {
+                task.activeCallCancel = null
+                task.job = null
             }
         }
+    }
+
+    private fun decodeBoundedDataUri(dataUri: String, maxBytes: Int = 25 * 1024 * 1024): Pair<ByteArray, String> {
+        val commaIdx = dataUri.indexOf(',')
+        require(commaIdx > 5) { "无效的 Data URI" }
+        val header = dataUri.substring(5, commaIdx)
+        val payload = dataUri.substring(commaIdx + 1)
+        val mime = header.substringBefore(';').trim().lowercase().ifBlank { "application/octet-stream" }
+        val isBase64 = header.split(';').any { it.trim().equals("base64", ignoreCase = true) }
+        val bytes = if (isBase64) {
+            // Reject obviously oversized base64 payloads before decoding into heap.
+            require(payload.length <= (maxBytes.toLong() * 4L / 3L + 64L)) { "文件超过 25 MB 限制" }
+            Base64.decode(payload, Base64.DEFAULT)
+        } else {
+            Uri.decode(payload).toByteArray(Charsets.UTF_8)
+        }
+        require(bytes.isNotEmpty()) { "文件内容为空" }
+        require(bytes.size <= maxBytes) { "文件超过 25 MB 限制" }
+        return bytes to mime
+    }
+
+    private fun saveDataUriDownload(
+        dataUri: String,
+        source: BrowserTabItem,
+        contentDisposition: String,
+        mimeHint: String,
+        saveToGallery: Boolean
+    ) {
+        lastToastMessage = if (saveToGallery) "正在保存图片" else "正在保存文件"
+        val notifyId = nextDownloadNotificationId.getAndIncrement()
+        runtime.scope.launch {
+            try {
+                val (saved, mime) = withContext(Dispatchers.IO) {
+                    val (bytes, detectedMime) = decodeBoundedDataUri(dataUri)
+                    val effectiveMime = detectedMime.takeIf { it != "application/octet-stream" } ?: mimeHint
+                    val name = DownloadFiles.resolveDownloadFileName(
+                        finalUrl = "",
+                        contentDisposition = contentDisposition,
+                        mimeType = effectiveMime,
+                        fallbackName = if (saveToGallery) "image" else "export"
+                    )
+                    runtime.downloadFiles.save(name) { it.write(bytes) } to effectiveMime
+                }
+                val galleryUri = if (saveToGallery) {
+                    withContext(Dispatchers.IO) { GalleryImageExporter.saveToGallery(appContext, saved, mime) }
+                } else null
+                if (!source.isIncognito) {
+                    downloadNotifier.showCompleted(notifyId, saved, mime, savedToGallery = galleryUri != null)
+                }
+                lastToastMessage = if (galleryUri != null) "已保存到相册（OmsBrowser）" else "已保存 ${saved.name}"
+            } catch (err: Exception) {
+                lastToastMessage = "保存失败：${err.message ?: "无法解析内联文件"}"
+            }
+        }
+    }
+
+    private fun requestBlobDownload(
+        blobUrl: String,
+        source: BrowserTabItem,
+        contentDisposition: String,
+        mimeType: String,
+        saveToGallery: Boolean
+    ) {
+        val view = source.webView
+        if (source !== activeTab || view == null || !WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+            lastToastMessage = "当前页面暂不支持导出此临时文件"
+            return
+        }
+        val now = System.currentTimeMillis()
+        pendingBlobDownloads.entries.removeIf { it.value.expiresAtMs < now }
+        val token = java.util.UUID.randomUUID().toString()
+        val suggested = DownloadFiles.resolveDownloadFileName(
+            finalUrl = "",
+            contentDisposition = contentDisposition,
+            mimeType = mimeType,
+            fallbackName = "export"
+        )
+        pendingBlobDownloads[token] = PendingBlobDownload(
+            tabId = source.tabId,
+            documentId = source.documentId,
+            suggestedName = suggested,
+            mimeType = mimeType,
+            incognito = source.isIncognito,
+            saveToGallery = saveToGallery,
+            expiresAtMs = now + 30_000L
+        )
+        lastToastMessage = "正在导出文件…"
+        val js = """
+            (function(){
+              var u = ${JSONObject.quote(blobUrl)};
+              var t = ${JSONObject.quote(token)};
+              fetch(u).then(function(r){ return r.blob(); }).then(function(b){
+                if (!b || b.size > 26214400) {
+                  window.omsBridge && window.omsBridge.postMessage(JSON.stringify({type:'blob_download', token:t, error:'导出文件超过 25 MB 限制'}));
+                  return;
+                }
+                var fr = new FileReader();
+                fr.onloadend = function(){
+                  window.omsBridge && window.omsBridge.postMessage(JSON.stringify({type:'blob_download', token:t, dataUrl:String(fr.result || ''), mimeType:String(b.type || '')}));
+                };
+                fr.onerror = function(){
+                  window.omsBridge && window.omsBridge.postMessage(JSON.stringify({type:'blob_download', token:t, error:'读取导出数据失败'}));
+                };
+                fr.readAsDataURL(b);
+              }).catch(function(){
+                window.omsBridge && window.omsBridge.postMessage(JSON.stringify({type:'blob_download', token:t, error:'临时文件已失效'}));
+              });
+            })();
+        """.trimIndent()
+        view.evaluateJavascript(js, null)
+    }
+
+    internal fun handleBlobDownloadBridgeMessage(tab: BrowserTabItem, obj: JSONObject) {
+        val token = obj.optString("token")
+        if (token.isBlank()) return
+        val pending = pendingBlobDownloads.remove(token) ?: return
+        if (pending.expiresAtMs < System.currentTimeMillis() ||
+            pending.tabId != tab.tabId ||
+            pending.documentId != tab.documentId
+        ) return
+        val err = obj.optString("error")
+        if (err.isNotBlank()) {
+            lastToastMessage = err
+            return
+        }
+        val dataUrl = obj.optString("dataUrl")
+        if (!dataUrl.startsWith("data:", ignoreCase = true)) {
+            lastToastMessage = "导出文件失败"
+            return
+        }
+        val mime = obj.optString("mimeType").ifBlank { pending.mimeType }
+        saveDataUriDownload(
+            dataUri = dataUrl,
+            source = tab,
+            contentDisposition = "attachment; filename=\"${pending.suggestedName}\"",
+            mimeHint = mime,
+            saveToGallery = pending.saveToGallery
+        )
     }
 
     /**
@@ -1842,6 +2390,10 @@ class BrowserTabPool(
                 javaScriptEnabled = true
                 domStorageEnabled = true // Private tabs already have their own verified profile.
                 databaseEnabled = !tab.isIncognito
+                setSupportZoom(true)
+                builtInZoomControls = true
+                displayZoomControls = false
+                textZoom = runtime.settings.webTextZoom
                 if (tab.isIncognito) {
                     @Suppress("DEPRECATION")
                     saveFormData = false
@@ -1910,6 +2462,9 @@ class BrowserTabPool(
                                     )
                                 }
                             }
+                            "blob_download" -> {
+                                handleBlobDownloadBridgeMessage(tab, obj)
+                            }
                         }
                     }
                 }
@@ -1926,7 +2481,8 @@ class BrowserTabPool(
             }
 
             webViewClient = object : WebViewClient() {
-                // P1-6: Automatically answer ONLY our in-process loopback gateway's 407 challenge!
+                // P1-6: Automatically answer ONLY our in-process loopback gateway's 407 challenge;
+                // prompt user natively for regular website HTTP Basic/Digest authentication.
                 override fun onReceivedHttpAuthRequest(
                     view: WebView?,
                     handler: HttpAuthHandler?,
@@ -1936,9 +2492,46 @@ class BrowserTabPool(
                     val gw = runtime.proxyGateway
                     if (handler != null && gw.matchesLocalAuthChallenge(host, gw.port, realm)) {
                         handler.proceed(gw.authUser, gw.authSecret)
+                    } else if (handler != null && view === tab.webView && tab === activeTab && tab.plane == TabPlane.HUMAN) {
+                        dismissPromptsForTab(tab.tabId)
+                        pendingHttpAuthPrompt = PendingHttpAuthPrompt(
+                            tabId = tab.tabId,
+                            documentId = tab.documentId,
+                            host = host.orEmpty().ifBlank { runCatching { Uri.parse(tab.url).host.orEmpty() }.getOrDefault("") },
+                            realm = realm.orEmpty(),
+                            handler = handler
+                        )
                     } else {
-                        super.onReceivedHttpAuthRequest(view, handler, host, realm)
+                        handler?.cancel()
                     }
+                }
+
+                override fun onReceivedSslError(
+                    view: WebView?,
+                    handler: SslErrorHandler?,
+                    error: SslError?
+                ) {
+                    handler?.cancel()
+                    if (view !== tab.webView) return
+                    val failedUrl = error?.url.orEmpty()
+                    val failedHost = runCatching { Uri.parse(failedUrl).host.orEmpty() }.getOrDefault("")
+                    val tabHost = runCatching { Uri.parse(tab.url).host.orEmpty() }.getOrDefault("")
+                    if (failedHost.isNotEmpty() && tabHost.isNotEmpty() && !failedHost.equals(tabHost, ignoreCase = true)) {
+                        return
+                    }
+                    val targetHost = failedHost.ifBlank { tabHost }
+                    tab.waitingForResponse = false
+                    tab.isLoading = false
+                    val decision = runtime.ruleEngine.decide(targetHost)
+                    val latestDiag = runtime.proxyGateway.diagnostics.latestForHost(targetHost)
+                    tab.loadError = TabLoadErrorInfo(
+                        failedHost = targetHost,
+                        errorCode = TabLoadErrorInfo.SSL_ERROR_CODE,
+                        description = TabLoadErrorInfo.describeSslPrimaryError(error?.primaryError ?: -1),
+                        routeAction = decision.action,
+                        gatewayStage = latestDiag?.stage,
+                        gatewayDetail = latestDiag?.errorSummary.orEmpty()
+                    )
                 }
 
                 // P2-2: Return empty 204 ONLY on verified ad blacklist hits; return `null` for all allowed requests!
@@ -2006,6 +2599,7 @@ class BrowserTabPool(
 
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                     if (view !== tab.webView) return
+                    dismissPromptsForTab(tab.tabId)
                     runtime.youtubeSubtitles.stopFor(tab.tabId)
                     tab.longPressTarget = null
                     previews.remove(tab.documentId)
@@ -2029,6 +2623,10 @@ class BrowserTabPool(
                         tab.url = url
                         tab.observedPageHosts.clear()
                         Uri.parse(url).host?.let { tab.observedPageHosts.add(it.lowercase()) }
+                        applyWebAppearanceToTab(tab)
+                        if (favicon != null) {
+                            runtime.faviconStore.putIcon(url, favicon, isIncognito = tab.isIncognito)
+                        }
                     }
                 }
 
@@ -2051,6 +2649,7 @@ class BrowserTabPool(
                         tab.maxScrollDeltaPx = 0
                         tab.maxVideoWatchedSec = 0
                         runtime.bilingualTranslator.clearForTab(tab)
+                        applyWebAppearanceToTab(tab)
                     }
                 }
 
@@ -2149,6 +2748,12 @@ class BrowserTabPool(
                     if (view === tab.webView && !title.isNullOrBlank()) tab.title = title
                 }
 
+                override fun onReceivedIcon(view: WebView?, icon: Bitmap?) {
+                    if (view == null || view !== tab.webView || icon == null) return
+                    val sourceUrl = view.url?.takeIf { it.startsWith("http", true) } ?: tab.url
+                    runtime.faviconStore.putIcon(sourceUrl, icon, isIncognito = tab.isIncognito)
+                }
+
                 // B0: OAuth popup child window support (`target="_blank"` / `window.open` sign-in flows)
                 override fun onCreateWindow(
                     view: WebView?,
@@ -2177,14 +2782,123 @@ class BrowserTabPool(
                     }
                 }
 
-                // B0: File upload chooser (`<input type="file">`)
+                override fun onPermissionRequest(request: PermissionRequest?) {
+                    if (request == null) return
+                    if (tab.plane != TabPlane.HUMAN || tab !== activeTab || tab.webView !== this@apply) {
+                        runCatching { request.deny() }
+                        return
+                    }
+                    val mapped = mutableListOf<SensitiveSitePermission>()
+                    val supportedResources = mutableListOf<String>()
+                    request.resources.orEmpty().forEach { res ->
+                        when (res) {
+                            PermissionRequest.RESOURCE_VIDEO_CAPTURE -> {
+                                mapped.add(SensitiveSitePermission.CAMERA)
+                                supportedResources.add(res)
+                            }
+                            PermissionRequest.RESOURCE_AUDIO_CAPTURE -> {
+                                mapped.add(SensitiveSitePermission.MICROPHONE)
+                                supportedResources.add(res)
+                            }
+                            PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID -> {
+                                mapped.add(SensitiveSitePermission.PROTECTED_MEDIA)
+                                supportedResources.add(res)
+                            }
+                        }
+                    }
+                    val origin = request.origin?.toString().orEmpty().ifBlank { tab.url }
+                    if (mapped.isEmpty() || origin.isBlank()) {
+                        runCatching { request.deny() }
+                        return
+                    }
+                    val perms = mapped.distinct()
+                    val resArray = supportedResources.distinct().toTypedArray()
+                    val sites = runtime.settings.sitePermissions(tab.isIncognito)
+                    val policies = perms.map { sites.policy(origin, it) }
+                    when {
+                        policies.any { it == PermissionPolicy.BLOCK } -> {
+                            runCatching { request.deny() }
+                        }
+                        policies.all { it == PermissionPolicy.ALLOW } -> {
+                            val docId = tab.documentId
+                            ensureAndroidRuntimePermissions(requiredAndroidPermissions(perms)) { granted ->
+                                if (granted && tab === activeTab && tab.documentId == docId) {
+                                    runCatching { request.grant(resArray) }
+                                } else {
+                                    runCatching { request.deny() }
+                                }
+                            }
+                        }
+                        else -> {
+                            dismissPromptsForTab(tab.tabId)
+                            pendingWebPermissionPrompt = PendingWebPermissionPrompt(
+                                tabId = tab.tabId,
+                                documentId = tab.documentId,
+                                origin = origin,
+                                isIncognito = tab.isIncognito,
+                                permissions = perms,
+                                resources = resArray,
+                                request = request
+                            )
+                        }
+                    }
+                }
+
+                override fun onPermissionRequestCanceled(request: PermissionRequest?) {
+                    if (request != null && pendingWebPermissionPrompt?.request === request) {
+                        pendingWebPermissionPrompt = null
+                    }
+                }
+
+                override fun onGeolocationPermissionsShowPrompt(
+                    origin: String?,
+                    callback: GeolocationPermissions.Callback?
+                ) {
+                    if (callback == null) return
+                    val cleanOrigin = origin.orEmpty().ifBlank { tab.url }
+                    if (tab.plane != TabPlane.HUMAN || tab !== activeTab || tab.webView !== this@apply || cleanOrigin.isBlank()) {
+                        runCatching { callback.invoke(origin, false, false) }
+                        return
+                    }
+                    val sites = runtime.settings.sitePermissions(tab.isIncognito)
+                    when (sites.policy(cleanOrigin, SensitiveSitePermission.GEOLOCATION)) {
+                        PermissionPolicy.BLOCK -> {
+                            runCatching { callback.invoke(cleanOrigin, false, false) }
+                        }
+                        PermissionPolicy.ALLOW -> {
+                            val docId = tab.documentId
+                            ensureAndroidRuntimePermissions(requiredAndroidPermissions(listOf(SensitiveSitePermission.GEOLOCATION))) { granted ->
+                                val allowNow = granted && tab === activeTab && tab.documentId == docId
+                                runCatching { callback.invoke(cleanOrigin, allowNow, false) }
+                            }
+                        }
+                        PermissionPolicy.ASK -> {
+                            dismissPromptsForTab(tab.tabId)
+                            pendingGeolocationPrompt = PendingGeolocationPrompt(
+                                tabId = tab.tabId,
+                                documentId = tab.documentId,
+                                origin = cleanOrigin,
+                                isIncognito = tab.isIncognito,
+                                callback = callback
+                            )
+                        }
+                    }
+                }
+
+                override fun onGeolocationPermissionsHidePrompt() {
+                    if (pendingGeolocationPrompt?.tabId == tab.tabId) {
+                        pendingGeolocationPrompt = null
+                    }
+                }
+
+                // B0: File upload chooser (`<input type="file">`) with optional camera capture
                 override fun onShowFileChooser(
                     webView: WebView?,
                     filePathCallback: ValueCallback<Array<Uri>>?,
                     fileChooserParams: FileChooserParams?
                 ): Boolean {
                     val callback = filePathCallback ?: return false
-                    val picker = fileChooserParams?.let { WebFilePicker.from(it.mode, it.acceptTypes) }
+                    val picker = fileChooserParams?.let { WebFilePicker.from(it.mode, it.acceptTypes, it.isCaptureEnabled) }
                     val launch = onRequestOpenFileChooser
                     if (picker == null || launch == null || pendingFileChooser != null || webView !== tab.webView || tab !== activeTab) {
                         callback.onReceiveValue(null)
@@ -2197,13 +2911,20 @@ class BrowserTabPool(
                         callback.onReceiveValue(null)
                         return true
                     }
+                    val (launchIntent, captureFile) = picker.prepareLaunchIntent(appContext)
                     val document = tab.documentId
                     pendingFileChooser = { code, data ->
                         val sameDocument = tab === activeTab && tab.webView === webView && tab.documentId == document
-                        callback.onReceiveValue(if (sameDocument && permissions.allows(page, SitePermission.FILE_PICKER)) picker.selected(appContext, code, data) else null)
+                        val uris = if (sameDocument && permissions.allows(page, SitePermission.FILE_PICKER)) {
+                            picker.selected(appContext, code, data, captureFile)
+                        } else {
+                            captureFile?.delete()
+                            null
+                        }
+                        callback.onReceiveValue(uris)
                     }
                     try {
-                        launch(picker.intent())
+                        launch(launchIntent)
                     } catch (_: android.content.ActivityNotFoundException) {
                         finishFileChooser(Activity.RESULT_CANCELED, null)
                         lastToastMessage = "系统文件选择器不可用"
@@ -2216,13 +2937,24 @@ class BrowserTabPool(
 
                 // B0: Fullscreen video playback
                 override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                    fullscreenIsPortrait = false
                     fullscreenCustomView = view
                     fullscreenCallback = callback
+                    if (tab === activeTab && tab.webView === this@apply) {
+                        evaluateJavascript(
+                            "(function(){var v=document.fullscreenElement&&document.fullscreenElement.tagName==='VIDEO'?document.fullscreenElement:document.querySelector('video');return v&&v.videoHeight>v.videoWidth?'portrait':'landscape';})()"
+                        ) { orientation ->
+                            if (fullscreenCustomView === view) {
+                                fullscreenIsPortrait = orientation == "\"portrait\""
+                            }
+                        }
+                    }
                 }
 
                 override fun onHideCustomView() {
                     fullscreenCustomView = null
                     fullscreenCallback = null
+                    fullscreenIsPortrait = false
                 }
             }
 
@@ -2278,19 +3010,27 @@ class BrowserTabPool(
             }
 
             // P1-5 & B0: Self-governed proxy-aware downloader & native PDF interception
-            setDownloadListener { dlUrl, _, _, mimeType, _ ->
-                if (mimeType.equals("application/pdf", ignoreCase = true) ||
-                    PdfDocumentEngine.isLikelyPdfUrl(dlUrl)
+            setDownloadListener { dlUrl, userAgent, contentDisposition, mimeType, _ ->
+                if ((dlUrl.startsWith("http://", true) || dlUrl.startsWith("https://", true)) &&
+                    (mimeType.equals("application/pdf", ignoreCase = true) || PdfDocumentEngine.isLikelyPdfUrl(dlUrl)) &&
+                    !contentDisposition.contains("attachment", ignoreCase = true)
                 ) {
                     openPdfInTab(tab, dlUrl)
                 } else {
-                    downloadUrlControlled(dlUrl, tab)
+                    downloadUrlControlled(
+                        rawUrl = dlUrl,
+                        source = tab,
+                        userAgent = userAgent,
+                        contentDisposition = contentDisposition,
+                        mimeType = mimeType
+                    )
                 }
             }
         }
 
         tab.webView = wv
         applyUserAgentMode(tab)
+        applyWebAppearanceToTab(tab)
         return wv
     }
 }

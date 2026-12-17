@@ -51,6 +51,7 @@ import com.oms.browser.ai.LiveModelOption
 import com.oms.browser.ai.ModelConnectivityResult
 import com.oms.browser.ai.SearchEngineTarget
 import com.oms.browser.ota.BrowserOtaUiState
+import com.oms.browser.settings.PermissionPolicy
 import com.oms.browser.settings.SitePermission
 import com.oms.browser.settings.SitePermissions
 import com.oms.browser.settings.siteOrigin
@@ -192,14 +193,20 @@ internal fun BrowserSettingsSheet(
                 val sites = runtime.settings.sitePermissions(incognito)
                 val current = siteOrigin(tab?.url.orEmpty())
                 if (current != null) {
-                    SitePermissionCard(sites, current, incognito)
+                    SitePermissionCard(sites, current, incognito) {
+                        runtime.tabPool.refreshWebAppearanceForAllTabs()
+                    }
                 } else {
-                    Text("打开网页后，可在这里设置新窗口和文件选择权限。", color = palette.textSecondary, fontSize = 13.sp)
+                    Text("打开网页后，可在这里设置新窗口、文件选择和自动深色权限。", color = palette.textSecondary, fontSize = 13.sp)
                 }
                 val others = sites.origins.filter { it != current }.sorted()
                 if (others.isNotEmpty()) {
                     Text(if (incognito) "本次无痕会话中的其他网站" else "其他已设置的网站", color = palette.textSecondary, fontSize = 13.sp)
-                    others.forEach { origin -> SitePermissionCard(sites, origin, incognito) }
+                    others.forEach { origin ->
+                        SitePermissionCard(sites, origin, incognito) {
+                            runtime.tabPool.refreshWebAppearanceForAllTabs()
+                        }
+                    }
                 }
                 return@Column
             }
@@ -579,6 +586,56 @@ private fun BrowsingSettings(
         }
 
         Spacer(Modifier.height(10.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("网页文字缩放", fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary)
+                Text("当前 ${runtime.settings.webTextZoom}%（仍支持网页内双指捏合缩放）", fontSize = 11.5.sp, color = palette.textSecondary)
+            }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                TextButton(
+                    enabled = runtime.settings.webTextZoom > 85,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    onClick = {
+                        runtime.settings.updateWebTextZoom(runtime.settings.webTextZoom - 5)
+                        runtime.tabPool.applyWebTextZoomToAllTabs()
+                    }
+                ) { Text("减小") }
+                TextButton(
+                    enabled = runtime.settings.webTextZoom < 150,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    onClick = {
+                        runtime.settings.updateWebTextZoom(runtime.settings.webTextZoom + 5)
+                        runtime.tabPool.applyWebTextZoomToAllTabs()
+                    }
+                ) { Text("增大") }
+                if (runtime.settings.webTextZoom != 100) {
+                    TextButton(
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        onClick = {
+                            runtime.settings.updateWebTextZoom(100)
+                            runtime.tabPool.applyWebTextZoomToAllTabs()
+                        }
+                    ) { Text("重置") }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
+        SettingToggleRow(
+            title = "深色外观下自动变暗网页",
+            subtitle = "防止加载闪白并适配未提供深色主题的网页，可在「网站权限」按站关闭",
+            checked = runtime.settings.webAutoDarkEnabled,
+            onCheckedChange = {
+                runtime.settings.updateWebAutoDarkEnabled(it)
+                runtime.tabPool.refreshWebAppearanceForAllTabs()
+            }
+        )
+
+        Spacer(Modifier.height(10.dp))
         SettingToggleRow(
             title = "保守广告净化与防网页强跳 App",
             subtitle = "拦截已知广告脚本与未经点击授权的第三方 App 唤起",
@@ -631,7 +688,12 @@ private fun BrowsingSettings(
 }
 
 @Composable
-internal fun SitePermissionCard(sites: SitePermissions, origin: String, incognito: Boolean) {
+internal fun SitePermissionCard(
+    sites: SitePermissions,
+    origin: String,
+    incognito: Boolean,
+    onAutoDarkChanged: () -> Unit = {}
+) {
     val palette = BrowserTheme.colors
     BrowserSurfaceCard(modifier = Modifier.fillMaxWidth()) {
         Text(origin, color = palette.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
@@ -648,8 +710,46 @@ internal fun SitePermissionCard(sites: SitePermissions, origin: String, incognit
             "选择文件", "仅可读取你在系统选择器中选中的文件",
             sites.allows(origin, SitePermission.FILE_PICKER)
         ) { sites.setAllowed(origin, SitePermission.FILE_PICKER, it) }
+        SettingToggleRow(
+            "网页自动深色", "深色外观下允许浏览器自动变暗此站点",
+            sites.allows(origin, SitePermission.AUTO_DARK)
+        ) {
+            sites.setAllowed(origin, SitePermission.AUTO_DARK, it)
+            onAutoDarkChanged()
+        }
+        val configuredSensitive = sites.configuredSensitivePermissions(origin)
+        if (configuredSensitive.isNotEmpty()) {
+            Spacer(Modifier.height(6.dp))
+            HorizontalDivider(color = palette.hairline)
+            Spacer(Modifier.height(6.dp))
+            configuredSensitive.forEach { (perm, decision) ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(perm.label, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary)
+                        Text(
+                            decision.label,
+                            fontSize = 11.5.sp,
+                            color = if (decision == PermissionPolicy.ALLOW) palette.success else palette.warning
+                        )
+                    }
+                    TextButton(
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        onClick = { sites.setPolicy(origin, perm, PermissionPolicy.ASK) }
+                    ) {
+                        Text("改为询问", fontSize = 12.sp, color = palette.accent)
+                    }
+                }
+            }
+        }
         if (origin in sites.origins) {
-            TextButton(onClick = { sites.reset(origin) }) { Text("恢复默认权限") }
+            TextButton(onClick = {
+                sites.reset(origin)
+                onAutoDarkChanged()
+            }) { Text("恢复默认权限") }
         }
     }
 }

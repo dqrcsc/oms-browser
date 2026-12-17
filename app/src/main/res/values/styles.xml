@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.OmsBrowser.Light" parent="@android:style/Theme.DeviceDefault.Light.NoActionBar">
+        <item name="android:isLightTheme">true</item>
+        <item name="android:windowBackground">@color/oms_launch_light</item>
+    </style>
+
+    <style name="Theme.OmsBrowser.Dark" parent="@android:style/Theme.DeviceDefault.NoActionBar">
+        <item name="android:isLightTheme">false</item>
+        <item name="android:windowBackground">@color/oms_launch_dark</item>
+    </style>
+
+    <style name="Theme.OmsBrowser" parent="Theme.OmsBrowser.Light" />
+
+    <color name="oms_launch_light">#FFFAF9F5</color>
+    <color name="oms_launch_dark">#FF0A0C0F</color>
+</resources>

@@ -195,7 +195,9 @@ fun ProxyAndSiteShieldSheet(
                 if (host.isNotEmpty()) {
                     com.oms.browser.settings.siteOrigin(tab?.url.orEmpty())?.let { origin ->
                         val incognito = tab?.isIncognito == true
-                        SitePermissionCard(runtime.settings.sitePermissions(incognito), origin, incognito)
+                        SitePermissionCard(runtime.settings.sitePermissions(incognito), origin, incognito) {
+                            runtime.tabPool.refreshWebAppearanceForAllTabs()
+                        }
                     }
                     val report = remember(host, tab?.observedPageHosts?.size, rulesRefreshTick, version) {
                         runtime.proxyGateway.diagnostics.buildSiteReport(
@@ -975,8 +977,13 @@ fun QuickMenuAndThemeSheet(
                     modifier = Modifier.weight(1f),
                     onClick = {
                         activeTab?.let {
-                            runtime.addBookmark(it.url, it.title)
-                            BrowserFeedbackController.show("已保存至书签", BrowserToastKind.SUCCESS)
+                            if (isBookmarked) {
+                                runtime.removeBookmark(it.url)
+                                BrowserFeedbackController.show("已取消收藏", BrowserToastKind.INFO)
+                            } else {
+                                runtime.addBookmark(it.url, it.title)
+                                BrowserFeedbackController.show("已保存至书签", BrowserToastKind.SUCCESS)
+                            }
                         }
                         onDismiss()
                     }
@@ -1767,14 +1774,14 @@ fun DualPlaneTabGridSheet(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 modifier = Modifier.weight(1f)
                             ) {
-                                Box(
-                                    contentAlignment = Alignment.Center,
-                                    modifier = Modifier
-                                        .size(22.dp)
-                                        .background(palette.subtleSurface, CircleShape)
-                                ) {
-                                    Text(monogram.toString(), fontSize = 11.sp, fontWeight = FontWeight.Bold, color = palette.accent)
-                                }
+                                SiteFaviconAvatar(
+                                    faviconStore = runtime.faviconStore,
+                                    url = tab.url,
+                                    fallbackText = monogram.toString(),
+                                    isIncognito = tab.isIncognito,
+                                    size = 22.dp,
+                                    fontSize = 11.sp
+                                )
                                 Text(
                                     host.ifBlank { if (tab.isIncognito) "无痕页" else "起始页" },
                                     fontSize = 11.sp,
@@ -1939,6 +1946,7 @@ fun BookmarksAndHistorySheet(
     var searchQuery by remember { mutableStateOf("") }
     var editingBookmarkUrl by remember { mutableStateOf<String?>(null) }
     var editingBookmarkTitle by remember { mutableStateOf("") }
+    var showConfirmClearHistory by remember { mutableStateOf(false) }
 
     val needle = searchQuery.trim()
     val filteredBookmarks = remember(runtime.bookmarks.toList(), needle) {
@@ -2010,10 +2018,7 @@ fun BookmarksAndHistorySheet(
                     icon = BrowserIcons.Trash,
                     contentColor = palette.warning,
                     height = 32.dp,
-                    onClick = {
-                        runtime.clearHistory()
-                        BrowserFeedbackController.show("已清空浏览历史记录", BrowserToastKind.INFO)
-                    }
+                    onClick = { showConfirmClearHistory = true }
                 )
             }
         }
@@ -2039,23 +2044,38 @@ fun BookmarksAndHistorySheet(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    entry.title,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    fontSize = 13.5.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = palette.textPrimary
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                SiteFaviconAvatar(
+                                    faviconStore = runtime.faviconStore,
+                                    url = entry.url,
+                                    fallbackIcon = BrowserIcons.Bookmark,
+                                    isIncognito = false,
+                                    size = 28.dp,
+                                    iconSize = 15.dp,
+                                    contentColor = palette.accent
                                 )
-                                Spacer(Modifier.height(2.dp))
-                                Text(
-                                    entry.url,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    fontSize = 11.5.sp,
-                                    color = palette.textTertiary
-                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        entry.title,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        fontSize = 13.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = palette.textPrimary
+                                    )
+                                    Spacer(Modifier.height(2.dp))
+                                    Text(
+                                        entry.url,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        fontSize = 11.5.sp,
+                                        color = palette.textTertiary
+                                    )
+                                }
                             }
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
@@ -2102,27 +2122,71 @@ fun BookmarksAndHistorySheet(
                         contentPadding = PaddingValues(horizontal = 13.dp, vertical = 10.dp),
                         onClick = { onNavigate(entry.url) }
                     ) {
-                        Text(
-                            entry.title,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = palette.textPrimary
-                        )
-                        Spacer(Modifier.height(2.dp))
-                        Text(
-                            entry.url,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            fontSize = 11.5.sp,
-                            color = palette.textTertiary
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            SiteFaviconAvatar(
+                                faviconStore = runtime.faviconStore,
+                                url = entry.url,
+                                fallbackIcon = BrowserIcons.History,
+                                isIncognito = false,
+                                size = 28.dp,
+                                iconSize = 15.dp,
+                                contentColor = palette.textTertiary
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    entry.title,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = palette.textPrimary
+                                )
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    entry.url,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    fontSize = 11.5.sp,
+                                    color = palette.textTertiary
+                                )
+                            }
+                        }
                     }
                 }
             }
         }
         Spacer(Modifier.height(12.dp))
+    }
+
+    if (showConfirmClearHistory) {
+        AlertDialog(
+            onDismissRequest = { showConfirmClearHistory = false },
+            containerColor = palette.sheetSurface,
+            titleContentColor = palette.textPrimary,
+            textContentColor = palette.textSecondary,
+            title = { Text("清空浏览历史？", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            text = { Text("将清除全部浏览历史和最近关闭的网页记录，此操作无法撤销。", fontSize = 13.sp, lineHeight = 19.sp) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showConfirmClearHistory = false
+                        runtime.clearHistory()
+                        BrowserFeedbackController.show("已清空浏览历史记录", BrowserToastKind.INFO)
+                    }
+                ) {
+                    Text("确认清空", color = palette.danger, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showConfirmClearHistory = false }) {
+                    Text("取消", color = palette.textSecondary)
+                }
+            }
+        )
     }
 
     editingBookmarkUrl?.let { targetUrl ->

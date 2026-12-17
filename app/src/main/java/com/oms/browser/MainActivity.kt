@@ -2,30 +2,39 @@ package com.oms.browser
 
 import android.Manifest
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
 import android.view.View
 import android.view.ViewTreeObserver
+import android.view.WindowManager
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.toArgb
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
 import com.oms.browser.ai.SearchEngineTarget
 import com.oms.browser.protocol.ShowSourceResult
 import com.oms.browser.system.DefaultBrowserHelper
 import com.oms.browser.ui.OmsBrowserScreen
+import com.oms.browser.ui.theme.BrowserAppearanceMode
 import com.oms.browser.ui.theme.BrowserFeedbackController
 import com.oms.browser.ui.theme.BrowserThemeController
 import com.oms.browser.ui.theme.BrowserThemeRoot
 import com.oms.browser.ui.theme.BrowserToastKind
+import com.oms.browser.ui.theme.buildBrowserPalette
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -33,6 +42,15 @@ class MainActivity : ComponentActivity() {
     private var externalNavigation by mutableIntStateOf(0)
     private var roleRequestLaunchedAtMs: Long = 0L
     private var pendingVoiceGrantedCallback: (() -> Unit)? = null
+    private var pendingRuntimePermissionsCallback: ((Map<String, Boolean>) -> Unit)? = null
+
+    private val runtimePermissionsLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val cb = pendingRuntimePermissionsCallback
+        pendingRuntimePermissionsCallback = null
+        cb?.invoke(results)
+    }
 
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -82,8 +100,27 @@ class MainActivity : ComponentActivity() {
         val runtime = (application as OmsBrowserApplication).runtime
         runtime.tabPool.attachActivity(this)
         runtime.tabPool.onRequestOpenFileChooser = { fileChooserLauncher.launch(it) }
+        runtime.tabPool.onRequestRuntimePermissions = { perms, callback ->
+            pendingRuntimePermissionsCallback?.invoke(emptyMap())
+            pendingRuntimePermissionsCallback = callback
+            runCatching { runtimePermissionsLauncher.launch(perms) }
+                .onFailure {
+                    pendingRuntimePermissionsCallback = null
+                    callback(emptyMap())
+                }
+        }
 
         BrowserThemeController.ensureLoaded(this)
+        val initialTheme = BrowserThemeController.settingsFlow.value
+        val systemDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        val initialDark = when (initialTheme.mode) {
+            BrowserAppearanceMode.SYSTEM -> systemDark
+            BrowserAppearanceMode.LIGHT -> false
+            BrowserAppearanceMode.DARK -> true
+        }
+        val initialCanvasArgb = buildBrowserPalette(initialTheme.style, initialDark).canvas.toArgb()
+        applyActivityThemeMode(initialDark)
+        runtime.tabPool.applyWebAppearance(initialDark, initialCanvasArgb)
         runtime.refreshDefaultBrowserState()
         if (savedInstanceState == null) handleIncomingIntent(intent, runtime)
         runtime.applyPendingStartupNavigation()
@@ -99,14 +136,59 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun applyActivityThemeMode(isDark: Boolean) {
+        theme.applyStyle(if (isDark) R.style.Theme_OmsBrowser_Dark else R.style.Theme_OmsBrowser_Light, true)
+    }
+
+    internal fun applyWindowFullscreenState(fullscreen: Boolean, isPortraitVideo: Boolean) {
+        val ctrl = WindowCompat.getInsetsController(window, window.decorView)
+        val attrs = window.attributes
+        if (fullscreen) {
+            attrs.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            window.attributes = attrs
+            ctrl.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            ctrl.hide(WindowInsetsCompat.Type.systemBars())
+            requestedOrientation = if (isPortraitVideo) {
+                ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            } else {
+                ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            }
+        } else {
+            attrs.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT
+            window.attributes = attrs
+            ctrl.show(WindowInsetsCompat.Type.systemBars())
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
+    }
+
+    internal fun applyWindowIncognitoPrivacy(isIncognito: Boolean) {
+        if (isIncognito) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
+
     private fun showBrowser(runtime: BrowserRuntimeHub) {
         setContent {
             val fullscreen = runtime.tabPool.fullscreenCustomView != null
+            val fullscreenIsPortrait = runtime.tabPool.fullscreenIsPortrait
+            val isIncognitoActive = runtime.tabPool.activeTab?.isIncognito == true
+            LaunchedEffect(fullscreen, fullscreenIsPortrait) {
+                applyWindowFullscreenState(fullscreen, fullscreenIsPortrait)
+            }
+            LaunchedEffect(isIncognitoActive) {
+                applyWindowIncognitoPrivacy(isIncognitoActive)
+            }
             BrowserThemeRoot(
                 onDarkResolved = { isDark ->
                     val ctrl = WindowCompat.getInsetsController(window, window.decorView)
                     ctrl.isAppearanceLightStatusBars = !isDark && !fullscreen
                     ctrl.isAppearanceLightNavigationBars = !isDark && !fullscreen
+                },
+                onThemeResolved = { isDark, canvasArgb ->
+                    applyActivityThemeMode(isDark)
+                    runtime.tabPool.applyWebAppearance(isDark, canvasArgb)
                 }
             ) {
                 key(externalNavigation) {
@@ -123,7 +205,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
-        (application as OmsBrowserApplication).runtime.youtubeSubtitles.stop()
+        (application as OmsBrowserApplication).runtime.youtubeSubtitles.pauseForBackground()
         super.onStop()
     }
 
@@ -140,6 +222,7 @@ class MainActivity : ComponentActivity() {
         runtime.isAppInForeground = true
         runtime.tabPool.attachActivity(this)
         runtime.refreshDefaultBrowserState()
+        runtime.youtubeSubtitles.resumeFromBackground()
         runtime.otaManager.onActivityResumed()
         runtime.scope.launch {
             val flushed = runtime.macChromeHandoff.flushOfflineQueue()

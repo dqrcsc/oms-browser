@@ -1,7 +1,6 @@
 package com.oms.browser.ui
 
 import android.content.Intent
-import android.net.Uri
 import android.webkit.MimeTypeMap
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -141,13 +140,13 @@ fun DownloadManagerSheet(
             BrowserSurfaceCard(modifier = Modifier.fillMaxWidth()) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Column(Modifier.weight(1f)) {
-                        val name = remember(task) { Uri.parse(task.url).lastPathSegment.orEmpty().ifBlank { "文件" } }
+                        val name = remember(task) { task.displayName.ifBlank { "文件" } }
                         Text(name, color = palette.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        val received = formatDownloadFileSize(task.received.toLong())
+                        val received = formatDownloadFileSize(task.receivedBytes)
                         val status = when {
                             task.failed -> "下载失败"
                             task.expected > 0 -> "下载中 $received / ${formatDownloadFileSize(task.expected)}"
-                            task.received > 0 -> "已下载 $received"
+                            task.receivedBytes > 0 -> "已下载 $received"
                             else -> "正在连接…"
                         }
                         Text(status, fontSize = 12.sp, color = if (task.failed) palette.warning else palette.textSecondary)
@@ -159,6 +158,10 @@ fun DownloadManagerSheet(
                             contentDescription = "移除失败记录",
                             onClick = { pool.downloadTasks.remove(task) }
                         )
+                    } else {
+                        TextButton(onClick = { pool.cancelDownload(task) }) {
+                            Text("取消", color = palette.danger)
+                        }
                     }
                 }
             }
